@@ -10,6 +10,7 @@ pub mod live_sim;
 pub mod tile_plan;
 pub mod wofs_rda;
 pub mod wrfout_reader;
+pub mod wrfout_thermo;
 
 pub use bridge::{
     ArwenEnvironment, ArwenSupervisedRun, detect_arwen_environment, generate_arwen_launch_script,
