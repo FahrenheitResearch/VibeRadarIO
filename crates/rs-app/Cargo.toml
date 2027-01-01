@@ -1,0 +1,23 @@
+[package]
+name = "rs-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "VibeRadarIO"
+path = "src/main.rs"
+
+[dependencies]
+rs-core.workspace = true
+rs-cuda.workspace = true
+rs-cpu.workspace = true
+rs-ingest.workspace = true
+rs-map.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

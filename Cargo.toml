@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "crates/rs-core",
+    "crates/rs-cuda",
+    "crates/rs-cpu",
+    "crates/rs-ingest",
+    "crates/rs-map",
+    "crates/rs-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+rs-core = { path = "crates/rs-core" }
+rs-cuda = { path = "crates/rs-cuda" }
+rs-cpu = { path = "crates/rs-cpu" }
+rs-ingest = { path = "crates/rs-ingest" }
+rs-map = { path = "crates/rs-map" }
+
+recast-radar-core = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
+recast-radar-data = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
+recast-radar-io = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
+recast-radar-correct = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
+recast-radar-render = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
+
+chrono = { version = "0.4", features = ["serde", "now"] }
+eframe = "0.34.3"
+egui = "0.34.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libloading = "0.8.9"
+parking_lot = "0.12.5"
+rayon = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

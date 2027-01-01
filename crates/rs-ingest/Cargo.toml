@@ -1,0 +1,16 @@
+[package]
+name = "rs-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rs-core.workspace = true
+recast-radar-core.workspace = true
+recast-radar-data.workspace = true
+recast-radar-io.workspace = true
+chrono.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true

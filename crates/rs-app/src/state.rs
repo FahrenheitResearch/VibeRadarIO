@@ -1,0 +1,330 @@
+//! Shared UI state, overlay toggles, modals, and command queue for RecastScope Pro.
+
+use rs_core::{MercatorCamera, Product, RenderMode, StormMotion, haversine_bearing_km};
+use serde::{Deserialize, Serialize};
+
+/// Multi-pane synchronized viewport arrangement (RadarScope Pro Single / Dual / Quad).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum PaneLayout {
+    Single,
+    Dual,
+    Quad,
+}
+
+impl PaneLayout {
+    pub const ALL: &'static [PaneLayout] =
+        &[PaneLayout::Single, PaneLayout::Dual, PaneLayout::Quad];
+
+    /// Number of visible synchronized radar panes in this layout.
+    pub const fn pane_count(self) -> usize {
+        match self {
+            PaneLayout::Single => 1,
+            PaneLayout::Dual => 2,
+            PaneLayout::Quad => 4,
+        }
+    }
+
+    /// Human-readable toolbar label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            PaneLayout::Single => "Single",
+            PaneLayout::Dual => "Dual",
+            PaneLayout::Quad => "Quad",
+        }
+    }
+}
+
+/// Timeline loop playback direction behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum LoopMode {
+    Forward,
+    Rock,
+}
+
+impl LoopMode {
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            LoopMode::Forward => "Loop",
+            LoopMode::Rock => "Rock",
+        }
+    }
+}
+
+/// Active radar data ingest source displayed in the workstation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum DataFeedMode {
+    Live,
+    Archive,
+    Local,
+    StressDemo,
+}
+
+impl DataFeedMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            DataFeedMode::Live => "LIVE",
+            DataFeedMode::Archive => "ARCHIVE",
+            DataFeedMode::Local => "LOCAL",
+            DataFeedMode::StressDemo => "STRESS",
+        }
+    }
+}
+
+/// Interactive great-circle distance & bearing measurement tool on the radar canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RulerState {
+    pub active: bool,
+    pub start: Option<(f64, f64)>,
+    pub end: Option<(f64, f64)>,
+}
+
+impl RulerState {
+    /// Reset measurement endpoints while keeping tool activation unchanged.
+    pub fn clear(&mut self) {
+        self.start = None;
+        self.end = None;
+    }
+
+    /// Compute `(distance_km, initial_bearing_deg)` when both endpoints are set.
+    #[allow(dead_code)]
+    pub fn distance_bearing_km(&self) -> Option<(f64, f64)> {
+        let (lat1, lon1) = self.start?;
+        let (lat2, lon2) = self.end?;
+        Some(haversine_bearing_km(lat1, lon1, lat2, lon2))
+    }
+}
+
+/// Visibility toggles for basemap, GIS vector layers, NWS alerts, and HUD widgets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OverlaySettings {
+    pub show_basemap: bool,
+    pub show_us_states: bool,
+    pub show_cities: bool,
+    pub show_sites: bool,
+    pub show_warnings: bool,
+    pub show_range_rings: bool,
+    pub show_detections: bool,
+    pub show_inspector: bool,
+    pub show_colorbar: bool,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            show_basemap: true,
+            show_us_states: true,
+            show_cities: true,
+            show_sites: true,
+            show_warnings: true,
+            show_range_rings: true,
+            show_detections: true,
+            show_inspector: true,
+            show_colorbar: true,
+        }
+    }
+}
+
+/// State for the AWS NEXRAD Level II Historical Archive Browser modal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchiveModalState {
+    pub open: bool,
+    pub site_input: String,
+    pub date_input: String,
+    pub start_hhmm: String,
+    pub end_hhmm: String,
+    pub max_frames: usize,
+    pub selected_preset: Option<usize>,
+}
+
+impl Default for ArchiveModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            site_input: "KTLX".to_owned(),
+            date_input: "2013-05-20".to_owned(),
+            start_hhmm: "19:45".to_owned(),
+            end_hhmm: "21:00".to_owned(),
+            max_frames: 120,
+            selected_preset: None,
+        }
+    }
+}
+
+/// State for the global NEXRAD / TDWR / International Radar Site Picker modal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SitePickerState {
+    pub open: bool,
+    pub query: String,
+    /// Network filter: `0 = All`, `1 = WSR-88D`, `2 = TDWR`, `3 = Intl`.
+    pub filter_network: u8,
+}
+
+/// Complete mutable UI state for the RecastScope Pro workstation.
+#[derive(Clone, Debug)]
+pub struct UiState {
+    pub layout: PaneLayout,
+    pub pane_products: [Product; 4],
+    pub active_pane: usize,
+    pub target_tilt_deg: f32,
+    pub render_mode: RenderMode,
+    pub smooth_bilinear: bool,
+    pub dealias_enabled: bool,
+    pub radar_opacity: f32,
+    pub storm_motion: StormMotion,
+    pub camera: MercatorCamera,
+    pub playing: bool,
+    pub loop_mode: LoopMode,
+    pub loop_dir_forward: bool,
+    pub playback_fps: f32,
+    pub current_frame_idx: usize,
+    pub feed_mode: DataFeedMode,
+    pub current_site_id: String,
+    pub overlays: OverlaySettings,
+    pub ruler: RulerState,
+    pub hover_lat_lon: Option<(f64, f64)>,
+    pub show_right_drawer: bool,
+    pub site_picker: SitePickerState,
+    pub archive_modal: ArchiveModalState,
+    pub selected_alert_id: Option<String>,
+    pub local_path_input: String,
+    pub stress_frame_count: usize,
+    pub status_banner: String,
+    pub loading_progress: Option<(usize, usize, String)>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            layout: PaneLayout::Single,
+            pane_products: Product::QUAD_DEFAULTS,
+            active_pane: 0,
+            target_tilt_deg: 0.5,
+            render_mode: RenderMode::CudaPtx,
+            smooth_bilinear: false,
+            dealias_enabled: false,
+            radar_opacity: 0.90,
+            storm_motion: StormMotion::default(),
+            camera: MercatorCamera::default(),
+            playing: false,
+            loop_mode: LoopMode::Forward,
+            loop_dir_forward: true,
+            playback_fps: 15.0,
+            current_frame_idx: 0,
+            feed_mode: DataFeedMode::Live,
+            current_site_id: "KTLX".to_owned(),
+            overlays: OverlaySettings::default(),
+            ruler: RulerState::default(),
+            hover_lat_lon: None,
+            show_right_drawer: true,
+            site_picker: SitePickerState::default(),
+            archive_modal: ArchiveModalState::default(),
+            selected_alert_id: None,
+            local_path_input: String::new(),
+            stress_frame_count: 2000,
+            status_banner: "Ready — VibeRadarIO".to_owned(),
+            loading_progress: None,
+        }
+    }
+}
+
+impl UiState {
+    /// Product currently selected in the focused pane.
+    #[inline]
+    pub fn active_product(&self) -> Product {
+        let idx = self.active_pane.min(self.pane_products.len() - 1);
+        self.pane_products[idx]
+    }
+
+    /// Assign a product to the focused pane.
+    #[inline]
+    pub fn set_active_product(&mut self, product: Product) {
+        let idx = self.active_pane.min(self.pane_products.len() - 1);
+        self.pane_products[idx] = product;
+    }
+
+    /// Clamped playback FPS in `1.0..=120.0`.
+    #[inline]
+    pub fn clamped_fps(&self) -> f32 {
+        self.playback_fps.clamp(1.0, 120.0)
+    }
+
+    /// Advance `current_frame_idx` by one playback step according to `loop_mode`.
+    pub fn step_playback(&mut self, total_frames: usize) {
+        if total_frames <= 1 {
+            self.current_frame_idx = 0;
+            return;
+        }
+        let last = total_frames - 1;
+        match self.loop_mode {
+            LoopMode::Forward => {
+                self.current_frame_idx = if self.current_frame_idx >= last {
+                    0
+                } else {
+                    self.current_frame_idx + 1
+                };
+            }
+            LoopMode::Rock => {
+                if self.loop_dir_forward {
+                    if self.current_frame_idx >= last {
+                        self.loop_dir_forward = false;
+                        self.current_frame_idx = last.saturating_sub(1);
+                    } else {
+                        self.current_frame_idx += 1;
+                    }
+                } else if self.current_frame_idx == 0 {
+                    self.loop_dir_forward = true;
+                    self.current_frame_idx = 1.min(last);
+                } else {
+                    self.current_frame_idx -= 1;
+                }
+            }
+        }
+    }
+
+    /// Step one frame backward (wrapping cleanly).
+    pub fn step_prev(&mut self, total_frames: usize) {
+        if total_frames <= 1 {
+            self.current_frame_idx = 0;
+            return;
+        }
+        self.current_frame_idx = if self.current_frame_idx == 0 {
+            total_frames - 1
+        } else {
+            self.current_frame_idx - 1
+        };
+    }
+
+    /// Step one frame forward (wrapping cleanly).
+    pub fn step_next(&mut self, total_frames: usize) {
+        if total_frames <= 1 {
+            self.current_frame_idx = 0;
+            return;
+        }
+        self.current_frame_idx = (self.current_frame_idx + 1) % total_frames;
+    }
+}
+
+/// Command queue emitted by toolbars, modals, and viewport interactions for the app engine to handle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiCommand {
+    SelectSite(String),
+    FetchLiveNow,
+    FetchRecentLoop(usize),
+    FetchArchiveWindow {
+        site_id: String,
+        date_ymd: String,
+        start_hhmm: String,
+        end_hhmm: String,
+        max_frames: usize,
+    },
+    LoadLocalDir(String),
+    LoadStressFrames(usize),
+    CancelLoading,
+    RefreshWarnings,
+    PreloadAllToVram,
+    ClearVramCache,
+    RecenterOnSite,
+    ResetZoom,
+    JumpToFrame(usize),
+}

@@ -1,0 +1,196 @@
+use crate::Product;
+
+/// Standard purple RGBA used for NEXRAD range-folded ("purple haze") velocity/SW gates.
+pub const fn range_folded_color() -> [u8; 4] {
+    [138, 43, 226, 215]
+}
+
+struct ColorStop {
+    value: f32,
+    rgba: [u8; 4],
+}
+
+const fn stop(value: f32, r: u8, g: u8, b: u8, a: u8) -> ColorStop {
+    ColorStop {
+        value,
+        rgba: [r, g, b, a],
+    }
+}
+
+/// Authentic RadarScope / NWS Super-Res Reflectivity ramp (-20 to +80 dBZ).
+const REF_STOPS: &[ColorStop] = &[
+    stop(-20.0, 20, 20, 30, 0),
+    stop(-5.0, 50, 70, 95, 0),
+    stop(0.0, 72, 106, 130, 90),
+    stop(5.0, 64, 156, 210, 175),
+    stop(10.0, 40, 195, 230, 215),
+    stop(15.0, 18, 220, 180, 230),
+    stop(20.0, 22, 220, 42, 240),
+    stop(25.0, 14, 175, 20, 245),
+    stop(30.0, 8, 128, 12, 250),
+    stop(35.0, 245, 245, 20, 255),
+    stop(40.0, 240, 190, 10, 255),
+    stop(45.0, 245, 118, 0, 255),
+    stop(50.0, 235, 22, 12, 255),
+    stop(55.0, 185, 0, 0, 255),
+    stop(60.0, 145, 0, 25, 255),
+    stop(65.0, 255, 0, 245, 255),
+    stop(70.0, 180, 80, 255, 255),
+    stop(75.0, 250, 250, 255, 255),
+    stop(80.0, 175, 235, 255, 255),
+];
+
+/// Classic RadarScope Base / Storm-Relative Velocity ramp (-64 to +64 m/s).
+const VEL_STOPS: &[ColorStop] = &[
+    stop(-64.0, 190, 245, 255, 255),
+    stop(-50.0, 0, 210, 255, 255),
+    stop(-36.0, 0, 255, 170, 255),
+    stop(-26.0, 0, 245, 45, 255),
+    stop(-16.0, 0, 190, 25, 255),
+    stop(-8.0, 15, 125, 25, 245),
+    stop(-2.0, 48, 80, 56, 235),
+    stop(0.0, 74, 78, 84, 225),
+    stop(2.0, 96, 56, 58, 235),
+    stop(8.0, 150, 25, 25, 245),
+    stop(16.0, 220, 20, 20, 255),
+    stop(26.0, 255, 55, 70, 255),
+    stop(36.0, 255, 120, 190, 255),
+    stop(50.0, 255, 200, 245, 255),
+    stop(64.0, 255, 250, 255, 255),
+];
+
+/// RadarScope Correlation Coefficient (CC / RhoHV) ramp tuned for TDS debris balls (0.20 to 1.05).
+const CC_STOPS: &[ColorStop] = &[
+    stop(0.20, 16, 16, 28, 220),
+    stop(0.45, 24, 48, 120, 240),
+    stop(0.60, 20, 110, 235, 250),
+    stop(0.75, 45, 215, 255, 255),
+    stop(0.84, 245, 240, 60, 255),
+    stop(0.90, 255, 145, 15, 255),
+    stop(0.94, 235, 40, 25, 255),
+    stop(0.97, 175, 12, 35, 255),
+    stop(0.99, 215, 100, 175, 255),
+    stop(1.01, 255, 195, 235, 255),
+    stop(1.05, 255, 250, 255, 255),
+];
+
+/// Differential Reflectivity (ZDR, -4 to +8 dB).
+const ZDR_STOPS: &[ColorStop] = &[
+    stop(-4.0, 45, 20, 115, 240),
+    stop(-2.0, 30, 85, 210, 245),
+    stop(-0.5, 70, 155, 215, 235),
+    stop(0.0, 105, 115, 125, 225),
+    stop(0.5, 35, 165, 55, 240),
+    stop(1.5, 190, 230, 25, 255),
+    stop(2.5, 250, 160, 10, 255),
+    stop(4.0, 235, 30, 25, 255),
+    stop(6.0, 230, 20, 210, 255),
+    stop(8.0, 255, 240, 255, 255),
+];
+
+/// Differential Phase (PHI, 0 to 360 deg).
+const PHI_STOPS: &[ColorStop] = &[
+    stop(0.0, 30, 35, 65, 220),
+    stop(45.0, 20, 110, 215, 245),
+    stop(90.0, 25, 210, 180, 250),
+    stop(150.0, 180, 235, 35, 255),
+    stop(210.0, 250, 130, 15, 255),
+    stop(270.0, 230, 30, 40, 255),
+    stop(320.0, 210, 50, 220, 255),
+    stop(360.0, 255, 230, 255, 255),
+];
+
+/// Spectrum Width (SW, 0 to 30 m/s).
+const SW_STOPS: &[ColorStop] = &[
+    stop(0.0, 35, 42, 52, 160),
+    stop(3.0, 55, 105, 130, 220),
+    stop(6.0, 40, 185, 90, 245),
+    stop(10.0, 240, 225, 35, 255),
+    stop(15.0, 250, 120, 15, 255),
+    stop(20.0, 235, 25, 30, 255),
+    stop(25.0, 225, 45, 235, 255),
+    stop(30.0, 255, 245, 255, 255),
+];
+
+/// Azimuthal Shear (-15 to +15 10^-3 s^-1) for rotation tracks & mesocyclones.
+const AZS_STOPS: &[ColorStop] = &[
+    stop(-15.0, 0, 235, 255, 255),
+    stop(-8.0, 25, 120, 255, 240),
+    stop(-3.0, 30, 55, 120, 150),
+    stop(-1.2, 20, 25, 40, 0),
+    stop(0.0, 20, 25, 40, 0),
+    stop(1.2, 40, 20, 25, 0),
+    stop(3.0, 220, 165, 15, 190),
+    stop(6.0, 250, 80, 10, 240),
+    stop(10.0, 245, 20, 65, 255),
+    stop(15.0, 255, 190, 255, 255),
+];
+
+fn stops_for(product: Product) -> &'static [ColorStop] {
+    match product {
+        Product::Reflectivity => REF_STOPS,
+        Product::Velocity | Product::StormRelativeVelocity => VEL_STOPS,
+        Product::CorrelationCoefficient => CC_STOPS,
+        Product::DifferentialReflectivity => ZDR_STOPS,
+        Product::DifferentialPhase => PHI_STOPS,
+        Product::SpectrumWidth => SW_STOPS,
+        Product::AzimuthalShear => AZS_STOPS,
+    }
+}
+
+/// Evaluate the piecewise-linear RGBA color table at physical `value`.
+pub fn sample_stops(product: Product, value: f32) -> [u8; 4] {
+    let stops = stops_for(product);
+    if value <= stops[0].value {
+        return stops[0].rgba;
+    }
+    let last = stops.len() - 1;
+    if value >= stops[last].value {
+        return stops[last].rgba;
+    }
+    for w in stops.windows(2) {
+        let a = &w[0];
+        let b = &w[1];
+        if value <= b.value {
+            let span = (b.value - a.value).max(1e-6);
+            let t = ((value - a.value) / span).clamp(0.0, 1.0);
+            let lerp = |c0: u8, c1: u8| -> u8 {
+                (c0 as f32 + (c1 as f32 - c0 as f32) * t).round().clamp(0.0, 255.0) as u8
+            };
+            return [
+                lerp(a.rgba[0], b.rgba[0]),
+                lerp(a.rgba[1], b.rgba[1]),
+                lerp(a.rgba[2], b.rgba[2]),
+                lerp(a.rgba[3], b.rgba[3]),
+            ];
+        }
+    }
+    stops[last].rgba
+}
+
+/// Pre-bake a 256-entry RGBA lookup table indexed directly by raw quantized `u8` gate code.
+/// Code `0` is always transparent nodata; code `1` is `range_folded_color()`.
+pub fn lut_for_product(product: Product, scale: f32, offset: f32) -> [[u8; 4]; 256] {
+    let mut lut = [[0u8; 4]; 256];
+    lut[0] = [0, 0, 0, 0];
+    lut[1] = range_folded_color();
+    for code in 2..=255u8 {
+        let phys = (code as f32) * scale + offset;
+        lut[code as usize] = sample_stops(product, phys);
+    }
+    lut
+}
+
+/// Smooth 256-step colorbar ramp spanning `product.value_range()` for HUD legends.
+pub fn display_ramp_256(product: Product) -> [[u8; 4]; 256] {
+    let (lo, hi) = product.value_range();
+    let mut ramp = [[0u8; 4]; 256];
+    for (i, slot) in ramp.iter_mut().enumerate() {
+        let t = i as f32 / 255.0;
+        let v = lo + (hi - lo) * t;
+        let mut c = sample_stops(product, v);
+        c[3] = 255;
+        *slot = c;
+    }
+    ramp
+}

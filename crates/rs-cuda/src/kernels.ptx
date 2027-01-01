@@ -1,0 +1,1131 @@
+// ============================================================================
+// RecastScope -- Hand-written CUDA PTX Kernels (PTX ISA 7.8, sm_75+)
+// ============================================================================
+// Kernels:
+//   1. rs_render_polar_mercator -- Polar-to-Mercator radar sweep rasterizer
+//      (nearest & bilinear, SRV velocity shift, Azimuthal Shear, RGBA LUT + opacity)
+//   2. rs_dealias_sweep         -- 2-pass GPU Doppler velocity dealiaser
+//      (Pass 0: radial continuity unfolding; Pass 1: 3-radial azimuthal median)
+//   3. rs_detect_azshear_tds    -- GPU azimuthal shear / TDS / Mesocyclone / Hail
+//      scanner emitting compact 28-byte candidates via global atomic counter
+// ============================================================================
+
+.version 7.8
+.target sm_75
+.address_size 64
+
+// ============================================================================
+// 1. rs_render_polar_mercator
+// ============================================================================
+.visible .entry rs_render_polar_mercator(
+    .param .u64 p_out_rgba,         // uint32_t* [width * height]
+    .param .u64 p_row_lat_rad,      // const float* [height]
+    .param .u64 p_row_cos_lat,      // const float* [height]
+    .param .u64 p_col_lon_rad,      // const float* [width]
+    .param .u64 p_azimuths,         // const float* [num_radials] sorted [0, 360)
+    .param .u64 p_gates,            // const uint8_t* [num_radials * num_gates]
+    .param .u64 p_lut,              // const uint32_t* [256]
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u32 p_num_radials,
+    .param .u32 p_num_gates,
+    .param .f32 p_site_lat_rad,
+    .param .f32 p_site_lon_rad,
+    .param .f32 p_site_sin_lat,
+    .param .f32 p_site_cos_lat,
+    .param .f32 p_inv_cos_elev,     // 1.0f / cos(elev_rad)
+    .param .f32 p_first_gate_m,
+    .param .f32 p_inv_gate_spacing, // 1.0f / gate_spacing_m
+    .param .f32 p_scale,            // sweep scale
+    .param .f32 p_offset,           // sweep offset
+    .param .f32 p_out_inv_scale,    // target LUT inv_scale
+    .param .f32 p_out_offset,       // target LUT offset
+    .param .f32 p_storm_u,          // storm east velocity m/s
+    .param .f32 p_storm_v,          // storm north velocity m/s
+    .param .u32 p_smooth,           // 0 = nearest, 1 = bilinear
+    .param .u32 p_mode,             // 0 = normal, 1 = SRV, 2 = AzimuthalShear
+    .param .u32 p_opacity_u8        // 0..=255
+)
+{
+    .reg .pred  %p<20>;
+    .reg .u32   %r<44>;
+    .reg .s32   %rs<8>;
+    .reg .u64   %rd<20>;
+    .reg .f32   %f<56>;
+
+    // Pixel coordinates (px, py)
+    mov.u32     %r0, %ctaid.x;
+    mov.u32     %r1, %ntid.x;
+    mov.u32     %r2, %tid.x;
+    mad.lo.u32  %r3, %r0, %r1, %r2;         // px
+
+    mov.u32     %r4, %ctaid.y;
+    mov.u32     %r5, %ntid.y;
+    mov.u32     %r6, %tid.y;
+    mad.lo.u32  %r7, %r4, %r5, %r6;         // py
+
+    ld.param.u32 %r8, [p_width];
+    ld.param.u32 %r9, [p_height];
+    setp.ge.u32  %p0, %r3, %r8;
+    setp.ge.u32  %p1, %r7, %r9;
+    or.pred      %p0, %p0, %p1;
+    @%p0 bra     L_R_EXIT;
+
+    // Output pixel byte address
+    mad.lo.u32   %r10, %r7, %r8, %r3;       // out_idx = py * width + px
+    mul.wide.u32 %rd0, %r10, 4;
+    ld.param.u64 %rd1, [p_out_rgba];
+    add.u64      %rd2, %rd1, %rd0;          // out_ptr
+
+    // Guard empty sweep
+    ld.param.u32 %r11, [p_num_radials];
+    ld.param.u32 %r12, [p_num_gates];
+    setp.eq.u32  %p2, %r11, 0;
+    setp.eq.u32  %p3, %r12, 0;
+    or.pred      %p2, %p2, %p3;
+    @%p2 bra     L_R_TRANSPARENT;
+
+    // Load precomputed exact Mercator row_lat_rad[py], row_cos_lat[py], col_lon_rad[px]
+    mul.wide.u32 %rd3, %r7, 4;
+    ld.param.u64 %rd4, [p_row_lat_rad];
+    add.u64      %rd5, %rd4, %rd3;
+    ld.global.f32 %f0, [%rd5];              // lat_rad
+
+    ld.param.u64 %rd4, [p_row_cos_lat];
+    add.u64      %rd5, %rd4, %rd3;
+    ld.global.f32 %f1, [%rd5];              // cos_lat
+
+    mul.wide.u32 %rd3, %r3, 4;
+    ld.param.u64 %rd4, [p_col_lon_rad];
+    add.u64      %rd5, %rd4, %rd3;
+    ld.global.f32 %f2, [%rd5];              // lon_rad
+
+    // dlat = lat_rad - site_lat_rad; dlon = lon_rad - site_lon_rad (wrapped to [-PI, PI])
+    ld.param.f32 %f3, [p_site_lat_rad];
+    ld.param.f32 %f4, [p_site_lon_rad];
+    sub.f32      %f5, %f0, %f3;             // dlat
+    sub.f32      %f6, %f2, %f4;             // dlon
+
+    setp.gt.f32  %p4, %f6, 0f40490FDB;      // dlon > PI
+    sub.f32      %f7, %f6, 0f40C90FDB;      // dlon - 2*PI
+    selp.f32     %f6, %f7, %f6, %p4;
+    setp.lt.f32  %p4, %f6, 0fC0490FDB;      // dlon < -PI
+    add.f32      %f7, %f6, 0f40C90FDB;      // dlon + 2*PI
+    selp.f32     %f6, %f7, %f6, %p4;
+
+    // Spherical tangent components (accurate to < 0.02 deg over full 460 km NEXRAD umbrella):
+    //   bx = dlon * cos_lat
+    //   by = dlat + 0.5 * site_sin_lat * cos_lat * dlon^2
+    //   ang = sqrt(dlat^2 + site_cos_lat * cos_lat * dlon^2)
+    ld.param.f32 %f8, [p_site_sin_lat];
+    ld.param.f32 %f9, [p_site_cos_lat];
+    mul.f32      %f10, %f6, %f1;            // bx = dlon * cos_lat
+    mul.f32      %f11, %f6, %f6;            // dlon2 = dlon * dlon
+    mul.f32      %f12, %f8, %f1;            // site_sin_lat * cos_lat
+    mul.f32      %f12, %f12, 0f3F000000;    // 0.5 * site_sin_lat * cos_lat
+    fma.rn.f32   %f13, %f12, %f11, %f5;     // by
+
+    mul.f32      %f14, %f5, %f5;            // dlat^2
+    mul.f32      %f15, %f9, %f1;            // site_cos_lat * cos_lat
+    fma.rn.f32   %f16, %f15, %f11, %f14;    // ang2
+    sqrt.approx.f32 %f17, %f16;             // ang (radians)
+
+    // slant_range_m = ang * EARTH_RADIUS_M * inv_cos_elev
+    ld.param.f32 %f18, [p_inv_cos_elev];
+    mul.f32      %f19, %f17, 0f4AC26D82;    // ground_range_m = ang * 6371008.8
+    mul.f32      %f20, %f19, %f18;          // slant_range_m
+
+    // Fractional gate index gf = (slant_range_m - first_gate_m) * inv_gate_spacing
+    ld.param.f32 %f21, [p_first_gate_m];
+    ld.param.f32 %f22, [p_inv_gate_spacing];
+    sub.f32      %f23, %f20, %f21;
+    mul.f32      %f24, %f23, %f22;          // gf
+
+    cvt.rn.f32.u32 %f25, %r12;              // (float)num_gates
+    setp.lt.f32  %p5, %f24, 0f00000000;     // gf < 0
+    setp.ge.f32  %p6, %f24, %f25;           // gf >= num_gates
+    or.pred      %p5, %p5, %p6;
+    @%p5 bra     L_R_TRANSPARENT;
+
+    // Azimuth clockwise from north: az_rad = atan2(bx, by) in [0, 2*PI)
+    // Uses Abramowitz & Stegun 4.4.49 minimax polynomial (< 0.0007 deg max error)
+    abs.f32      %f26, %f10;                // ax = |bx|
+    abs.f32      %f27, %f13;                // ay = |by|
+    max.f32      %f28, %f26, %f27;          // max_xy
+    setp.lt.f32  %p7, %f28, 0f2B8CBCCC;     // max_xy < 1e-12
+    @%p7 bra     L_R_AZ_ZERO;
+
+    min.f32      %f29, %f26, %f27;          // min_xy
+    div.rn.f32   %f30, %f29, %f28;          // u = min_xy / max_xy in [0, 1]
+    mul.f32      %f31, %f30, %f30;          // s = u^2
+
+    mov.f32      %f32, 0f3CAAAE5F;          //  0.0208351
+    fma.rn.f32   %f32, %f32, %f31, 0fBDAE5A36; // -0.0851330
+    fma.rn.f32   %f32, %f32, %f31, 0f3E3876E2; // +0.1801410
+    fma.rn.f32   %f32, %f32, %f31, 0fBEA91D04; // -0.3302995
+    fma.rn.f32   %f32, %f32, %f31, 0f3F7FF738; // +0.9998660
+    mul.f32      %f33, %f30, %f32;          // a = u * poly in [0, PI/4]
+
+    // Octant/quadrant reconstruction
+    setp.gt.f32  %p8, %f26, %f27;           // ax > ay
+    sub.f32      %f34, 0f3FC90FDB, %f33;    // PI/2 - a
+    selp.f32     %f33, %f34, %f33, %p8;
+
+    setp.lt.f32  %p8, %f13, 0f00000000;     // by < 0
+    sub.f32      %f34, 0f40490FDB, %f33;    // PI - a
+    selp.f32     %f33, %f34, %f33, %p8;
+
+    setp.lt.f32  %p8, %f10, 0f00000000;     // bx < 0
+    sub.f32      %f34, 0f40C90FDB, %f33;    // 2*PI - a
+    selp.f32     %f33, %f34, %f33, %p8;     // az_rad in [0, 2*PI)
+    bra          L_R_AZ_DONE;
+
+L_R_AZ_ZERO:
+    mov.f32      %f33, 0f00000000;
+
+L_R_AZ_DONE:
+    // az_deg = az_rad * (180 / PI), wrapped cleanly into [0, 360)
+    mul.f32      %f35, %f33, 0f42652EE1;    // az_deg
+    setp.ge.f32  %p8, %f35, 0f43B40000;     // >= 360
+    sub.f32      %f36, %f35, 0f43B40000;
+    selp.f32     %f35, %f36, %f35, %p8;
+    setp.lt.f32  %p8, %f35, 0f00000000;     // < 0
+    add.f32      %f36, %f35, 0f43B40000;
+    selp.f32     %f35, %f36, %f35, %p8;
+
+    // Binary search sorted p_azimuths[0..num_radials] for partition_point(az < az_deg)
+    ld.param.u64 %rd6, [p_azimuths];
+    mov.u32      %r13, 0;                   // lo = 0
+    mov.u32      %r14, %r11;                // hi = num_radials
+
+L_R_BSEARCH:
+    setp.ge.u32  %p9, %r13, %r14;
+    @%p9 bra     L_R_BSEARCH_DONE;
+    add.u32      %r15, %r13, %r14;
+    shr.u32      %r15, %r15, 1;             // mid = (lo + hi) >> 1
+    mul.wide.u32 %rd7, %r15, 4;
+    add.u64      %rd8, %rd6, %rd7;
+    ld.global.f32 %f37, [%rd8];             // azimuths[mid]
+    setp.lt.f32  %p10, %f37, %f35;          // azimuths[mid] < az_deg
+    add.u32      %r16, %r15, 1;
+    selp.u32     %r13, %r16, %r13, %p10;    // if lt: lo = mid + 1
+    selp.u32     %r14, %r14, %r15, %p10;    // else:  hi = mid
+    bra          L_R_BSEARCH;
+
+L_R_BSEARCH_DONE:
+    // r1 = (lo >= num_radials) ? 0 : lo
+    setp.ge.u32  %p10, %r13, %r11;
+    selp.u32     %r17, 0, %r13, %p10;       // r1
+
+    // r0 = (lo == 0) ? (num_radials - 1) : (lo - 1)
+    setp.eq.u32  %p10, %r13, 0;
+    sub.u32      %r18, %r11, 1;
+    sub.u32      %r19, %r13, 1;
+    selp.u32     %r20, %r18, %r19, %p10;    // r0
+
+    // Load az0 = azimuths[r0], az1 = azimuths[r1]
+    mul.wide.u32 %rd7, %r20, 4;
+    add.u64      %rd8, %rd6, %rd7;
+    ld.global.f32 %f38, [%rd8];             // az0
+
+    mul.wide.u32 %rd7, %r17, 4;
+    add.u64      %rd8, %rd6, %rd7;
+    ld.global.f32 %f39, [%rd8];             // az1
+
+    // Circular distances d0 = wrap(az_deg - az0), d1 = wrap(az1 - az_deg)
+    sub.f32      %f40, %f35, %f38;          // d0
+    setp.lt.f32  %p10, %f40, 0f00000000;
+    add.f32      %f41, %f40, 0f43B40000;
+    selp.f32     %f40, %f41, %f40, %p10;
+
+    sub.f32      %f42, %f39, %f35;          // d1
+    setp.lt.f32  %p10, %f42, 0f00000000;
+    add.f32      %f41, %f42, 0f43B40000;
+    selp.f32     %f42, %f41, %f42, %p10;
+
+    // Gap rejection (> 3.0 deg)
+    min.f32      %f43, %f40, %f42;
+    setp.gt.f32  %p10, %f43, 0f40400000;    // min_d > 3.0
+    @%p10 bra    L_R_TRANSPARENT;
+
+    // Nearest radial r_best
+    setp.le.f32  %p11, %f40, %f42;
+    selp.u32     %r21, %r20, %r17, %p11;    // r_best
+
+    // Azimuthal span & interpolation weight ta = d0 / (d0 + d1)
+    add.f32      %f44, %f40, %f42;          // span
+    setp.gt.f32  %p11, %f44, 0f3727C5AC;    // span > 1e-5
+    div.rn.f32   %f45, %f40, %f44;
+    selp.f32     %f45, %f45, 0f00000000, %p11; // ta
+
+    // Nearest gate index g_best = min((u32)gf, num_gates - 1)
+    cvt.rzi.u32.f32 %r22, %f24;
+    sub.u32      %r23, %r12, 1;             // num_gates - 1
+    min.u32      %r22, %r22, %r23;          // g_best
+
+    ld.param.u64 %rd9, [p_gates];
+    ld.param.u32 %r24, [p_mode];
+
+    // Check Azimuthal Shear mode (mode == 2)
+    setp.eq.u32  %p12, %r24, 2;
+    @%p12 bra    L_R_AZSHEAR;
+
+    // Check Bilinear mode (smooth != 0 && span <= 3.0)
+    ld.param.u32 %r25, [p_smooth];
+    setp.ne.u32  %p12, %r25, 0;
+    setp.le.f32  %p13, %f44, 0f40400000;
+    and.pred     %p12, %p12, %p13;
+    @!%p12 bra   L_R_NEAREST;
+
+    // Bilinear interpolation across (r0, r1) x (g0, g1)
+    sub.f32      %f46, %f24, 0f3F000000;    // g_pos = gf - 0.5
+    cvt.rmi.s32.f32 %rs0, %f46;             // floor(g_pos)
+    mov.b32      %rs1, %r23;                // (s32)(num_gates - 1)
+    max.s32      %rs0, %rs0, 0;
+    min.s32      %rs0, %rs0, %rs1;          // g0
+    mov.b32      %r26, %rs0;                // g0 (u32)
+    add.u32      %r27, %r26, 1;
+    min.u32      %r27, %r27, %r23;          // g1 = min(g0 + 1, num_gates - 1)
+
+    cvt.rn.f32.u32 %f47, %r26;              // (float)g0
+    sub.f32      %f48, %f46, %f47;          // tg = clamp(g_pos - g0, 0, 1)
+    max.f32      %f48, %f48, 0f00000000;
+    min.f32      %f48, %f48, 0f3F800000;
+
+    // Load 4 corner gate codes: c00, c01, c10, c11
+    mad.lo.u32   %r28, %r20, %r12, %r26;
+    cvt.u64.u32  %rd10, %r28;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r29, [%rd11];             // c00
+
+    mad.lo.u32   %r28, %r20, %r12, %r27;
+    cvt.u64.u32  %rd10, %r28;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r30, [%rd11];             // c01
+
+    mad.lo.u32   %r28, %r17, %r12, %r26;
+    cvt.u64.u32  %rd10, %r28;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r31, [%rd11];             // c10
+
+    mad.lo.u32   %r28, %r17, %r12, %r27;
+    cvt.u64.u32  %rd10, %r28;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r32, [%rd11];             // c11
+
+    // All 4 must be valid (>= 2); otherwise fall back to nearest
+    min.u32      %r33, %r29, %r30;
+    min.u32      %r34, %r31, %r32;
+    min.u32      %r33, %r33, %r34;
+    setp.lt.u32  %p14, %r33, 2;
+    @%p14 bra    L_R_NEAREST;
+
+    cvt.rn.f32.u32 %f49, %r29;              // f00
+    cvt.rn.f32.u32 %f50, %r30;              // f01
+    cvt.rn.f32.u32 %f51, %r31;              // f10
+    cvt.rn.f32.u32 %f52, %r32;              // f11
+
+    sub.f32      %f50, %f50, %f49;
+    fma.rn.f32   %f49, %f50, %f48, %f49;    // f0 = f00 + (f01 - f00) * tg
+    sub.f32      %f52, %f52, %f51;
+    fma.rn.f32   %f51, %f52, %f48, %f51;    // f1 = f10 + (f11 - f10) * tg
+    sub.f32      %f51, %f51, %f49;
+    fma.rn.f32   %f53, %f51, %f45, %f49;    // code_f = f0 + (f1 - f0) * ta
+    bra          L_R_POST_SAMPLE;
+
+L_R_NEAREST:
+    mad.lo.u32   %r28, %r21, %r12, %r22;    // r_best * num_gates + g_best
+    cvt.u64.u32  %rd10, %r28;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r35, [%rd11];             // code
+
+    // Nodata (0) or range-folded (1) bypass SRV and look up directly in LUT
+    setp.lt.u32  %p14, %r35, 2;
+    @%p14 bra    L_R_LUT_LOOKUP;
+    cvt.rn.f32.u32 %f53, %r35;              // code_f
+
+L_R_POST_SAMPLE:
+    // If SRV mode (mode == 1), subtract storm radial component and re-quantize
+    setp.eq.u32  %p15, %r24, 1;
+    @!%p15 bra   L_R_QUANT_DIRECT;
+
+    ld.param.f32 %f49, [p_scale];
+    ld.param.f32 %f50, [p_offset];
+    fma.rn.f32   %f51, %f53, %f49, %f50;    // phys_vel
+
+    sin.approx.f32 %f49, %f33;              // sin(az_rad)
+    cos.approx.f32 %f50, %f33;              // cos(az_rad)
+    ld.param.f32 %f52, [p_storm_u];
+    ld.param.f32 %f54, [p_storm_v];
+    mul.f32      %f54, %f54, %f50;          // storm_v * cos(az)
+    fma.rn.f32   %f54, %f52, %f49, %f54;    // storm_radial = u*sin + v*cos
+    sub.f32      %f51, %f51, %f54;          // srv_vel = phys_vel - storm_radial
+
+    ld.param.f32 %f49, [p_out_offset];
+    ld.param.f32 %f50, [p_out_inv_scale];
+    sub.f32      %f53, %f51, %f49;
+    mul.f32      %f53, %f53, %f50;          // re-quantized float code
+
+L_R_QUANT_DIRECT:
+    max.f32      %f53, %f53, 0f40000000;    // clamp >= 2.0
+    min.f32      %f53, %f53, 0f437F0000;    // clamp <= 255.0
+    cvt.rni.u32.f32 %r35, %f53;             // final code in 2..=255
+    bra          L_R_LUT_LOOKUP;
+
+L_R_AZSHEAR:
+    // On-the-fly Azimuthal Shear from Velocity sweep:
+    // shear_1e3 = ((v[r_next, g] - v[r_prev, g]) / (d_az_rad * slant_range_m)) * 1000
+    setp.lt.f32  %p15, %f20, 0f447A0000;    // slant_range_m < 1000.0
+    @%p15 bra    L_R_TRANSPARENT;
+
+    // r_prev, r_next with circular wrap
+    setp.eq.u32  %p15, %r21, 0;
+    sub.u32      %r26, %r11, 1;
+    sub.u32      %r27, %r21, 1;
+    selp.u32     %r28, %r26, %r27, %p15;    // r_prev
+
+    add.u32      %r29, %r21, 1;
+    setp.ge.u32  %p15, %r29, %r11;
+    selp.u32     %r30, 0, %r29, %p15;       // r_next
+
+    mad.lo.u32   %r31, %r28, %r12, %r22;
+    cvt.u64.u32  %rd10, %r31;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r32, [%rd11];             // c_prev
+
+    mad.lo.u32   %r31, %r30, %r12, %r22;
+    cvt.u64.u32  %rd10, %r31;
+    add.u64      %rd11, %rd9, %rd10;
+    ld.global.u8 %r33, [%rd11];             // c_next
+
+    min.u32      %r34, %r32, %r33;
+    setp.lt.u32  %p15, %r34, 2;
+    @%p15 bra    L_R_TRANSPARENT;
+
+    mul.wide.u32 %rd10, %r28, 4;
+    add.u64      %rd11, %rd6, %rd10;
+    ld.global.f32 %f46, [%rd11];            // az_prev
+
+    mul.wide.u32 %rd10, %r30, 4;
+    add.u64      %rd11, %rd6, %rd10;
+    ld.global.f32 %f47, [%rd11];            // az_next
+
+    sub.f32      %f48, %f47, %f46;          // d_az_deg
+    setp.le.f32  %p15, %f48, 0f00000000;
+    add.f32      %f49, %f48, 0f43B40000;
+    selp.f32     %f48, %f49, %f48, %p15;
+
+    setp.lt.f32  %p15, %f48, 0f3D4CCCCD;    // < 0.05 deg
+    setp.gt.f32  %p16, %f48, 0f40C00000;    // > 6.0 deg
+    or.pred      %p15, %p15, %p16;
+    @%p15 bra    L_R_TRANSPARENT;
+
+    cvt.rn.f32.u32 %f49, %r33;              // (float)c_next
+    cvt.rn.f32.u32 %f50, %r32;              // (float)c_prev
+    sub.f32      %f49, %f49, %f50;
+    ld.param.f32 %f51, [p_scale];
+    mul.f32      %f49, %f49, %f51;          // dv (m/s)
+
+    mul.f32      %f50, %f48, 0f3C8EFA35;    // d_az_rad = d_az_deg * PI/180
+    mul.f32      %f50, %f50, %f20;          // arc_m = d_az_rad * slant_range_m
+    div.rn.f32   %f51, %f49, %f50;          // shear (1/s)
+    mul.f32      %f51, %f51, 0f447A0000;    // shear_1e3 (1e-3 / s)
+
+    ld.param.f32 %f49, [p_out_offset];
+    ld.param.f32 %f50, [p_out_inv_scale];
+    sub.f32      %f53, %f51, %f49;
+    mul.f32      %f53, %f53, %f50;
+    max.f32      %f53, %f53, 0f40000000;
+    min.f32      %f53, %f53, 0f437F0000;
+    cvt.rni.u32.f32 %r35, %f53;
+
+L_R_LUT_LOOKUP:
+    // Lookup RGBA u32 from 256-entry LUT
+    ld.param.u64 %rd12, [p_lut];
+    mul.wide.u32 %rd13, %r35, 4;
+    add.u64      %rd14, %rd12, %rd13;
+    ld.global.u32 %r36, [%rd14];            // rgba
+
+    // Apply opacity_u8 scaling to alpha byte when opacity < 255
+    ld.param.u32 %r37, [p_opacity_u8];
+    setp.lt.u32  %p17, %r37, 255;
+    setp.ne.u32  %p18, %r36, 0;
+    and.pred     %p17, %p17, %p18;
+    @!%p17 bra   L_R_STORE;
+
+    shr.u32      %r38, %r36, 24;            // a = rgba >> 24
+    mad.lo.u32   %r38, %r38, %r37, 128;     // a * opacity_u8 + 128
+    mul.lo.u32   %r38, %r38, 257;
+    shr.u32      %r38, %r38, 16;            // exact / 255
+    shl.b32      %r38, %r38, 24;
+    and.b32      %r36, %r36, 0x00FFFFFF;
+    or.b32       %r36, %r36, %r38;
+
+L_R_STORE:
+    st.global.u32 [%rd2], %r36;
+    ret;
+
+L_R_TRANSPARENT:
+    mov.u32      %r36, 0;
+    st.global.u32 [%rd2], %r36;
+
+L_R_EXIT:
+    ret;
+}
+
+// ============================================================================
+// 2. rs_dealias_sweep
+// ============================================================================
+// 1 thread per radial.
+//   pass_mode == 0: Radial continuity unfolding (src -> dst)
+//   pass_mode == 1: 3-radial azimuthal median consistency check (src -> dst)
+// ============================================================================
+.visible .entry rs_dealias_sweep(
+    .param .u64 p_src_gates,
+    .param .u64 p_dst_gates,
+    .param .u32 p_num_radials,
+    .param .u32 p_num_gates,
+    .param .f32 p_nyquist_mps,
+    .param .f32 p_scale,
+    .param .f32 p_offset,
+    .param .f32 p_inv_scale,
+    .param .u32 p_pass_mode
+)
+{
+    .reg .pred  %p<12>;
+    .reg .u32   %r<24>;
+    .reg .u64   %rd<12>;
+    .reg .f32   %f<24>;
+
+    mov.u32     %r0, %ctaid.x;
+    mov.u32     %r1, %ntid.x;
+    mov.u32     %r2, %tid.x;
+    mad.lo.u32  %r3, %r0, %r1, %r2;         // r = radial index
+
+    ld.param.u32 %r4, [p_num_radials];
+    setp.ge.u32  %p0, %r3, %r4;
+    @%p0 bra     L_D_EXIT;
+
+    ld.param.u32 %r5, [p_num_gates];
+    setp.eq.u32  %p0, %r5, 0;
+    @%p0 bra     L_D_EXIT;
+
+    ld.param.u64 %rd0, [p_src_gates];
+    ld.param.u64 %rd1, [p_dst_gates];
+    ld.param.f32 %f0, [p_nyquist_mps];
+    ld.param.f32 %f1, [p_scale];
+    ld.param.f32 %f2, [p_offset];
+    ld.param.f32 %f3, [p_inv_scale];
+    mul.f32      %f4, %f0, 0f40000000;      // two_nyq = 2 * nyq
+    neg.f32      %f5, %f0;                  // neg_nyq = -nyq
+
+    // Row base pointers for radial r
+    mul.wide.u32 %rd2, %r3, %r5;            // r * num_gates
+    add.u64      %rd3, %rd0, %rd2;          // src_row
+    add.u64      %rd4, %rd1, %rd2;          // dst_row
+
+    ld.param.u32 %r6, [p_pass_mode];
+    setp.ne.u32  %p1, %r6, 0;
+    @%p1 bra     L_D_PASS1;
+
+    // ------------------------------------------------------------------
+    // Pass 0: Radial continuity unfolding along gate g = 0..num_gates-1
+    // ------------------------------------------------------------------
+    mov.u32      %r7, 0;                    // g = 0
+    mov.u32      %r8, 0;                    // has_ref = 0
+    mov.u32      %r9, 0;                    // gap = 0
+    mov.f32      %f6, 0f00000000;           // ref_v = 0.0
+
+L_D_P0_LOOP:
+    setp.ge.u32  %p2, %r7, %r5;
+    @%p2 bra     L_D_EXIT;
+
+    cvt.u64.u32  %rd5, %r7;
+    add.u64      %rd6, %rd3, %rd5;
+    add.u64      %rd7, %rd4, %rd5;
+    ld.global.u8 %r10, [%rd6];              // code
+
+    setp.lt.u32  %p3, %r10, 2;
+    @!%p3 bra    L_D_P0_VALID;
+
+    st.global.u8 [%rd7], %r10;
+    add.u32      %r9, %r9, 1;               // gap++
+    setp.gt.u32  %p4, %r9, 24;
+    selp.u32     %r8, 0, %r8, %p4;          // reset has_ref after long nodata gap
+    add.u32      %r7, %r7, 1;
+    bra          L_D_P0_LOOP;
+
+L_D_P0_VALID:
+    mov.u32      %r9, 0;                    // gap = 0
+    cvt.rn.f32.u32 %f7, %r10;
+    fma.rn.f32   %f8, %f7, %f1, %f2;        // v = code * scale + offset
+
+    setp.eq.u32  %p4, %r8, 0;
+    @!%p4 bra    L_D_P0_UNFOLD;
+
+    mov.f32      %f6, %f8;                  // ref_v = v
+    mov.u32      %r8, 1;                    // has_ref = 1
+    st.global.u8 [%rd7], %r10;
+    add.u32      %r7, %r7, 1;
+    bra          L_D_P0_LOOP;
+
+L_D_P0_UNFOLD:
+    // Up to 2 Nyquist folds in either direction
+    sub.f32      %f9, %f8, %f6;             // diff = v - ref_v
+    setp.gt.f32  %p5, %f9, %f0;
+    sub.f32      %f10, %f8, %f4;
+    selp.f32     %f8, %f10, %f8, %p5;
+
+    sub.f32      %f9, %f8, %f6;
+    setp.gt.f32  %p5, %f9, %f0;
+    sub.f32      %f10, %f8, %f4;
+    selp.f32     %f8, %f10, %f8, %p5;
+
+    sub.f32      %f9, %f8, %f6;
+    setp.lt.f32  %p5, %f9, %f5;
+    add.f32      %f10, %f8, %f4;
+    selp.f32     %f8, %f10, %f8, %p5;
+
+    sub.f32      %f9, %f8, %f6;
+    setp.lt.f32  %p5, %f9, %f5;
+    add.f32      %f10, %f8, %f4;
+    selp.f32     %f8, %f10, %f8, %p5;
+
+    // Smooth running reference: ref_v = 0.45 * v + 0.55 * ref_v
+    mul.f32      %f11, %f6, 0f3F0CCCCD;
+    fma.rn.f32   %f6, %f8, 0f3EE66666, %f11;
+
+    // Re-encode to u8 in 2..=255
+    sub.f32      %f12, %f8, %f2;
+    mul.f32      %f12, %f12, %f3;
+    max.f32      %f12, %f12, 0f40000000;
+    min.f32      %f12, %f12, 0f437F0000;
+    cvt.rni.u32.f32 %r11, %f12;
+    st.global.u8 [%rd7], %r11;
+
+    add.u32      %r7, %r7, 1;
+    bra          L_D_P0_LOOP;
+
+    // ------------------------------------------------------------------
+    // Pass 1: 3-radial azimuthal median consistency check
+    // ------------------------------------------------------------------
+L_D_PASS1:
+    // r_prev, r_next with circular wrap
+    setp.eq.u32  %p2, %r3, 0;
+    sub.u32      %r12, %r4, 1;
+    sub.u32      %r13, %r3, 1;
+    selp.u32     %r14, %r12, %r13, %p2;     // r_prev
+
+    add.u32      %r15, %r3, 1;
+    setp.ge.u32  %p2, %r15, %r4;
+    selp.u32     %r16, 0, %r15, %p2;        // r_next
+
+    mul.wide.u32 %rd5, %r14, %r5;
+    add.u64      %rd8, %rd0, %rd5;          // src_prev_row
+    mul.wide.u32 %rd5, %r16, %r5;
+    add.u64      %rd9, %rd0, %rd5;          // src_next_row
+
+    mul.f32      %f13, %f0, 0f3F933333;     // az_thresh = 1.15 * nyq
+    neg.f32      %f14, %f13;                // neg_az_thresh
+    mov.u32      %r7, 0;                    // g = 0
+
+L_D_P1_LOOP:
+    setp.ge.u32  %p2, %r7, %r5;
+    @%p2 bra     L_D_EXIT;
+
+    cvt.u64.u32  %rd5, %r7;
+    add.u64      %rd6, %rd3, %rd5;
+    add.u64      %rd7, %rd4, %rd5;
+    ld.global.u8 %r10, [%rd6];              // c_cur
+
+    setp.lt.u32  %p3, %r10, 2;
+    @%p3 bra     L_D_P1_COPY;
+
+    add.u64      %rd10, %rd8, %rd5;
+    ld.global.u8 %r17, [%rd10];             // c_prev
+    add.u64      %rd11, %rd9, %rd5;
+    ld.global.u8 %r18, [%rd11];             // c_next
+
+    min.u32      %r19, %r17, %r18;
+    setp.lt.u32  %p4, %r19, 2;
+    @%p4 bra     L_D_P1_COPY;
+
+    cvt.rn.f32.u32 %f7, %r10;
+    fma.rn.f32   %f8, %f7, %f1, %f2;        // v
+    cvt.rn.f32.u32 %f15, %r17;
+    fma.rn.f32   %f15, %f15, %f1, %f2;      // v_prev
+    cvt.rn.f32.u32 %f16, %r18;
+    fma.rn.f32   %f16, %f16, %f1, %f2;      // v_next
+
+    // Only snap when flanking radials agree (|v_prev - v_next| < nyq), preserving true couplets
+    sub.f32      %f17, %f15, %f16;
+    abs.f32      %f17, %f17;
+    setp.ge.f32  %p5, %f17, %f0;
+    @%p5 bra     L_D_P1_COPY;
+
+    add.f32      %f18, %f15, %f16;
+    mul.f32      %f18, %f18, 0f3F000000;    // v_cons = 0.5 * (v_prev + v_next)
+    sub.f32      %f19, %f8, %f18;           // diff = v - v_cons
+
+    setp.gt.f32  %p6, %f19, %f13;           // diff > 1.15 * nyq
+    sub.f32      %f20, %f8, %f4;
+    selp.f32     %f8, %f20, %f8, %p6;
+
+    setp.lt.f32  %p7, %f19, %f14;           // diff < -1.15 * nyq
+    add.f32      %f20, %f8, %f4;
+    selp.f32     %f8, %f20, %f8, %p7;
+
+    sub.f32      %f12, %f8, %f2;
+    mul.f32      %f12, %f12, %f3;
+    max.f32      %f12, %f12, 0f40000000;
+    min.f32      %f12, %f12, 0f437F0000;
+    cvt.rni.u32.f32 %r10, %f12;
+
+L_D_P1_COPY:
+    st.global.u8 [%rd7], %r10;
+    add.u32      %r7, %r7, 1;
+    bra          L_D_P1_LOOP;
+
+L_D_EXIT:
+    ret;
+}
+
+// ============================================================================
+// 3. rs_detect_azshear_tds
+// ============================================================================
+// Scans (primary_nr, primary_ng) in VRAM to compute azimuthal shear and detect:
+//   kind = 0: TDS (Tornado Debris Signature: strong shear + REF >= 35 + CC in [0.20, 0.85])
+//   kind = 1: Mesocyclone (strong shear + REF >= 25 when REF present)
+//   kind = 2: HailCore (REF >= 60 dBZ + CC >= 0.70 when CC present)
+//
+// Emits 28-byte GpuCandidate structs:
+//   offset 0:  u32 radial
+//   offset 4:  u32 gate
+//   offset 8:  u32 kind
+//   offset 12: f32 strength
+//   offset 16: f32 ref_dbz
+//   offset 20: f32 cc
+//   offset 24: f32 shear_1e3
+// ============================================================================
+.visible .entry rs_detect_azshear_tds(
+    .param .u64 p_vel_az,
+    .param .u64 p_vel_gates,        // 0 if no velocity sweep (falls back to ref-only hail scan)
+    .param .u32 p_vel_nr,
+    .param .u32 p_vel_ng,
+    .param .f32 p_vel_first_m,
+    .param .f32 p_vel_spacing_m,
+    .param .f32 p_vel_scale,
+    .param .f32 p_vel_offset,
+    .param .u64 p_ref_az,
+    .param .u64 p_ref_gates,        // 0 if no reflectivity sweep
+    .param .u32 p_ref_nr,
+    .param .u32 p_ref_ng,
+    .param .f32 p_ref_first_m,
+    .param .f32 p_ref_inv_spacing,
+    .param .f32 p_ref_scale,
+    .param .f32 p_ref_offset,
+    .param .u64 p_cc_az,
+    .param .u64 p_cc_gates,         // 0 if no CC sweep
+    .param .u32 p_cc_nr,
+    .param .u32 p_cc_ng,
+    .param .f32 p_cc_first_m,
+    .param .f32 p_cc_inv_spacing,
+    .param .f32 p_cc_scale,
+    .param .f32 p_cc_offset,
+    .param .u64 p_out_count,        // uint32_t* atomic counter
+    .param .u64 p_out_candidates,   // GpuCandidate* [max_candidates]
+    .param .u32 p_max_candidates
+)
+{
+    .reg .pred  %p<24>;
+    .reg .u32   %r<44>;
+    .reg .u64   %rd<20>;
+    .reg .f32   %f<36>;
+
+    // Thread (g, r)
+    mov.u32     %r0, %ctaid.x;
+    mov.u32     %r1, %ntid.x;
+    mov.u32     %r2, %tid.x;
+    mad.lo.u32  %r3, %r0, %r1, %r2;         // g (gate)
+
+    mov.u32     %r4, %ctaid.y;
+    mov.u32     %r5, %ntid.y;
+    mov.u32     %r6, %tid.y;
+    mad.lo.u32  %r7, %r4, %r5, %r6;         // r (radial)
+
+    ld.param.u32 %r8, [p_vel_nr];
+    ld.param.u32 %r9, [p_vel_ng];
+    setp.ge.u32  %p0, %r7, %r8;
+    setp.ge.u32  %p1, %r3, %r9;
+    or.pred      %p0, %p0, %p1;
+    @%p0 bra     L_S_EXIT;
+
+    // Slant range = vel_first_m + (g + 0.5) * vel_spacing_m
+    cvt.rn.f32.u32 %f0, %r3;
+    add.f32      %f0, %f0, 0f3F000000;
+    ld.param.f32 %f1, [p_vel_spacing_m];
+    ld.param.f32 %f2, [p_vel_first_m];
+    fma.rn.f32   %f3, %f0, %f1, %f2;        // slant_m
+
+    // Ignore cone-of-silence (< 3 km) and far range (> 250 km)
+    setp.lt.f32  %p2, %f3, 0f453B8000;      // < 3000.0
+    setp.gt.f32  %p3, %f3, 0f48742400;      // > 250000.0
+    or.pred      %p2, %p2, %p3;
+    @%p2 bra     L_S_EXIT;
+
+    // Primary azimuth az_deg = vel_az[r]
+    ld.param.u64 %rd0, [p_vel_az];
+    mul.wide.u32 %rd1, %r7, 4;
+    add.u64      %rd2, %rd0, %rd1;
+    ld.global.f32 %f4, [%rd2];              // az_deg
+
+    // ------------------------------------------------------------------
+    // 1. Azimuthal Shear from Velocity sweep (when p_vel_gates != 0)
+    // ------------------------------------------------------------------
+    mov.u32      %r10, 0;                   // has_shear = 0
+    mov.f32      %f5, 0f00000000;           // shear_1e3 = 0.0
+    mov.f32      %f6, 0f00000000;           // dv_abs = 0.0
+
+    ld.param.u64 %rd3, [p_vel_gates];
+    setp.eq.u64  %p4, %rd3, 0;
+    @%p4 bra     L_S_SAMPLE_REF;
+
+    // r_prev, r_next
+    setp.eq.u32  %p5, %r7, 0;
+    sub.u32      %r11, %r8, 1;
+    sub.u32      %r12, %r7, 1;
+    selp.u32     %r13, %r11, %r12, %p5;     // r_prev
+
+    add.u32      %r14, %r7, 1;
+    setp.ge.u32  %p5, %r14, %r8;
+    selp.u32     %r15, 0, %r14, %p5;        // r_next
+
+    mad.lo.u32   %r16, %r13, %r9, %r3;
+    cvt.u64.u32  %rd4, %r16;
+    add.u64      %rd5, %rd3, %rd4;
+    ld.global.u8 %r17, [%rd5];              // c_prev
+
+    mad.lo.u32   %r16, %r15, %r9, %r3;
+    cvt.u64.u32  %rd4, %r16;
+    add.u64      %rd5, %rd3, %rd4;
+    ld.global.u8 %r18, [%rd5];              // c_next
+
+    min.u32      %r19, %r17, %r18;
+    setp.lt.u32  %p5, %r19, 2;
+    @%p5 bra     L_S_SAMPLE_REF;
+
+    mul.wide.u32 %rd4, %r13, 4;
+    add.u64      %rd5, %rd0, %rd4;
+    ld.global.f32 %f7, [%rd5];              // az_prev
+
+    mul.wide.u32 %rd4, %r15, 4;
+    add.u64      %rd5, %rd0, %rd4;
+    ld.global.f32 %f8, [%rd5];              // az_next
+
+    sub.f32      %f9, %f8, %f7;             // d_az_deg
+    setp.le.f32  %p5, %f9, 0f00000000;
+    add.f32      %f10, %f9, 0f43B40000;
+    selp.f32     %f9, %f10, %f9, %p5;
+
+    setp.lt.f32  %p5, %f9, 0f3DCCCCCD;      // < 0.1 deg
+    setp.gt.f32  %p6, %f9, 0f40C00000;      // > 6.0 deg
+    or.pred      %p5, %p5, %p6;
+    @%p5 bra     L_S_SAMPLE_REF;
+
+    cvt.rn.f32.u32 %f11, %r18;              // (float)c_next
+    cvt.rn.f32.u32 %f12, %r17;              // (float)c_prev
+    sub.f32      %f11, %f11, %f12;
+    ld.param.f32 %f13, [p_vel_scale];
+    mul.f32      %f11, %f11, %f13;          // dv (m/s)
+    abs.f32      %f6, %f11;                 // dv_abs
+
+    mul.f32      %f14, %f9, 0f3C8EFA35;     // d_az_rad
+    mul.f32      %f14, %f14, %f3;           // arc_m
+    div.rn.f32   %f15, %f11, %f14;
+    mul.f32      %f5, %f15, 0f447A0000;     // shear_1e3
+    mov.u32      %r10, 1;                   // has_shear = 1
+
+    // ------------------------------------------------------------------
+    // 2. Sample Reflectivity at (az_deg, slant_m) when p_ref_gates != 0
+    // ------------------------------------------------------------------
+L_S_SAMPLE_REF:
+    mov.f32      %f16, 0fC479C000;          // ref_dbz = -999.0 (unavailable)
+    ld.param.u64 %rd6, [p_ref_gates];
+    setp.eq.u64  %p7, %rd6, 0;
+    @%p7 bra     L_S_SAMPLE_CC;
+
+    ld.param.u32 %r20, [p_ref_nr];
+    ld.param.u32 %r21, [p_ref_ng];
+    setp.eq.u32  %p7, %r20, 0;
+    setp.eq.u32  %p8, %r21, 0;
+    or.pred      %p7, %p7, %p8;
+    @%p7 bra     L_S_SAMPLE_CC;
+
+    ld.param.f32 %f17, [p_ref_first_m];
+    ld.param.f32 %f18, [p_ref_inv_spacing];
+    sub.f32      %f19, %f3, %f17;
+    mul.f32      %f19, %f19, %f18;          // g_ref_f
+    cvt.rn.f32.u32 %f20, %r21;
+    setp.lt.f32  %p7, %f19, 0f00000000;
+    setp.ge.f32  %p8, %f19, %f20;
+    or.pred      %p7, %p7, %p8;
+    @%p7 bra     L_S_SAMPLE_CC;
+    cvt.rzi.u32.f32 %r22, %f19;             // g_ref
+
+    // Binary search p_ref_az for az_deg
+    ld.param.u64 %rd7, [p_ref_az];
+    mov.u32      %r23, 0;                   // lo
+    mov.u32      %r24, %r20;                // hi
+
+L_S_REF_BS:
+    setp.ge.u32  %p8, %r23, %r24;
+    @%p8 bra     L_S_REF_BS_DONE;
+    add.u32      %r25, %r23, %r24;
+    shr.u32      %r25, %r25, 1;
+    mul.wide.u32 %rd8, %r25, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f21, [%rd9];
+    setp.lt.f32  %p9, %f21, %f4;
+    add.u32      %r26, %r25, 1;
+    selp.u32     %r23, %r26, %r23, %p9;
+    selp.u32     %r24, %r24, %r25, %p9;
+    bra          L_S_REF_BS;
+
+L_S_REF_BS_DONE:
+    setp.ge.u32  %p9, %r23, %r20;
+    selp.u32     %r27, 0, %r23, %p9;        // r1
+    setp.eq.u32  %p9, %r23, 0;
+    sub.u32      %r28, %r20, 1;
+    sub.u32      %r29, %r23, 1;
+    selp.u32     %r30, %r28, %r29, %p9;     // r0
+
+    mul.wide.u32 %rd8, %r30, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f21, [%rd9];             // az0
+    mul.wide.u32 %rd8, %r27, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f22, [%rd9];             // az1
+
+    sub.f32      %f23, %f4, %f21;
+    setp.lt.f32  %p9, %f23, 0f00000000;
+    add.f32      %f24, %f23, 0f43B40000;
+    selp.f32     %f23, %f24, %f23, %p9;     // d0
+
+    sub.f32      %f25, %f22, %f4;
+    setp.lt.f32  %p9, %f25, 0f00000000;
+    add.f32      %f24, %f25, 0f43B40000;
+    selp.f32     %f25, %f24, %f25, %p9;     // d1
+
+    min.f32      %f24, %f23, %f25;
+    setp.gt.f32  %p9, %f24, 0f40400000;     // > 3.0 deg
+    @%p9 bra     L_S_SAMPLE_CC;
+
+    setp.le.f32  %p9, %f23, %f25;
+    selp.u32     %r31, %r30, %r27, %p9;     // r_ref
+    mad.lo.u32   %r32, %r31, %r21, %r22;
+    cvt.u64.u32  %rd8, %r32;
+    add.u64      %rd9, %rd6, %rd8;
+    ld.global.u8 %r33, [%rd9];              // c_ref
+    setp.lt.u32  %p9, %r33, 2;
+    @%p9 bra     L_S_SAMPLE_CC;
+
+    cvt.rn.f32.u32 %f26, %r33;
+    ld.param.f32 %f27, [p_ref_scale];
+    ld.param.f32 %f28, [p_ref_offset];
+    fma.rn.f32   %f16, %f26, %f27, %f28;    // ref_dbz
+
+    // ------------------------------------------------------------------
+    // 3. Sample CC at (az_deg, slant_m) when p_cc_gates != 0
+    // ------------------------------------------------------------------
+L_S_SAMPLE_CC:
+    mov.f32      %f29, 0fBF800000;          // cc = -1.0 (unavailable)
+    ld.param.u64 %rd10, [p_cc_gates];
+    setp.eq.u64  %p10, %rd10, 0;
+    @%p10 bra    L_S_CLASSIFY;
+
+    ld.param.u32 %r20, [p_cc_nr];
+    ld.param.u32 %r21, [p_cc_ng];
+    setp.eq.u32  %p10, %r20, 0;
+    setp.eq.u32  %p11, %r21, 0;
+    or.pred      %p10, %p10, %p11;
+    @%p10 bra    L_S_CLASSIFY;
+
+    ld.param.f32 %f17, [p_cc_first_m];
+    ld.param.f32 %f18, [p_cc_inv_spacing];
+    sub.f32      %f19, %f3, %f17;
+    mul.f32      %f19, %f19, %f18;
+    cvt.rn.f32.u32 %f20, %r21;
+    setp.lt.f32  %p10, %f19, 0f00000000;
+    setp.ge.f32  %p11, %f19, %f20;
+    or.pred      %p10, %p10, %p11;
+    @%p10 bra    L_S_CLASSIFY;
+    cvt.rzi.u32.f32 %r22, %f19;             // g_cc
+
+    ld.param.u64 %rd7, [p_cc_az];
+    mov.u32      %r23, 0;
+    mov.u32      %r24, %r20;
+
+L_S_CC_BS:
+    setp.ge.u32  %p11, %r23, %r24;
+    @%p11 bra    L_S_CC_BS_DONE;
+    add.u32      %r25, %r23, %r24;
+    shr.u32      %r25, %r25, 1;
+    mul.wide.u32 %rd8, %r25, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f21, [%rd9];
+    setp.lt.f32  %p12, %f21, %f4;
+    add.u32      %r26, %r25, 1;
+    selp.u32     %r23, %r26, %r23, %p12;
+    selp.u32     %r24, %r24, %r25, %p12;
+    bra          L_S_CC_BS;
+
+L_S_CC_BS_DONE:
+    setp.ge.u32  %p12, %r23, %r20;
+    selp.u32     %r27, 0, %r23, %p12;
+    setp.eq.u32  %p12, %r23, 0;
+    sub.u32      %r28, %r20, 1;
+    sub.u32      %r29, %r23, 1;
+    selp.u32     %r30, %r28, %r29, %p12;
+
+    mul.wide.u32 %rd8, %r30, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f21, [%rd9];
+    mul.wide.u32 %rd8, %r27, 4;
+    add.u64      %rd9, %rd7, %rd8;
+    ld.global.f32 %f22, [%rd9];
+
+    sub.f32      %f23, %f4, %f21;
+    setp.lt.f32  %p12, %f23, 0f00000000;
+    add.f32      %f24, %f23, 0f43B40000;
+    selp.f32     %f23, %f24, %f23, %p12;
+
+    sub.f32      %f25, %f22, %f4;
+    setp.lt.f32  %p12, %f25, 0f00000000;
+    add.f32      %f24, %f25, 0f43B40000;
+    selp.f32     %f25, %f24, %f25, %p12;
+
+    min.f32      %f24, %f23, %f25;
+    setp.gt.f32  %p12, %f24, 0f40400000;
+    @%p12 bra    L_S_CLASSIFY;
+
+    setp.le.f32  %p12, %f23, %f25;
+    selp.u32     %r31, %r30, %r27, %p12;
+    mad.lo.u32   %r32, %r31, %r21, %r22;
+    cvt.u64.u32  %rd8, %r32;
+    add.u64      %rd9, %rd10, %rd8;
+    ld.global.u8 %r33, [%rd9];
+    setp.lt.u32  %p12, %r33, 2;
+    @%p12 bra    L_S_CLASSIFY;
+
+    cvt.rn.f32.u32 %f26, %r33;
+    ld.param.f32 %f27, [p_cc_scale];
+    ld.param.f32 %f28, [p_cc_offset];
+    fma.rn.f32   %f29, %f26, %f27, %f28;    // cc_val
+
+    // ------------------------------------------------------------------
+    // 4. Classify TDS (kind=0), Mesocyclone (kind=1), HailCore (kind=2)
+    // ------------------------------------------------------------------
+L_S_CLASSIFY:
+    ld.param.u64 %rd12, [p_out_count];
+    ld.param.u64 %rd13, [p_out_candidates];
+    ld.param.u32 %r34, [p_max_candidates];
+
+    // Sanitized output ref_dbz & cc for candidate record
+    setp.le.f32  %p13, %f16, 0fC3FA0000;    // ref unavailable (<= -500.0)
+    selp.f32     %f30, 0f00000000, %f16, %p13; // out_ref
+    setp.lt.f32  %p14, %f29, 0f00000000;    // cc unavailable (< 0)
+    selp.f32     %f31, 0f3F800000, %f29, %p14; // out_cc (1.0 when unavailable)
+
+    abs.f32      %f32, %f5;                 // abs_shear
+
+    // Check rotation signatures only when has_shear != 0
+    setp.eq.u32  %p15, %r10, 0;
+    @%p15 bra    L_S_CHECK_HAIL;
+
+    // --- TDS (kind = 0): abs_shear >= 8.0 && dv_abs >= 12.0 && ref >= 35.0 && cc in [0.20, 0.85]
+    setp.ge.f32  %p16, %f32, 0f41000000;    // abs_shear >= 8.0
+    setp.ge.f32  %p17, %f6,  0f41400000;    // dv_abs >= 12.0
+    and.pred     %p16, %p16, %p17;
+    setp.ge.f32  %p17, %f16, 0f420C0000;    // ref_dbz >= 35.0
+    and.pred     %p16, %p16, %p17;
+    setp.ge.f32  %p17, %f29, 0f3E4CCCCD;    // cc >= 0.20
+    and.pred     %p16, %p16, %p17;
+    setp.le.f32  %p17, %f29, 0f3F59999A;    // cc <= 0.85
+    and.pred     %p16, %p16, %p17;
+    @!%p16 bra   L_S_CHECK_MESO;
+
+    // Emit TDS (kind = 0)
+    atom.global.add.u32 %r35, [%rd12], 1;
+    setp.ge.u32  %p18, %r35, %r34;
+    @%p18 bra    L_S_CHECK_HAIL;
+
+    sub.f32      %f33, 0f3F8CCCCD, %f29;    // 1.1 - cc
+    mul.f32      %f33, %f33, %f32;
+    mul.f32      %f33, %f33, 0f40000000;    // strength = abs_shear * (1.1 - cc) * 2.0
+
+    mul.wide.u32 %rd14, %r35, 28;
+    add.u64      %rd15, %rd13, %rd14;
+    st.global.u32 [%rd15 + 0],  %r7;        // radial
+    st.global.u32 [%rd15 + 4],  %r3;        // gate
+    mov.u32      %r36, 0;
+    st.global.u32 [%rd15 + 8],  %r36;       // kind = 0 (TDS)
+    st.global.f32 [%rd15 + 12], %f33;       // strength
+    st.global.f32 [%rd15 + 16], %f30;       // ref_dbz
+    st.global.f32 [%rd15 + 20], %f31;       // cc
+    st.global.f32 [%rd15 + 24], %f5;        // shear_1e3
+    bra          L_S_CHECK_HAIL;
+
+L_S_CHECK_MESO:
+    // --- Mesocyclone (kind = 1): abs_shear >= 7.0 && dv_abs >= 10.0 && (no ref || ref >= 25.0)
+    setp.ge.f32  %p16, %f32, 0f40E00000;    // abs_shear >= 7.0
+    setp.ge.f32  %p17, %f6,  0f41200000;    // dv_abs >= 10.0
+    and.pred     %p16, %p16, %p17;
+    setp.eq.u64  %p17, %rd6, 0;             // ref sweep absent?
+    setp.ge.f32  %p18, %f16, 0f41C80000;    // ref_dbz >= 25.0
+    or.pred      %p17, %p17, %p18;
+    and.pred     %p16, %p16, %p17;
+    @!%p16 bra   L_S_CHECK_HAIL;
+
+    // Emit Mesocyclone (kind = 1)
+    atom.global.add.u32 %r35, [%rd12], 1;
+    setp.ge.u32  %p18, %r35, %r34;
+    @%p18 bra    L_S_CHECK_HAIL;
+
+    mul.wide.u32 %rd14, %r35, 28;
+    add.u64      %rd15, %rd13, %rd14;
+    st.global.u32 [%rd15 + 0],  %r7;        // radial
+    st.global.u32 [%rd15 + 4],  %r3;        // gate
+    mov.u32      %r36, 1;
+    st.global.u32 [%rd15 + 8],  %r36;       // kind = 1 (Mesocyclone)
+    st.global.f32 [%rd15 + 12], %f32;       // strength = abs_shear
+    st.global.f32 [%rd15 + 16], %f30;       // ref_dbz
+    st.global.f32 [%rd15 + 20], %f31;       // cc
+    st.global.f32 [%rd15 + 24], %f5;        // shear_1e3
+
+L_S_CHECK_HAIL:
+    // --- HailCore (kind = 2): ref_dbz >= 60.0 && (cc unavailable || cc >= 0.70)
+    setp.ge.f32  %p19, %f16, 0f42700000;    // ref_dbz >= 60.0
+    setp.lt.f32  %p20, %f29, 0f00000000;    // cc unavailable
+    setp.ge.f32  %p21, %f29, 0f3F333333;    // cc >= 0.70
+    or.pred      %p20, %p20, %p21;
+    and.pred     %p19, %p19, %p20;
+    @!%p19 bra   L_S_EXIT;
+
+    atom.global.add.u32 %r35, [%rd12], 1;
+    setp.ge.u32  %p22, %r35, %r34;
+    @%p22 bra    L_S_EXIT;
+
+    mul.wide.u32 %rd14, %r35, 28;
+    add.u64      %rd15, %rd13, %rd14;
+    st.global.u32 [%rd15 + 0],  %r7;        // radial
+    st.global.u32 [%rd15 + 4],  %r3;        // gate
+    mov.u32      %r36, 2;
+    st.global.u32 [%rd15 + 8],  %r36;       // kind = 2 (HailCore)
+    st.global.f32 [%rd15 + 12], %f16;       // strength = ref_dbz
+    st.global.f32 [%rd15 + 16], %f16;       // ref_dbz
+    st.global.f32 [%rd15 + 20], %f31;       // cc
+    st.global.f32 [%rd15 + 24], %f5;        // shear_1e3
+
+L_S_EXIT:
+    ret;
+}
