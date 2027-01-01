@@ -3084,7 +3084,7 @@ dependencies = [
 
 [[package]]
 name = "rs-app"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "eframe",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "rs-arwen"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "rs-core"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "serde",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "rs-cpu"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "rayon",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "rs-cuda"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "libloading",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "rs-ingest"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "rayon",
@@ -3161,7 +3161,7 @@ dependencies = [
 
 [[package]]
 name = "rs-map"
-version = "0.3.0"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "image",

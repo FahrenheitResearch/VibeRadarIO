@@ -1,0 +1,359 @@
+// FlashDA. Fields are contiguous f32[k][j][i], with i varying fastest.
+.version 7.0
+.target sm_75
+.address_size 64
+
+// One block per tile. offsets[t]..offsets[t+1] indexes a list of u32
+// observation IDs. All lanes in a warp read the same observation.
+.visible .entry flash_da_cressman_3d(
+    .param .u64 p_obs,
+    .param .u64 p_offsets,
+    .param .u64 p_ids,
+    .param .u64 p_refl,
+    .param .u64 p_u,
+    .param .u64 p_v,
+    .param .u64 p_clear,
+    .param .u32 p_nx,
+    .param .u32 p_ny,
+    .param .u32 p_nz,
+    .param .f32 p_inv_h,
+    .param .f32 p_inv_z
+)
+{
+    .reg .pred %p, %q;
+    .reg .u32 %i, %j, %k, %nx, %ny, %nz, %bx, %by, %bz, %a, %b, %idx;
+    .reg .u32 %tile, %pos, %end, %id, %kind;
+    .reg .u64 %obs, %ids, %addr, %base;
+    .reg .f32 %x, %y, %z, %ih, %iz, %ox, %oy, %oz, %innov, %weight, %ux, %uy;
+    .reg .f32 %dx, %dy, %dz, %r2, %r, %t, %w, %value, %refl, %u, %v, %clear, %rw, %vw;
+
+    mov.u32 %bx, %ctaid.x;
+    mov.u32 %by, %ctaid.y;
+    mov.u32 %bz, %ctaid.z;
+    mov.u32 %a, %ntid.x;
+    mov.u32 %i, %tid.x;
+    mad.lo.u32 %i, %bx, %a, %i;
+    mov.u32 %a, %ntid.y;
+    mov.u32 %j, %tid.y;
+    mad.lo.u32 %j, %by, %a, %j;
+    mov.u32 %a, %ntid.z;
+    mov.u32 %k, %tid.z;
+    mad.lo.u32 %k, %bz, %a, %k;
+    ld.param.u32 %nx, [p_nx];
+    ld.param.u32 %ny, [p_ny];
+    ld.param.u32 %nz, [p_nz];
+    setp.ge.u32 %p, %i, %nx;
+    setp.ge.u32 %q, %j, %ny;
+    or.pred %p, %p, %q;
+    setp.ge.u32 %q, %k, %nz;
+    or.pred %p, %p, %q;
+    @%p ret;
+    mad.lo.u32 %idx, %k, %ny, %j;
+    mad.lo.u32 %idx, %idx, %nx, %i;
+    cvt.rn.f32.u32 %x, %i;
+    cvt.rn.f32.u32 %y, %j;
+    cvt.rn.f32.u32 %z, %k;
+    ld.param.f32 %ih, [p_inv_h];
+    ld.param.f32 %iz, [p_inv_z];
+    mov.u32 %a, %nctaid.x;
+    mov.u32 %b, %nctaid.y;
+    mad.lo.u32 %tile, %bz, %b, %by;
+    mad.lo.u32 %tile, %tile, %a, %bx;
+    ld.param.u64 %base, [p_offsets];
+    mad.wide.u32 %addr, %tile, 4, %base;
+    ld.global.u32 %pos, [%addr];
+    ld.global.u32 %end, [%addr+4];
+    ld.param.u64 %obs, [p_obs];
+    ld.param.u64 %ids, [p_ids];
+    mov.f32 %refl, 0f00000000;
+    mov.f32 %u, 0f00000000;
+    mov.f32 %v, 0f00000000;
+    mov.f32 %clear, 0f00000000;
+    mov.f32 %rw, 0f00000000;
+    mov.f32 %vw, 0f00000000;
+
+C_LOOP:
+    setp.ge.u32 %p, %pos, %end;
+    @%p bra C_STORE;
+    mad.wide.u32 %addr, %pos, 4, %ids;
+    ld.global.u32 %id, [%addr];
+    add.u32 %pos, %pos, 1;
+    mad.wide.u32 %addr, %id, 32, %obs;
+    ld.global.v4.f32 {%ox, %oy, %oz, %innov}, [%addr];
+    sub.f32 %dx, %x, %ox;
+    sub.f32 %dy, %y, %oy;
+    sub.f32 %dz, %z, %oz;
+    mul.f32 %dx, %dx, %ih;
+    mul.f32 %dy, %dy, %ih;
+    mul.f32 %dz, %dz, %iz;
+    mul.f32 %r2, %dx, %dx;
+    fma.rn.f32 %r2, %dy, %dy, %r2;
+    fma.rn.f32 %r2, %dz, %dz, %r2;
+    setp.ge.f32 %p, %r2, 0f40800000;
+    @%p bra C_LOOP;
+
+    // Gaspari-Cohn inner piece: 1 + r^2*(-5/3 + r*(5/8 + r*(1/2 - r/4))).
+    ld.global.v4.f32 {%weight, %ux, %uy, %t}, [%addr+16];
+    mov.b32 %kind, %t;
+    sqrt.approx.f32 %r, %r2;
+    setp.gt.f32 %p, %r, 0f3f800000;
+    @%p bra C_OUTER;
+    fma.rn.f32 %w, %r, 0fbe800000, 0f3f000000;
+    fma.rn.f32 %w, %r, %w, 0f3f200000;
+    fma.rn.f32 %w, %r, %w, 0fbfd55555;
+    fma.rn.f32 %w, %r2, %w, 0f3f800000;
+    bra C_WEIGHT;
+C_OUTER:
+    // Factor the outer polynomial to avoid cancellation near r=2.
+    // (2-r)^4 * (2*r^2 + 4*r - 1) / (24*r).
+    sub.f32 %t, 0f40000000, %r;
+    mul.f32 %t, %t, %t;
+    mul.f32 %t, %t, %t;
+    fma.rn.f32 %w, %r, 0f40800000, 0fbf800000;
+    fma.rn.f32 %w, %r2, 0f40000000, %w;
+    mul.f32 %w, %w, %t;
+    rcp.approx.f32 %t, %r;
+    mul.f32 %w, %w, %t;
+    mul.f32 %w, %w, 0f3d2aaaab;
+C_WEIGHT:
+    // Clear-air confidence is dimensionless. A positive-precision
+    // clear observation has confidence one at the observation itself.
+    setp.eq.u32 %p, %kind, 2;
+    setp.gt.f32 %q, %weight, 0f00000000;
+    and.pred %p, %p, %q;
+    @%p max.f32 %clear, %clear, %w;
+    mul.f32 %w, %w, %weight;
+    setp.eq.u32 %p, %kind, 0;
+    @%p fma.rn.f32 %refl, %w, %innov, %refl;
+    @%p add.f32 %rw, %rw, %w;
+    setp.eq.u32 %p, %kind, 1;
+    @%p mul.f32 %value, %w, %innov;
+    @%p fma.rn.f32 %u, %value, %ux, %u;
+    @%p fma.rn.f32 %v, %value, %uy, %v;
+    @%p add.f32 %vw, %vw, %w;
+    bra C_LOOP;
+C_STORE:
+    max.f32 %rw, %rw, 0f3f800000;
+    max.f32 %vw, %vw, 0f3f800000;
+    min.f32 %clear, %clear, 0f3f800000;
+    rcp.approx.f32 %rw, %rw;
+    rcp.approx.f32 %vw, %vw;
+    mul.f32 %refl, %refl, %rw;
+    mul.f32 %u, %u, %vw;
+    mul.f32 %v, %v, %vw;
+    ld.param.u64 %base, [p_refl];
+    mad.wide.u32 %addr, %idx, 4, %base;
+    st.global.f32 [%addr], %refl;
+    ld.param.u64 %base, [p_u];
+    mad.wide.u32 %addr, %idx, 4, %base;
+    st.global.f32 [%addr], %u;
+    ld.param.u64 %base, [p_v];
+    mad.wide.u32 %addr, %idx, 4, %base;
+    st.global.f32 [%addr], %v;
+    ld.param.u64 %base, [p_clear];
+    mad.wide.u32 %addr, %idx, 4, %base;
+    st.global.f32 [%addr], %clear;
+    ret;
+}
+
+// One sweep per launch, block.z = 1. The first sweep starts at phi=0
+// and saves div(v)/D for reuse, where D = 4/dx^2 + 2/dz^2. Thus the
+// Poisson RHS is -div(v), and the gradient below is ADDED to v.
+.visible .entry flash_da_div_jacobi_3d(
+    .param .u64 p_phi,
+    .param .u64 p_out,
+    .param .u64 p_source,
+    .param .u64 p_u,
+    .param .u64 p_v,
+    .param .u64 p_w,
+    .param .u32 p_nx,
+    .param .u32 p_ny,
+    .param .u32 p_nz,
+    .param .f32 p_h,
+    .param .f32 p_z,
+    .param .u32 p_first
+)
+{
+    .reg .pred %p, %q, %xm, %xp, %ym, %yp, %zm, %zp;
+    .reg .u32 %i, %j, %k, %nx, %ny, %nz, %a, %b, %idx, %plane, %first;
+    .reg .u64 %row, %slab, %base, %addr, %ptr, %src, %out;
+    .reg .f32 %h, %z, %left, %right, %down, %up, %lo, %hi, %sum, %rhs, %result;
+    mov.u32 %a, %ctaid.x;
+    mov.u32 %b, %ntid.x;
+    mov.u32 %i, %tid.x;
+    mad.lo.u32 %i, %a, %b, %i;
+    mov.u32 %a, %ctaid.y;
+    mov.u32 %b, %ntid.y;
+    mov.u32 %j, %tid.y;
+    mad.lo.u32 %j, %a, %b, %j;
+    mov.u32 %k, %ctaid.z;
+    ld.param.u32 %nx, [p_nx];
+    ld.param.u32 %ny, [p_ny];
+    ld.param.u32 %nz, [p_nz];
+    setp.ge.u32 %p, %i, %nx;
+    setp.ge.u32 %q, %j, %ny;
+    or.pred %p, %p, %q;
+    @%p ret;
+    mul.lo.u32 %plane, %ny, %nx;
+    mad.lo.u32 %idx, %j, %nx, %i;
+    mad.lo.u32 %idx, %k, %plane, %idx;
+    mul.wide.u32 %row, %nx, 4;
+    mul.wide.u32 %slab, %plane, 4;
+    setp.eq.u32 %xm, %i, 0;
+    setp.eq.u32 %ym, %j, 0;
+    setp.eq.u32 %zm, %k, 0;
+    add.u32 %a, %i, 1;
+    setp.eq.u32 %xp, %a, %nx;
+    add.u32 %a, %j, 1;
+    setp.eq.u32 %yp, %a, %ny;
+    add.u32 %a, %k, 1;
+    setp.eq.u32 %zp, %a, %nz;
+    ld.param.u64 %base, [p_source];
+    mad.wide.u32 %src, %idx, 4, %base;
+    ld.param.u64 %base, [p_out];
+    mad.wide.u32 %out, %idx, 4, %base;
+    ld.param.f32 %h, [p_h];
+    ld.param.f32 %z, [p_z];
+    ld.param.u32 %first, [p_first];
+    setp.ne.u32 %p, %first, 0;
+    @%p bra J_FIRST;
+
+    // Replicate the center across each missing face (zero normal gradient).
+    ld.param.u64 %base, [p_phi];
+    mad.wide.u32 %ptr, %idx, 4, %base;
+    sub.u64 %addr, %ptr, 4;
+    selp.u64 %addr, %ptr, %addr, %xm;
+    ld.global.f32 %left, [%addr];
+    add.u64 %addr, %ptr, 4;
+    selp.u64 %addr, %ptr, %addr, %xp;
+    ld.global.f32 %right, [%addr];
+    sub.u64 %addr, %ptr, %row;
+    selp.u64 %addr, %ptr, %addr, %ym;
+    ld.global.f32 %down, [%addr];
+    add.u64 %addr, %ptr, %row;
+    selp.u64 %addr, %ptr, %addr, %yp;
+    ld.global.f32 %up, [%addr];
+    sub.u64 %addr, %ptr, %slab;
+    selp.u64 %addr, %ptr, %addr, %zm;
+    ld.global.f32 %lo, [%addr];
+    add.u64 %addr, %ptr, %slab;
+    selp.u64 %addr, %ptr, %addr, %zp;
+    ld.global.f32 %hi, [%addr];
+    ld.global.f32 %rhs, [%src];
+    add.f32 %sum, %left, %right;
+    add.f32 %up, %down, %up;
+    add.f32 %sum, %sum, %up;
+    add.f32 %hi, %lo, %hi;
+    fma.rn.f32 %result, %sum, %h, %rhs;
+    fma.rn.f32 %result, %hi, %z, %result;
+    st.global.f32 [%out], %result;
+    ret;
+
+J_FIRST:
+    // Backward divergence of positive-face fluxes, zero external flux.
+    // The host supplies 1/(dx*D), 1/(dz*D) for this launch only.
+    ld.param.u64 %base, [p_u];
+    mad.wide.u32 %ptr, %idx, 4, %base;
+    mov.f32 %left, 0f00000000;
+    mov.f32 %right, 0f00000000;
+    sub.u64 %addr, %ptr, 4;
+    @!%xm ld.global.f32 %left, [%addr];
+    @!%xp ld.global.f32 %right, [%ptr];
+    ld.param.u64 %base, [p_v];
+    mad.wide.u32 %ptr, %idx, 4, %base;
+    sub.u64 %addr, %ptr, %row;
+    mov.f32 %down, 0f00000000;
+    mov.f32 %up, 0f00000000;
+    @!%ym ld.global.f32 %down, [%addr];
+    @!%yp ld.global.f32 %up, [%ptr];
+    ld.param.u64 %base, [p_w];
+    mad.wide.u32 %ptr, %idx, 4, %base;
+    sub.u64 %addr, %ptr, %slab;
+    mov.f32 %lo, 0f00000000;
+    mov.f32 %hi, 0f00000000;
+    @!%zm ld.global.f32 %lo, [%addr];
+    @!%zp ld.global.f32 %hi, [%ptr];
+    sub.f32 %right, %right, %left;
+    sub.f32 %up, %up, %down;
+    sub.f32 %hi, %hi, %lo;
+    add.f32 %sum, %right, %up;
+    mul.f32 %sum, %sum, %h;
+    fma.rn.f32 %result, %hi, %z, %sum;
+    st.global.f32 [%src], %result;
+    st.global.f32 [%out], %result;
+    ret;
+}
+
+// Forward differences on positive faces. Together with the backward
+// divergence above this gives exactly the six-neighbor Neumann Laplacian.
+.visible .entry flash_da_apply_grad_phi_3d(
+    .param .u64 p_phi,
+    .param .u64 p_u,
+    .param .u64 p_v,
+    .param .u64 p_w,
+    .param .u32 p_nx,
+    .param .u32 p_ny,
+    .param .u32 p_nz,
+    .param .f32 p_inv_h,
+    .param .f32 p_inv_z
+)
+{
+    .reg .pred %p, %q, %xp, %yp, %zp;
+    .reg .u32 %i, %j, %k, %nx, %ny, %nz, %a, %b, %idx, %plane;
+    .reg .u64 %addr, %base, %ptr, %pu, %pv, %pw;
+    .reg .f32 %ih, %iz, %center, %right, %up, %hi, %u, %v, %w;
+    mov.u32 %a, %ctaid.x;
+    mov.u32 %b, %ntid.x;
+    mov.u32 %i, %tid.x;
+    mad.lo.u32 %i, %a, %b, %i;
+    mov.u32 %a, %ctaid.y;
+    mov.u32 %b, %ntid.y;
+    mov.u32 %j, %tid.y;
+    mad.lo.u32 %j, %a, %b, %j;
+    mov.u32 %k, %ctaid.z;
+    ld.param.u32 %nx, [p_nx];
+    ld.param.u32 %ny, [p_ny];
+    ld.param.u32 %nz, [p_nz];
+    setp.ge.u32 %p, %i, %nx;
+    setp.ge.u32 %q, %j, %ny;
+    or.pred %p, %p, %q;
+    @%p ret;
+    mul.lo.u32 %plane, %ny, %nx;
+    mad.lo.u32 %idx, %j, %nx, %i;
+    mad.lo.u32 %idx, %k, %plane, %idx;
+    add.u32 %a, %i, 1;
+    setp.lt.u32 %xp, %a, %nx;
+    add.u32 %a, %j, 1;
+    setp.lt.u32 %yp, %a, %ny;
+    add.u32 %a, %k, 1;
+    setp.lt.u32 %zp, %a, %nz;
+    ld.param.u64 %base, [p_phi];
+    mad.wide.u32 %ptr, %idx, 4, %base;
+    ld.global.f32 %center, [%ptr];
+    @%xp ld.global.f32 %right, [%ptr+4];
+    mad.wide.u32 %addr, %nx, 4, %ptr;
+    @%yp ld.global.f32 %up, [%addr];
+    mad.wide.u32 %addr, %plane, 4, %ptr;
+    @%zp ld.global.f32 %hi, [%addr];
+    ld.param.f32 %ih, [p_inv_h];
+    ld.param.f32 %iz, [p_inv_z];
+    ld.param.u64 %base, [p_u];
+    mad.wide.u32 %pu, %idx, 4, %base;
+    ld.param.u64 %base, [p_v];
+    mad.wide.u32 %pv, %idx, 4, %base;
+    ld.param.u64 %base, [p_w];
+    mad.wide.u32 %pw, %idx, 4, %base;
+    @%xp ld.global.f32 %u, [%pu];
+    @%yp ld.global.f32 %v, [%pv];
+    @%zp ld.global.f32 %w, [%pw];
+    @%xp sub.f32 %right, %right, %center;
+    @%yp sub.f32 %up, %up, %center;
+    @%zp sub.f32 %hi, %hi, %center;
+    @%xp fma.rn.f32 %u, %right, %ih, %u;
+    @%yp fma.rn.f32 %v, %up, %ih, %v;
+    @%zp fma.rn.f32 %w, %hi, %iz, %w;
+    @%xp st.global.f32 [%pu], %u;
+    @%yp st.global.f32 [%pv], %v;
+    @%zp st.global.f32 [%pw], %w;
+    ret;
+}

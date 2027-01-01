@@ -28,6 +28,7 @@ pub use product::Product;
 pub use vol3d::{
     ArwenBootstrapStatus, ArwenInitSource, ArwenLaunchMode, ArwenPhysicsSuite, ArwenRunConfig,
     ArwenSimBackend, ArwenStatus, ArwenTileConfig, ArwenTileMode, ArwenTileStore,
-    ArwenTileWriteMode, Camera3D, CrossSectionLine, CrossSectionParams, MpingCategory, MpingReport,
-    RotationTrackPoint, VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
+    ArwenTileWriteMode, Camera3D, CrossSectionLine, CrossSectionParams, FlashDaConfig,
+    FlashDaTelemetry, MpingCategory, MpingReport, RotationTrackPoint, VOL3D_HEIGHT_KM,
+    VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
 };

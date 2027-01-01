@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 
+use egui::emath::GuiRounding;
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Button, Color32, ColorImage, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Margin,
-    PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
-    UiBuilder, Vec2, pos2, vec2,
+    Button, Color32, ColorImage, ComboBox, CursorIcon, FontId, Frame, Margin, PointerButton, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2,
+    pos2, vec2,
 };
 use rs_core::{
     CompactFrame, CrossSectionLine, DetectionMarker, MercatorCamera, MpingReport, Product,
@@ -25,13 +27,13 @@ use crate::overlays::{
 };
 use crate::state::{CompareMode, PaneLayout, UiCommand, UiState};
 use crate::theme::{
-    ACCENT_CYAN, BG_ACTIVE, BG_CANVAS, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, BG_ACTIVE, BG_CANVAS, BG_PANEL, BG_SURFACE,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect,
 };
 
 const MAX_GPU_TILE_TEXTURES: usize = 320;
 const PANE_DIVIDER_PX: f32 = 2.0;
-const SWIPE_PILL_SIZE: Vec2 = vec2(76.0, 26.0);
+const SWIPE_GRIP_SIZE: Vec2 = vec2(108.0, 26.0);
 const UV_FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 /// Per-pane render payload supplied by the main application engine each frame.
@@ -339,10 +341,10 @@ pub fn draw_multi_pane_viewport(
                 pos2(split_x, pane_rect.center().y),
                 vec2(28.0, pane_rect.height()),
             );
-            let pill = Rect::from_center_size(strip.center(), SWIPE_PILL_SIZE);
+            let grip = swipe_grip_rect(pane_rect, split_x);
             let handle = ui
                 .interact(strip, ui.id().with("compare_divider"), Sense::drag())
-                .union(ui.interact(pill, ui.id().with("compare_grip"), Sense::drag()))
+                .union(ui.interact(grip, ui.id().with("compare_grip"), Sense::drag()))
                 .on_hover_cursor(CursorIcon::ResizeHorizontal);
             if handle.dragged_by(PointerButton::Primary)
                 || handle.drag_stopped_by(PointerButton::Primary)
@@ -818,12 +820,13 @@ pub fn draw_multi_pane_viewport(
                     } else {
                         pane_rect
                     };
-                    draw_missing_prompt(ui, area, side, state, commands);
+                    let grip = swipe.then(|| swipe_grip_rect(pane_rect, split_x));
+                    draw_missing_prompt(ui, area, side, grip, state, commands);
                 }
                 draw_legends(ui, hud, side, state, input, side == 1 && plot_only);
             }
         } else {
-            draw_pane_header_pill(ui, pane_rect, pane_idx, is_active, &pane_data, state);
+            draw_pane_header(ui, pane_rect, pane_idx, is_active, &pane_data, state);
             draw_legends(ui, pane_rect, pane_idx, state, input, plot_only);
         }
 
@@ -844,29 +847,62 @@ pub fn draw_multi_pane_viewport(
     pane_sizes(total_rect, state)
 }
 
+fn swipe_grip_rect(area: Rect, split_x: f32) -> Rect {
+    // Keep the entire grip reachable at either end of the curtain's travel.
+    let travel = (area.width() - SWIPE_GRIP_SIZE.x).max(0.0) * 0.5;
+    let mut center = area.center();
+    center.x = split_x.clamp(center.x - travel, center.x + travel);
+    Rect::from_center_size(center, SWIPE_GRIP_SIZE.min(area.size()))
+}
+
 fn draw_divider(painter: &egui::Painter, total_rect: Rect, split_x: f32) {
-    let line = [
-        pos2(split_x, total_rect.top()),
-        pos2(split_x, total_rect.bottom()),
-    ];
-    painter.line_segment(line, Stroke::new(3.0, BG_CANVAS));
-    painter.line_segment(line, Stroke::new(1.5, Color32::WHITE));
-    let center = pos2(split_x, total_rect.center().y);
-    let pill = Rect::from_center_size(center, SWIPE_PILL_SIZE);
-    painter.rect(
-        pill,
-        13,
-        BG_PANEL,
-        Stroke::new(1.4, ACCENT_CYAN),
-        StrokeKind::Inside,
+    let scale = painter.pixels_per_point();
+    painter.vline(
+        split_x.round_to_pixel_center(scale),
+        total_rect.y_range(),
+        Stroke::new(1.0 / scale, ACCENT_CYAN),
     );
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        "OBS | SIM",
-        FontId::monospace(11.0),
-        ACCENT_CYAN,
-    );
+
+    let grip = swipe_grip_rect(total_rect, split_x);
+    draw_bevel_rect(painter, grip, BG_SURFACE, false);
+    let mut label = LayoutJob::default();
+    for (text, color) in [
+        ("OBS <", ACCENT_PHOSPHOR),
+        (" | ", ACCENT_CYAN),
+        ("> SIM", ACCENT_AMBER),
+    ] {
+        label.append(
+            text,
+            0.0,
+            TextFormat::simple(FontId::monospace(12.0), color),
+        );
+    }
+    let galley = painter.layout_job(label);
+    let pos = (grip.center() - galley.size() * 0.5).round_to_pixels(scale);
+    painter
+        .with_clip_rect(grip)
+        .galley(pos, galley, ACCENT_CYAN);
+}
+
+fn draw_header_bevel(painter: &egui::Painter, rect: Rect, active: bool) {
+    draw_bevel_rect(painter, rect, Color32::TRANSPARENT, false);
+    if active {
+        let mut stripe = rect.shrink(2.0);
+        stripe.set_width(2.0);
+        painter.rect_filled(
+            stripe.round_to_pixels(painter.pixels_per_point()),
+            0,
+            ACCENT_CYAN,
+        );
+    }
+}
+
+fn compare_accent(side: usize) -> Color32 {
+    if side == 0 {
+        ACCENT_PHOSPHOR
+    } else {
+        ACCENT_AMBER
+    }
 }
 
 fn draw_compare_header(
@@ -920,10 +956,17 @@ fn draw_compare_header(
             input.obs_count,
         )
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label, FontId::monospace(11.0), TEXT_PRIMARY);
-    let width = (galley.size().x + 85.0).min(area.width() - 16.0);
+    let accent = compare_accent(side);
+    // Reserve the selector and padding before fitting the telemetry in narrow panes.
+    let combo_size = vec2(64.0, 22.0);
+    let combo_offset = combo_size.x + 5.0;
+    let label_start = 9.0;
+    let reserved = label_start + 7.0 + combo_offset;
+    let max_width = area.width() - 16.0;
+    let mut job = LayoutJob::simple_singleline(label, FontId::monospace(12.0), accent);
+    job.wrap = TextWrapping::truncate_at_width(max_width - reserved);
+    let galley = ui.painter().layout_job(job);
+    let width = (galley.size().x.ceil() + reserved).min(max_width);
     let right = sim && state.compare_mode == CompareMode::Swipe;
     let x = if right {
         area.right() - 8.0 - width
@@ -931,63 +974,64 @@ fn draw_compare_header(
         area.left() + 8.0
     };
     let rect = Rect::from_min_size(pos2(x, area.top() + 8.0), vec2(width, 30.0));
-    let stroke = if state.active_pane == side {
-        ACCENT_CYAN
-    } else {
-        BORDER_SUBTLE
-    };
-    ui.painter().rect(
-        rect,
-        7,
-        BG_PANEL,
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
+    ui.painter().rect_filled(rect, 0, BG_PANEL);
+    draw_header_bevel(ui.painter(), rect, state.active_pane == side);
+    let combo_rect = Rect::from_min_size(
+        pos2(rect.right() - combo_offset, rect.top() + 4.0),
+        combo_size,
     );
-    let mut text_rect = rect.shrink(6.0);
-    text_rect.max.x = rect.right() - 73.0;
-    let text_pos = pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5);
-    let detail = frame.map_or_else(String::new, |f| {
-        format!(
-            "{} · {} UTC\n",
-            f.site_id,
-            f.timestamp_utc.format("%Y-%m-%d %H:%M:%S")
-        )
-    });
+    let mut text_rect = rect.shrink(4.0);
+    text_rect.min.x = rect.left() + label_start;
+    text_rect.max.x = combo_rect.left() - 5.0;
+    let text_pos = pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5)
+        .round_to_pixels(ui.painter().pixels_per_point());
     let badge = ui
         .interact(
             text_rect,
             ui.id().with(("compare_label", side)),
             Sense::click(),
         )
-        .on_hover_text(format!("{detail}{count} scans loaded"));
+        .on_hover_ui(|ui| {
+            if galley.elided {
+                ui.label(RichText::new(galley.text()).monospace().color(accent));
+            }
+            if let Some(f) = frame {
+                ui.label(format!(
+                    "{} · {} UTC",
+                    f.site_id,
+                    f.timestamp_utc.format("%Y-%m-%d %H:%M:%S")
+                ));
+            }
+            ui.label(format!("{count} scans loaded"));
+        });
     if badge.clicked() {
         state.active_pane = side;
     }
     ui.painter()
         .with_clip_rect(text_rect)
-        .galley(text_pos, galley, TEXT_PRIMARY);
+        .galley(text_pos, galley, accent);
 
-    let combo_rect = Rect::from_min_size(
-        pos2(rect.right() - 69.0, rect.top() + 4.0),
-        vec2(64.0, 22.0),
-    );
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(("compare_product", side))
+            .layout(egui::Layout::left_to_right(egui::Align::Center))
             .max_rect(combo_rect),
     );
     let selected = state.pane_product(side);
-    ComboBox::from_id_salt("product")
-        .width(64.0)
+    let combo = ComboBox::from_id_salt("product")
+        .width(combo_size.x)
         .selected_text(
             RichText::new(selected.short_code())
                 .monospace()
-                .color(ACCENT_CYAN),
+                .color(accent),
         )
         .show_ui(&mut child, |ui| {
             for &product in products {
                 if ui
-                    .selectable_label(product == selected, product.short_code())
+                    .selectable_label(
+                        product == selected,
+                        RichText::new(product.short_code()).monospace(),
+                    )
                     .on_hover_text(product.display_name())
                     .clicked()
                 {
@@ -996,33 +1040,63 @@ fn draw_compare_header(
                 }
             }
         });
+    draw_bevel_rect(
+        ui.painter(),
+        combo.response.rect,
+        Color32::TRANSPARENT,
+        true,
+    );
 }
 
 fn draw_missing_prompt(
     ui: &mut egui::Ui,
     area: Rect,
     side: usize,
+    grip: Option<Rect>,
     state: &mut UiState,
     commands: &mut Vec<UiCommand>,
 ) {
     if area.width() < 170.0 || area.height() < 140.0 {
         return;
     }
-    let label = if side == 0 {
-        "No matching OBS radar\nFetch Matching NEXRAD"
+    let (reason, action) = if side == 0 {
+        ("No matching OBS radar", "Fetch Matching NEXRAD")
     } else {
-        "No ArWen frames yet\nOpen ArWen Studio"
+        ("No ArWen frames yet", "Open ArWen Studio")
     };
-    let rect = Rect::from_center_size(area.center(), vec2(166.0, 48.0));
-    if ui
+    let mut rect = Rect::from_center_size(area.center(), vec2(166.0, 48.0));
+    // Fit the action between the header and the grip on narrow curtains.
+    if let Some(grip) = grip.filter(|g| g.expand(4.0).intersects(rect)) {
+        rect.max.y = grip.top() - 2.0;
+        rect.min.y = (rect.bottom() - 48.0).max(area.top() + 40.0);
+    }
+    let label = if rect.height() < 36.0 {
+        action.to_owned()
+    } else {
+        format!("{reason}\n{action}")
+    };
+    let prompt = ui
         .put(
             rect,
-            Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-                .fill(BG_PANEL)
-                .corner_radius(7),
+            Button::new(
+                RichText::new(label)
+                    .monospace()
+                    .size(12.0)
+                    .color(compare_accent(side)),
+            )
+            .small()
+            .fill(BG_PANEL)
+            .stroke(Stroke::NONE)
+            .corner_radius(1),
         )
-        .clicked()
-    {
+        .on_hover_text(reason);
+    draw_bevel_rect(
+        ui.painter(),
+        prompt.rect,
+        Color32::TRANSPARENT,
+        prompt.is_pointer_button_down_on(),
+    );
+    if prompt.clicked() {
         if side == 0 {
             commands.push(UiCommand::FetchMatchingObsForSim);
         } else {
@@ -1123,9 +1197,8 @@ pub(crate) fn radar_destination_rect(
     Rect::from_min_max(p0, p1)
 }
 
-/// Top-left floating obsidian HUD capsule inside each pane:
-/// Product selector with tilt or volume metadata.
-fn draw_pane_header_pill(
+/// Beveled product selector with tilt or volume metadata.
+fn draw_pane_header(
     ui: &mut egui::Ui,
     pane_rect: Rect,
     pane_idx: usize,
@@ -1139,7 +1212,7 @@ fn draw_pane_header_pill(
 
     let margin = 10.0;
     let max_w = (pane_rect.width() - margin * 2.0).max(80.0);
-    let pill_area = Rect::from_min_size(
+    let header_area = Rect::from_min_size(
         pos2(pane_rect.left() + margin, pane_rect.top() + margin),
         vec2(max_w, 34.0),
     );
@@ -1148,44 +1221,25 @@ fn draw_pane_header_pill(
     let current_product = state.pane_products[slot];
     let tilt_deg = pane_data.sweep_tilt_deg.unwrap_or(state.target_tilt_deg);
 
-    // Inline 12-product pills when the pane is wide enough (Single / wide Dual); dropdown when compact (Quad)
-    let use_inline_pills = pane_rect.width() >= 670.0;
-
-    let border_col = if is_active {
-        Color32::from_rgba_unmultiplied(ACCENT_CYAN.r(), ACCENT_CYAN.g(), ACCENT_CYAN.b(), 165)
-    } else {
-        BORDER_SUBTLE
-    };
+    let use_inline_buttons = pane_rect.width() >= 670.0;
 
     ui.scope_builder(
         UiBuilder::new()
-            .max_rect(pill_area)
+            .max_rect(header_area)
             .id_salt(("pane_header_hud", pane_idx)),
         |ui| {
             ui.set_clip_rect(pane_rect);
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(
-                    BG_PANEL.r(),
-                    BG_PANEL.g(),
-                    BG_PANEL.b(),
-                    232,
-                ))
-                .stroke(Stroke::new(1.0, border_col))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(6, 3))
+            let header = Frame::new()
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
 
-                        if use_inline_pills {
+                        if use_inline_buttons {
                             for &prod in Product::ALL {
                                 let selected = prod == current_product;
                                 let btn_fill = if selected { BG_ACTIVE } else { BG_SURFACE };
-                                let btn_stroke = if selected {
-                                    Stroke::new(1.0, ACCENT_CYAN)
-                                } else {
-                                    Stroke::new(1.0, Color32::TRANSPARENT)
-                                };
                                 let fg = if selected { ACCENT_CYAN } else { TEXT_MUTED };
                                 let resp = ui
                                     .add(
@@ -1196,11 +1250,17 @@ fn draw_pane_header_pill(
                                                 .color(fg),
                                         )
                                         .fill(btn_fill)
-                                        .stroke(btn_stroke)
-                                        .corner_radius(CornerRadius::same(4))
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(1)
                                         .min_size(vec2(30.0, 20.0)),
                                     )
                                     .on_hover_text(prod.display_name());
+                                draw_bevel_rect(
+                                    ui.painter(),
+                                    resp.rect,
+                                    Color32::TRANSPARENT,
+                                    selected || resp.is_pointer_button_down_on(),
+                                );
                                 if resp.clicked() {
                                     state.pane_products[slot] = prod;
                                     state.active_pane = pane_idx;
@@ -1208,7 +1268,7 @@ fn draw_pane_header_pill(
                             }
                         } else {
                             let mut selected_prod = current_product;
-                            ComboBox::from_id_salt(("pane_prod_combo", pane_idx))
+                            let combo = ComboBox::from_id_salt(("pane_prod_combo", pane_idx))
                                 .width(64.0)
                                 .selected_text(
                                     RichText::new(selected_prod.short_code())
@@ -1231,6 +1291,12 @@ fn draw_pane_header_pill(
                                         }
                                     }
                                 });
+                            draw_bevel_rect(
+                                ui.painter(),
+                                combo.response.rect,
+                                Color32::TRANSPARENT,
+                                true,
+                            );
                             if selected_prod != current_product {
                                 state.pane_products[slot] = selected_prod;
                                 state.active_pane = pane_idx;
@@ -1263,6 +1329,7 @@ fn draw_pane_header_pill(
                         }
                     });
                 });
+            draw_header_bevel(ui.painter(), header.response.rect, is_active);
         },
     );
 }
@@ -1270,6 +1337,58 @@ fn draw_pane_header_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swipe_divider_is_one_device_pixel_and_grip_stays_on_screen() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(pos2(10.0, 12.0), vec2(400.0, 240.0));
+        for scale in [1.0, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_divider(ui.painter(), area, 30.1);
+            });
+            let line = egui::Shape::vline(
+                30.0 + 0.5 / scale,
+                area.y_range(),
+                (1.0 / scale, ACCENT_CYAN),
+            );
+            assert!(output.shapes.iter().any(|s| s.shape == line));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "OBS < | > SIM"
+                    && t.galley.size().x <= s.clip_rect.width()
+                    && area.contains_rect(s.clip_rect)
+            )));
+        }
+        for x in [30.0, 210.0, 390.0] {
+            let grip = swipe_grip_rect(area, x);
+            assert!(area.contains_rect(grip));
+            assert!(grip.contains(pos2(x, area.center().y)));
+        }
+    }
+
+    #[test]
+    fn missing_data_action_clears_the_grip_on_narrow_curtains() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let mut state = UiState {
+            compare_mode: CompareMode::Swipe,
+            ..Default::default()
+        };
+        for height in [140.0, 240.0] {
+            let area = Rect::from_min_size(Pos2::ZERO, vec2(180.0, height));
+            let grip = Rect::from_center_size(area.right_center(), SWIPE_GRIP_SIZE);
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_missing_prompt(ui, area, 0, Some(grip), &mut state, &mut Vec::new());
+            });
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == BG_PANEL
+                    && r.rect.top() > 38.0 && !r.rect.intersects(grip)
+            )));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("Fetch Matching NEXRAD")
+            )));
+        }
+    }
 
     #[test]
     fn comparison_clips_radar_and_model_layers_and_owns_divider_drags() {
@@ -1353,7 +1472,21 @@ mod tests {
                             clips[id as usize].push(shape.clip_rect);
                         }
                     }
-                    Shape::Text(t) => labels.push(t.galley.text().to_owned()),
+                    Shape::Text(t) => {
+                        let label = t.galley.text();
+                        let accent = match label {
+                            "OBS · KTLX · 18:00Z" => Some(ACCENT_PHOSPHOR),
+                            "SIM · ArWen · 18:02Z · Δ+2m" => Some(ACCENT_AMBER),
+                            _ => None,
+                        };
+                        if let Some(accent) = accent {
+                            let format = &t.galley.job.sections[0].format;
+                            assert_eq!(format.color, accent);
+                            assert_eq!(format.font_id.family, egui::FontFamily::Monospace);
+                            assert!(!t.galley.elided);
+                        }
+                        labels.push(label.to_owned());
+                    }
                     _ => {}
                 }
             }
@@ -1396,6 +1529,19 @@ mod tests {
         assert!(clips[1].is_empty());
         assert_eq!(clips[2][0].left(), 720.);
         assert!(labels.iter().any(|s| s == "TMP"));
+
+        // The outer end of the grip is well outside the narrow vertical drag strip.
+        let edge = pos2(768., 270.);
+        let middle = screen.center();
+        tick(
+            &mut state,
+            vec![Event::PointerMoved(edge), press(edge, true)],
+        );
+        tick(&mut state, vec![Event::PointerMoved(middle)]);
+        tick(&mut state, vec![press(middle, false)]);
+        assert_eq!(state.compare_swipe_pos, 0.5);
+        assert_eq!(state.camera, camera);
+
         state.toggle_compare_mode();
         assert_eq!(state.layout, PaneLayout::Quad);
         state.layout = PaneLayout::Single;

@@ -1,315 +1,436 @@
-use std::borrow::Cow;
+use std::ops::Range;
 
 use rayon::prelude::*;
 use rs_core::{
-    CompactFrame, CompactSweep, DetectionKind, DetectionMarker, GateSample, Product,
-    destination_lat_lon, frame::nms_markers,
+    CompactFrame, CompactSweep, DetectionKind, DetectionMarker, Product, destination_lat_lon,
+    frame::nms_markers,
 };
 
-use crate::dealias::dealias_sweep_cpu;
+use crate::render::velocity_for_sampling;
 
 const MIN_DETECT_RANGE_M: f32 = 10_000.0;
 const MAX_DETECT_RANGE_M: f32 = 250_000.0;
 
-#[inline]
-fn decode_valid(sweep: &CompactSweep, r: usize, g: usize) -> Option<f32> {
+fn valid_grid(sweep: &CompactSweep, min_radials: usize, min_gates: usize) -> bool {
+    let nr = sweep.num_radials as usize;
     let ng = sweep.num_gates as usize;
-    let c = sweep.gates[r * ng + g];
-    if c >= 2 {
-        Some((c as f32) * sweep.scale + sweep.offset)
-    } else {
-        None
-    }
+    nr >= min_radials
+        && ng >= min_gates
+        && sweep.azimuths_deg.len() >= nr
+        && sweep.gates.len() >= nr.saturating_mul(ng)
 }
 
 #[inline]
-fn sample_max_ref(ref_sweep: &CompactSweep, az_deg: f32, range_m: f32) -> Option<f32> {
-    let dr = ref_sweep.gate_spacing_m;
-    let mut best: Option<f32> = None;
-    for offset in [0.0f32, -dr, dr] {
-        if let GateSample::Value(v) = ref_sweep.sample_at(az_deg, range_m + offset) {
-            best = Some(best.map_or(v, |cur| cur.max(v)));
-        }
-    }
-    best
+fn row(sweep: &CompactSweep, r: usize) -> &[u8] {
+    let ng = sweep.num_gates as usize;
+    &sweep.gates[r * ng..(r + 1) * ng]
 }
 
 #[inline]
-fn sample_min_cc_with_support(cc_sweep: &CompactSweep, az_deg: f32, range_m: f32) -> Option<(f32, bool)> {
-    let dr = cc_sweep.gate_spacing_m;
-    let mut min_cc: Option<f32> = None;
-    let mut low_count = 0u32;
-    for (da, d_range) in [
-        (0.0f32, 0.0f32),
-        (0.0, -dr),
-        (0.0, dr),
-        (-0.6, 0.0),
-        (0.6, 0.0),
-    ] {
-        if let GateSample::Value(cc) = cc_sweep.sample_at(az_deg + da, range_m + d_range)
-            && cc >= 0.25
-        {
-            if d_range.abs() <= dr && da == 0.0 {
-                min_cc = Some(min_cc.map_or(cc, |cur| cur.min(cc)));
-            }
-            if cc <= 0.88 {
-                low_count += 1;
-            }
-        }
-    }
-    min_cc.map(|cc| (cc, low_count >= 2))
+fn decode(sweep: &CompactSweep, code: u8) -> f32 {
+    f32::from(code) * sweep.scale + sweep.offset
 }
 
-/// Parallel severe weather signature detector scanning REF, VEL, and CC sweeps at `target_tilt_deg`.
-///
-/// Detects:
-/// - **TDS** (`DetectionKind::Tds`): REF >= 38 dBZ, 0.25 <= CC <= 0.80, azimuthal shear >= 5.0e-3 s^-1
-/// - **Mesocyclone** (`DetectionKind::Mesocyclone`): cyclonic shear >= 14e-3 s^-1, velocity difference 26..=75 m/s, REF >= 42 dBZ
-/// - **HailCore** (`DetectionKind::HailCore`): REF >= 62 dBZ
-///
-/// Applies per-kind non-maximum suppression, capped at two TDS, two mesocyclones and three hail cores.
-pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<DetectionMarker> {
-    let ref_sweep = frame.sweep_for(Product::Reflectivity, target_tilt_deg);
-    let raw_vel_sweep = frame.sweep_for(Product::Velocity, target_tilt_deg);
-    let cc_sweep = frame.sweep_for(Product::CorrelationCoefficient, target_tilt_deg);
+/// Resolve a supporting product's azimuth once, even when its gate grid
+/// differs from the velocity sweep. Keep `sample_at`'s division at gate edges.
+struct Radial<'a> {
+    sweep: &'a CompactSweep,
+    gates: &'a [u8],
+}
 
-    // Ensure velocity is unfolded before computing shear / rotational velocity.
-    let vel_sweep_owned: Option<Cow<'_, CompactSweep>> = raw_vel_sweep.map(|vs| {
-        if vs.nyquist_mps.is_finite() && vs.nyquist_mps > 1.0 {
-            Cow::Owned(dealias_sweep_cpu(vs))
-        } else {
-            Cow::Borrowed(vs)
+impl<'a> Radial<'a> {
+    fn nearest(sweep: &'a CompactSweep, az: f32) -> Option<Self> {
+        let r = sweep.nearest_radial(az)?;
+        (r < sweep.num_radials as usize).then(|| Self {
+            sweep,
+            gates: row(sweep, r),
+        })
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "truncate a nonnegative range to its containing gate"
+    )]
+    fn sample(&self, range: f32) -> Option<f32> {
+        let offset = range - self.sweep.first_gate_m;
+        if offset < 0.0 {
+            return None;
         }
-    });
-    let vel_sweep = vel_sweep_owned.as_deref();
+        let g = (offset / self.sweep.gate_spacing_m) as usize;
+        let &code = self.gates.get(g)?;
+        (code >= 2).then(|| decode(self.sweep, code))
+    }
 
-    // 1. Scan VEL (with co-located REF & CC) in parallel for Mesocyclone & TDS candidates.
-    let (tds_raw, meso_raw): (Vec<DetectionMarker>, Vec<DetectionMarker>) = if let Some(vs) = vel_sweep {
-        let nr = vs.num_radials as usize;
-        let ng = vs.num_gates as usize;
-        if nr >= 5
-            && ng >= 3
-            && vs.azimuths_deg.len() >= nr
-            && vs.gates.len() >= nr.saturating_mul(ng)
-        {
-            let cos_elev = (vs.elevation_deg as f64).to_radians().cos().max(1e-4);
-            let min_g = ((MIN_DETECT_RANGE_M - vs.first_gate_m) / vs.gate_spacing_m.max(1.0))
-                .ceil()
-                .max(1.0) as usize;
-            let max_g = (((MAX_DETECT_RANGE_M - vs.first_gate_m) / vs.gate_spacing_m.max(1.0))
-                .floor()
-                .max(0.0) as usize)
-                .min(ng.saturating_sub(1));
+    #[inline]
+    fn neighborhood(&self, range: f32) -> impl Iterator<Item = f32> {
+        let spacing = self.sweep.gate_spacing_m;
+        [range, range - spacing, range + spacing]
+            .into_iter()
+            .filter_map(move |r| self.sample(r))
+    }
 
-            (0..nr)
-                .into_par_iter()
-                .fold(
-                    || (Vec::<DetectionMarker>::new(), Vec::<DetectionMarker>::new()),
-                    |(mut local_tds, mut local_meso), r| {
-                        let az_deg = vs.azimuths_deg[r];
-                        for g in min_g..max_g {
-                            let Some(_v_center) = decode_valid(vs, r, g) else {
-                                continue;
-                            };
-                            let range_m = vs.first_gate_m + (g as f32 + 0.5) * vs.gate_spacing_m;
-                            if !(MIN_DETECT_RANGE_M..=MAX_DETECT_RANGE_M).contains(&range_m) {
-                                continue;
-                            }
+    fn correlation(&self, range: f32, az: f32, shear: f32) -> Option<(f32, bool)> {
+        let mut low = 0;
+        let cc = self
+            .neighborhood(range)
+            .filter(|&v| v >= 0.25)
+            .inspect(|&v| {
+                if v <= 0.88 {
+                    low += 1;
+                }
+            })
+            .reduce(f32::min)?;
+        // A potential TDS already has one low-CC gate. Only weak shear
+        // requires a second, and cross-radial values never set the minimum.
+        let tds = cc <= 0.80
+            && (shear >= 8.0
+                || low >= 2
+                || [az - 0.6, az + 0.6].into_iter().any(|angle| {
+                    Self::nearest(self.sweep, angle)
+                        .and_then(|r| r.sample(range))
+                        .is_some_and(|v| (0.25..=0.88).contains(&v))
+                }));
+        Some((cc, tds))
+    }
+}
 
-                            let mut best_shear = 0.0f32;
-                            let mut best_rot_vel = 0.0f32;
-                            let mut valid_pairs = 0u32;
+struct Scan<'a> {
+    sweep: &'a CompactSweep,
+    gates: Range<usize>,
+    cos_elev: f64,
+}
 
-                            for step in [1usize, 2usize, 3usize] {
-                                let r_prev = (r + nr - step) % nr;
-                                let r_next = (r + step) % nr;
-                                let az_span_deg =
-                                    (vs.azimuths_deg[r_next] - vs.azimuths_deg[r_prev])
-                                        .rem_euclid(360.0);
-                                if az_span_deg <= 1e-4 || az_span_deg > 6.0 {
-                                    continue;
-                                }
-                                let (Some(v_prev), Some(v_next)) =
-                                    (decode_valid(vs, r_prev, g), decode_valid(vs, r_next, g))
-                                else {
-                                    continue;
-                                };
-                                valid_pairs += 1;
-                                let dv = v_next - v_prev;
-                                if dv > best_rot_vel {
-                                    best_rot_vel = dv;
-                                }
-                                if step <= 2 {
-                                    let sh =
-                                        dv / (az_span_deg.to_radians() * range_m) * 1000.0;
-                                    if sh > best_shear {
-                                        best_shear = sh;
-                                    }
-                                }
-                            }
-
-                            if valid_pairs == 0 || best_shear < 5.0 {
-                                continue;
-                            }
-
-                            let ref_dbz = match ref_sweep {
-                                Some(rs) => match sample_max_ref(rs, az_deg, range_m) {
-                                    Some(v) => v,
-                                    None => continue,
-                                },
-                                None => continue,
-                            };
-
-                            if ref_dbz < 38.0 {
-                                continue;
-                            }
-
-                            let cc_info = cc_sweep
-                                .and_then(|cs| sample_min_cc_with_support(cs, az_deg, range_m));
-                            let cc_val = cc_info.map_or(1.0, |(c, _)| c);
-
-                            let ground_km = (range_m as f64 * cos_elev) * 0.001;
-                            let (lat, lon) = destination_lat_lon(
-                                frame.site_lat,
-                                frame.site_lon,
-                                ground_km,
-                                az_deg as f64,
-                            );
-
-                            // Check TDS: REF >= 38 dBZ, 0.25 <= CC <= 0.80, shear >= 5.0e-3 s^-1
-                            if ref_dbz >= 38.0
-                                && let Some((cc, supported)) = cc_info
-                                && (0.25..=0.80).contains(&cc)
-                                && (supported || best_shear >= 8.0)
-                            {
-                                let strength = (1.0 - cc) * 40.0 + best_shear;
-                                local_tds.push(DetectionMarker {
-                                    kind: DetectionKind::Tds,
-                                    lat,
-                                    lon,
-                                    strength,
-                                    ref_dbz,
-                                    cc,
-                                    shear_1e3: best_shear,
-                                });
-                            }
-
-                            // Exclude extreme velocity jumps left by residual folding.
-                            if best_shear >= 14.0
-                                && (26.0..=75.0).contains(&best_rot_vel)
-                                && ref_dbz >= 42.0
-                            {
-                                let strength = best_shear + 0.25 * best_rot_vel;
-                                local_meso.push(DetectionMarker {
-                                    kind: DetectionKind::Mesocyclone,
-                                    lat,
-                                    lon,
-                                    strength,
-                                    ref_dbz,
-                                    cc: cc_val,
-                                    shear_1e3: best_shear,
-                                });
-                            }
-                        }
-                        (local_tds, local_meso)
-                    },
-                )
-                .reduce(
-                    || (Vec::new(), Vec::new()),
-                    |(mut t1, mut m1), (t2, m2)| {
-                        t1.extend(t2);
-                        m1.extend(m2);
-                        (t1, m1)
-                    },
-                )
-        } else {
-            (Vec::new(), Vec::new())
+impl<'a> Scan<'a> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rounded nonnegative gate bounds, limited by sweep length"
+    )]
+    fn new(sweep: &'a CompactSweep) -> Self {
+        let spacing = sweep.gate_spacing_m.max(1.0);
+        let first = ((MIN_DETECT_RANGE_M - sweep.first_gate_m) / spacing)
+            .ceil()
+            .max(1.0) as usize;
+        let end = ((MAX_DETECT_RANGE_M - sweep.first_gate_m) / spacing)
+            .floor()
+            .max(0.0) as usize;
+        Self {
+            sweep,
+            gates: first..end.min(sweep.num_gates as usize - 1),
+            cos_elev: f64::from(sweep.elevation_deg).to_radians().cos().max(1e-4),
         }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    }
 
-    // 2. Scan REF in parallel for HailCore candidates (>= 62 dBZ).
-    let hail_raw: Vec<DetectionMarker> = if let Some(rs) = ref_sweep {
-        let nr = rs.num_radials as usize;
-        let ng = rs.num_gates as usize;
-        if nr >= 3
-            && ng >= 3
-            && rs.azimuths_deg.len() >= nr
-            && rs.gates.len() >= nr.saturating_mul(ng)
-        {
-            let cos_elev = (rs.elevation_deg as f64).to_radians().cos().max(1e-4);
-            let min_g = ((MIN_DETECT_RANGE_M - rs.first_gate_m) / rs.gate_spacing_m.max(1.0))
-                .ceil()
-                .max(1.0) as usize;
-            let max_g = (((MAX_DETECT_RANGE_M - rs.first_gate_m) / rs.gate_spacing_m.max(1.0))
-                .floor()
-                .max(0.0) as usize)
-                .min(ng.saturating_sub(1));
+    fn radials(&self) -> impl IndexedParallelIterator<Item = usize> {
+        let nr = self.sweep.num_radials as usize;
+        // Keep enough blocks to steal work in sparse storms, while sharing
+        // candidate buffers across adjacent radials in each fold.
+        (0..nr)
+            .into_par_iter()
+            .with_min_len((nr / (4 * rayon::current_num_threads())).max(1))
+    }
 
-            (0..nr)
-                .into_par_iter()
-                .fold(Vec::<DetectionMarker>::new, |mut local_hail, r| {
-                    let az_deg = rs.azimuths_deg[r];
-                    let r_prev = if r == 0 { nr - 1 } else { r - 1 };
-                    let r_next = if r + 1 >= nr { 0 } else { r + 1 };
-                    for g in min_g..max_g {
-                        let Some(dbz) = decode_valid(rs, r, g) else {
-                            continue;
-                        };
-                        if dbz < 62.0 {
-                            continue;
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "gate centers use the sweep's f32 grid"
+    )]
+    fn range(&self, g: usize) -> f32 {
+        self.sweep.first_gate_m + (g as f32 + 0.5) * self.sweep.gate_spacing_m
+    }
+
+    fn location(&self, frame: &CompactFrame, range: f32, az: f32) -> (f64, f64) {
+        let ground_km = (f64::from(range) * self.cos_elev) * 0.001;
+        destination_lat_lon(frame.site_lat, frame.site_lon, ground_km, f64::from(az))
+    }
+}
+
+struct VelocityPair<'a> {
+    prev: &'a [u8],
+    next: &'a [u8],
+    span_rad: f32,
+}
+
+impl<'a> VelocityPair<'a> {
+    fn new(sweep: &'a CompactSweep, r: usize, step: usize) -> Option<Self> {
+        let nr = sweep.num_radials as usize;
+        let prev = (r + nr - step) % nr;
+        let next = (r + step) % nr;
+        let span = (sweep.azimuths_deg[next] - sweep.azimuths_deg[prev]).rem_euclid(360.0);
+        if span <= 1e-4 || span > 6.0 {
+            return None;
+        }
+        Some(Self {
+            prev: row(sweep, prev),
+            next: row(sweep, next),
+            span_rad: span.to_radians(),
+        })
+    }
+
+    #[inline]
+    fn difference(&self, sweep: &CompactSweep, g: usize) -> f32 {
+        let (a, b) = (self.prev[g], self.next[g]);
+        if a < 2 || b < 2 {
+            return 0.0;
+        }
+        decode(sweep, b) - decode(sweep, a)
+    }
+}
+
+type Markers = Vec<DetectionMarker>;
+
+fn merge(mut left: Markers, right: Markers) -> Markers {
+    if left.is_empty() {
+        return right;
+    }
+    left.extend(right);
+    left
+}
+
+fn scan_velocity(
+    frame: &CompactFrame,
+    velocity: &CompactSweep,
+    reflectivity: &CompactSweep,
+    cc: Option<&CompactSweep>,
+) -> (Markers, Markers) {
+    let scan = Scan::new(velocity);
+    scan.radials()
+        .fold(
+            || (Markers::new(), Markers::new()),
+            |(mut debris, mut meso), r| {
+                let az = velocity.azimuths_deg[r];
+                let Some(reference) = Radial::nearest(reflectivity, az) else {
+                    return (debris, meso);
+                };
+                let center = row(velocity, r);
+                let [near, mid, far] = [1, 2, 3].map(|step| VelocityPair::new(velocity, r, step));
+                let mut correlation = None;
+
+                for g in scan.gates.clone() {
+                    if center[g] < 2 {
+                        continue;
+                    }
+                    let range = scan.range(g);
+                    if !(MIN_DETECT_RANGE_M..=MAX_DETECT_RANGE_M).contains(&range) {
+                        continue;
+                    }
+                    let mut shear = 0.0_f32;
+                    let mut rotation = 0.0_f32;
+                    for pair in [&near, &mid].into_iter().flatten() {
+                        let dv = pair.difference(velocity, g);
+                        if dv > 0.0 {
+                            rotation = rotation.max(dv);
+                            shear = shear.max(dv / (pair.span_rad * range) * 1000.0);
                         }
-                        // Require neighbor support >= 55 dBZ to reject isolated clutter spikes.
-                        let supported = decode_valid(rs, r, g - 1).is_some_and(|v| v >= 55.0)
-                            || decode_valid(rs, r, g + 1).is_some_and(|v| v >= 55.0)
-                            || decode_valid(rs, r_prev, g).is_some_and(|v| v >= 55.0)
-                            || decode_valid(rs, r_next, g).is_some_and(|v| v >= 55.0);
-                        if !supported {
-                            continue;
+                    }
+                    if shear < 5.0 {
+                        continue;
+                    }
+                    let Some(ref_dbz) = reference.neighborhood(range).reduce(f32::max) else {
+                        continue;
+                    };
+                    if !(38.0..).contains(&ref_dbz) {
+                        continue;
+                    }
+
+                    // The widest pair affects rotation only. Preserve the upper
+                    // bound to reject extreme jumps from residual velocity folds.
+                    let is_meso = shear >= 14.0 && ref_dbz >= 42.0 && {
+                        if let Some(pair) = &far {
+                            rotation = rotation.max(pair.difference(velocity, g));
                         }
+                        (26.0..=75.0).contains(&rotation)
+                    };
+                    let (cc_value, is_tds) = correlation
+                        .get_or_insert_with(|| cc.and_then(|s| Radial::nearest(s, az)))
+                        .as_ref()
+                        .and_then(|c| c.correlation(range, az, shear))
+                        .unwrap_or((1.0, false));
+                    if !is_tds && !is_meso {
+                        continue;
+                    }
 
-                        let range_m = rs.first_gate_m + (g as f32 + 0.5) * rs.gate_spacing_m;
-                        let ground_km = (range_m as f64 * cos_elev) * 0.001;
-                        let (lat, lon) = destination_lat_lon(
-                            frame.site_lat,
-                            frame.site_lon,
-                            ground_km,
-                            az_deg as f64,
-                        );
-                        let cc_val = cc_sweep
-                            .and_then(|cs| match cs.sample_at(az_deg, range_m) {
-                                GateSample::Value(v) => Some(v),
-                                _ => None,
-                            })
-                            .unwrap_or(1.0);
-
-                        local_hail.push(DetectionMarker {
-                            kind: DetectionKind::HailCore,
+                    let (lat, lon) = scan.location(frame, range, az);
+                    if is_tds {
+                        debris.push(DetectionMarker {
+                            kind: DetectionKind::Tds,
                             lat,
                             lon,
-                            strength: dbz,
-                            ref_dbz: dbz,
-                            cc: cc_val,
-                            shear_1e3: 0.0,
+                            strength: (1.0 - cc_value) * 40.0 + shear,
+                            ref_dbz,
+                            cc: cc_value,
+                            shear_1e3: shear,
                         });
                     }
-                    local_hail
-                })
-                .reduce(Vec::new, |mut a, b| {
-                    a.extend(b);
-                    a
-                })
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+                    if is_meso {
+                        meso.push(DetectionMarker {
+                            kind: DetectionKind::Mesocyclone,
+                            lat,
+                            lon,
+                            strength: shear + 0.25 * rotation,
+                            ref_dbz,
+                            cc: cc_value,
+                            shear_1e3: shear,
+                        });
+                    }
+                }
+                (debris, meso)
+            },
+        )
+        .reduce_with(|(a, b), (c, d)| (merge(a, c), merge(b, d)))
+        .unwrap_or_default()
+}
+
+fn scan_hail(
+    frame: &CompactFrame,
+    reflectivity: &CompactSweep,
+    cc: Option<&CompactSweep>,
+) -> Markers {
+    if reflectivity.num_radials < 3 || reflectivity.num_gates < 3 {
+        return Vec::new();
+    }
+    let scan = Scan::new(reflectivity);
+    let nr = reflectivity.num_radials as usize;
+    let supported = |code| code >= 2 && decode(reflectivity, code) >= 55.0;
+    scan.radials()
+        .fold(Markers::new, |mut hail, r| {
+            let az = reflectivity.azimuths_deg[r];
+            let center = row(reflectivity, r);
+            let prev = row(reflectivity, (r + nr - 1) % nr);
+            let next = row(reflectivity, (r + 1) % nr);
+            let mut correlation = None;
+            for g in scan.gates.clone() {
+                let code = center[g];
+                if code < 2 {
+                    continue;
+                }
+                let dbz = decode(reflectivity, code);
+                if dbz < 62.0 {
+                    continue;
+                }
+                if ![center[g - 1], center[g + 1], prev[g], next[g]]
+                    .into_iter()
+                    .any(supported)
+                {
+                    continue;
+                }
+                let range = scan.range(g);
+                let (lat, lon) = scan.location(frame, range, az);
+                let cc_value = correlation
+                    .get_or_insert_with(|| cc.and_then(|s| Radial::nearest(s, az)))
+                    .as_ref()
+                    .and_then(|c| c.sample(range))
+                    .unwrap_or(1.0);
+                hail.push(DetectionMarker {
+                    kind: DetectionKind::HailCore,
+                    lat,
+                    lon,
+                    strength: dbz,
+                    ref_dbz: dbz,
+                    cc: cc_value,
+                    shear_1e3: 0.0,
+                });
+            }
+            hail
+        })
+        .reduce_with(merge)
+        .unwrap_or_default()
+}
+
+/// Detect supported severe weather signatures at `target_tilt_deg`.
+///
+/// - TDS requires REF >= 38 dBZ, CC in 0.25..=0.80 and cyclonic shear >= 5e-3 s^-1.
+/// - Mesocyclones require shear >= 14e-3 s^-1, a 26..=75 m/s velocity difference
+///   and REF >= 42 dBZ. Five nearby gates must qualify.
+/// - Hail cores require REF >= 62 dBZ and a neighbor at or above 55 dBZ.
+#[must_use]
+pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<DetectionMarker> {
+    // All three signatures require reflectivity. Avoid unfolding an unusable volume.
+    let Some(reference) = frame
+        .sweep_for(Product::Reflectivity, target_tilt_deg)
+        .filter(|s| valid_grid(s, 1, 1))
+    else {
+        return Vec::new();
+    };
+    let cc = frame
+        .sweep_for(Product::CorrelationCoefficient, target_tilt_deg)
+        .filter(|s| valid_grid(s, 1, 1));
+    let hail = || nms_markers(scan_hail(frame, reference, cc), 2, &[]);
+    let Some(velocity) = frame
+        .sweep_for(Product::Velocity, target_tilt_deg)
+        .filter(|s| valid_grid(s, 5, 3))
+    else {
+        return hail();
     };
 
-    // 3. Per-kind spatial suppression with tight caps (TDS > Meso > HailCore).
-    let mut out = nms_markers(tds_raw, 2, &[]);
-    out.extend(nms_markers(meso_raw, 5, &[]));
-    out.extend(nms_markers(hail_raw, 2, &[]));
-    out
+    let (rotation, hail) = rayon::join(
+        || {
+            let (debris, meso) =
+                scan_velocity(frame, &velocity_for_sampling(velocity), reference, cc);
+            merge(nms_markers(debris, 2, &[]), nms_markers(meso, 5, &[]))
+        },
+        hail,
+    );
+    merge(rotation, hail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Only the middle radial has a valid pair. Each qualifying range gate
+    // therefore contributes exactly one candidate to the support count.
+    fn meso_count(first_gate_m: f32, jump: u8, dbz: u8, support: usize) -> usize {
+        let mut velocity = CompactSweep {
+            product: Product::Velocity,
+            elevation_deg: 0.5,
+            nyquist_mps: 0.0,
+            num_radials: 5,
+            num_gates: 7,
+            first_gate_m,
+            gate_spacing_m: 250.0,
+            scale: 1.0,
+            offset: -100.0,
+            azimuths_deg: vec![0.0, 0.5, 1.0, 1.5, 2.0],
+            gates: vec![0; 35],
+        };
+        velocity.gates[7..14].fill(100);
+        velocity.gates[15..15 + support].fill(110);
+        velocity.gates[21..28].fill(100 + jump);
+        let reference = CompactSweep {
+            product: Product::Reflectivity,
+            offset: 0.0,
+            gates: vec![dbz; 35],
+            ..velocity.clone()
+        };
+        let frame = CompactFrame {
+            id: 0,
+            site_id: String::new(),
+            site_lat: 35.0,
+            site_lon: -97.0,
+            site_elev_m: 0.0,
+            timestamp_utc: chrono::DateTime::UNIX_EPOCH,
+            source_label: String::new(),
+            vcp: None,
+            sweeps: vec![reference, velocity],
+        };
+        detect_signatures_cpu(&frame, 0.5)
+            .iter()
+            .filter(|m| m.kind == DetectionKind::Mesocyclone)
+            .count()
+    }
+
+    #[test]
+    fn meso_requires_range_shear_rotation_reflectivity_and_support() {
+        assert_eq!(meso_count(10_000.0, 26, 42, 5), 1);
+        assert_eq!(meso_count(10_000.0, 75, 42, 5), 1);
+        assert_eq!(meso_count(0.0, 40, 50, 5), 0);
+        assert_eq!(meso_count(110_000.0, 26, 42, 5), 0);
+        assert_eq!(meso_count(10_000.0, 25, 42, 5), 0);
+        assert_eq!(meso_count(10_000.0, 76, 42, 5), 0);
+        assert_eq!(meso_count(10_000.0, 26, 41, 5), 0);
+        assert_eq!(meso_count(10_000.0, 26, 42, 4), 0);
+    }
 }

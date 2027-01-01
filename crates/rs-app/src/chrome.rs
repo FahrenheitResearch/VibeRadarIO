@@ -1,5 +1,4 @@
-//! RecastScope Pro obsidian chrome: top telemetry/control toolbar, bottom playback
-//! transport bar, and collapsible right-hand product/rendering/CUDA inspector drawer.
+//! Radar workstation controls, frame transport and live instrument readouts.
 
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Panel, ProgressBar,
@@ -11,9 +10,10 @@ use rs_map::BasemapStyle;
 
 use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
 use crate::theme::{
-    ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS,
-    BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame, kv_row,
-    pill_badge, section_header,
+    ACCENT_AMBER, ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_PHOSPHOR, ACCENT_WARN_SVR,
+    ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE,
+    TEXT_MUTED, TEXT_PRIMARY, card_frame, draw_bevel_rect, kv_row, mono_readout, pill_badge,
+    tactical_led,
 };
 
 /// Live engine snapshot passed each frame to the top toolbar, bottom transport, and right drawer.
@@ -32,6 +32,7 @@ pub struct ChromeContext<'a> {
 }
 
 const FPS_PRESETS: &[f32] = &[10.0, 30.0, 60.0];
+const CONTROL_RADIUS: CornerRadius = CornerRadius::same(1);
 
 /// Keep the primary map tools on a single row even at the minimum window width.
 pub fn draw_top_bar(
@@ -40,24 +41,24 @@ pub fn draw_top_bar(
     cctx: &ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
-    Panel::top("recast_top_bar")
+    let bar = Panel::top("recast_top_bar")
         .exact_size(36.0)
         .frame(
             Frame::new()
                 .fill(BG_PANEL)
-                .inner_margin(Margin::symmetric(8, 3)),
+                .inner_margin(Margin::symmetric(4, 2)),
         )
         .show_inside(ui, |ui| {
             ui.spacing_mut().interact_size.y = 22.0;
-            ui.spacing_mut().button_padding = vec2(7.0, 3.0);
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_centered(|ui| {
                 let width = ui.available_width();
                 let compact = state.comparing() && width < 1210.0;
                 if compact {
-                    ui.spacing_mut().button_padding.x = 4.0;
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().button_padding.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
                 }
                 let site = if compact {
                     state.current_site_id.clone()
@@ -65,31 +66,23 @@ pub fn draw_top_bar(
                     format_site_pill(&state.current_site_id)
                 };
                 if ui
-                    .add(
-                        compact_button(&site, state.site_picker.open, ACCENT_CYAN)
-                            .corner_radius(12),
-                    )
+                    .add(compact_button(&site, state.site_picker.open, ACCENT_CYAN))
                     .on_hover_text("Choose radar site (Ctrl+K)")
                     .clicked()
                 {
                     state.site_picker.open = true;
                 }
 
-                let live = state.feed_mode == DataFeedMode::Live;
-                let label = if live {
-                    "   LIVE"
-                } else {
-                    state.feed_mode.label()
-                };
-                let feed = ui
-                    .add(compact_button(label, live, ACCENT_LIVE).corner_radius(12))
-                    .on_hover_text("Change data feed");
-                if live {
-                    let pulse = ui.input(|i| (i.time * 3.5).sin() as f32);
-                    status_dot(ui, &feed, 2.7 + pulse * 0.6);
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(80));
+                let feed = match state.feed_mode {
+                    DataFeedMode::Live => {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(80));
+                        led_button(ui, "LIVE", ACCENT_PHOSPHOR)
+                    }
+                    DataFeedMode::ArwenSim => led_button(ui, "ARWEN SIM", ACCENT_AMBER),
+                    mode => ui.add(compact_button(mode.label(), false, ACCENT_CYAN)),
                 }
+                .on_hover_text("Change data feed");
                 egui::Popup::menu(&feed).show(|ui| {
                     ui.set_min_width(145.0);
                     if ui.button("Live radar").clicked() {
@@ -147,17 +140,12 @@ pub fn draw_top_bar(
                 {
                     state.toggle_meso(cctx.meso_ready);
                 }
-                let label = if cctx.arwen_running {
-                    "   ARWEN"
+                let studio = if cctx.arwen_running {
+                    led_button(ui, "ARWEN", ACCENT_AMBER)
                 } else {
-                    "ARWEN"
-                };
-                let studio = ui
-                    .add(compact_button(label, state.arwen_modal_open, ACCENT_CYAN))
-                    .on_hover_text("ArWen Studio (A)");
-                if cctx.arwen_running {
-                    status_dot(ui, &studio, 2.8);
+                    ui.add(compact_button("ARWEN", state.arwen_modal_open, ACCENT_CYAN))
                 }
+                .on_hover_text("ArWen Studio (A)");
                 if studio.clicked() {
                     state.arwen_modal_open = !state.arwen_modal_open;
                 }
@@ -186,9 +174,7 @@ pub fn draw_top_bar(
                 });
 
                 if ui
-                    .add(
-                        compact_button("Compare", state.comparing(), ACCENT_CYAN).corner_radius(12),
-                    )
+                    .add(compact_button("Compare", state.comparing(), ACCENT_CYAN))
                     .on_hover_text("Compare observed and simulated radar (C)")
                     .clicked()
                 {
@@ -228,55 +214,136 @@ pub fn draw_top_bar(
                     {
                         state.show_right_drawer = !state.show_right_drawer;
                     }
-                    if ui.available_width() < 112.0 {
-                        return;
-                    }
-                    let using_cuda =
-                        cctx.telemetry.cuda_available && state.render_mode == RenderMode::CudaPtx;
-                    let backend = if using_cuda { "CUDA" } else { "CPU" };
-                    let label = format!(
-                        "{backend} · {:.2} ms",
-                        cctx.telemetry.last_render_us / 1000.0
-                    );
-                    let readout =
-                        egui::Button::new(RichText::new(label).monospace().size(11.5).color(
-                            if using_cuda {
-                                ACCENT_LIVE
-                            } else {
-                                TEXT_PRIMARY
-                            },
-                        ))
-                        .frame(false);
-                    if ui
-                        .add_enabled(cctx.telemetry.cuda_available, readout)
-                        .on_hover_text("Switch CUDA / CPU (G)")
-                        .on_disabled_hover_text("CUDA unavailable")
-                        .clicked()
-                    {
-                        state.toggle_renderer();
-                    }
+                    draw_toolbar_telemetry(ui, state, cctx);
                 });
             });
         });
+    draw_bevel_rect(ui.painter(), bar.response.rect, Color32::TRANSPARENT, false);
 }
 
-fn status_dot(ui: &Ui, response: &egui::Response, radius: f32) {
-    ui.painter().circle_filled(
-        response.rect.left_center() + vec2(8.0, 0.0),
-        radius,
-        ACCENT_LIVE,
+fn draw_toolbar_telemetry(ui: &mut Ui, state: &mut UiState, cctx: &ChromeContext<'_>) {
+    let t = cctx.telemetry;
+    let using_cuda = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
+    let backend = if using_cuda { "CUDA" } else { "CPU" };
+    let label = format!("{backend} · {:.2} ms", t.last_render_us / 1000.0);
+    // Keep the lamp to the left of its label, even on the right-aligned toolbar.
+    let width = readout_width(ui, &label) + 16.0 + ui.spacing().item_spacing.x;
+    if width > ui.available_width() {
+        return;
+    }
+    let layout = Layout::left_to_right(Align::Center);
+    let renderer = ui
+        .allocate_ui_with_layout(vec2(width, 24.0), layout, |ui| {
+            if using_cuda {
+                led_button(ui, &label, ACCENT_PHOSPHOR)
+            } else {
+                ui.add_enabled(
+                    t.cuda_available,
+                    egui::Button::new(mono_readout(label, TEXT_PRIMARY))
+                        .corner_radius(CONTROL_RADIUS)
+                        .min_size(vec2(width, 24.0)),
+                )
+            }
+        })
+        .inner;
+    if renderer
+        .on_hover_text("Switch CUDA / CPU (G)")
+        .on_disabled_hover_text("CUDA unavailable")
+        .clicked()
+    {
+        state.toggle_renderer();
+    }
+
+    // The transport and inspector retain the full readouts on narrow layouts.
+    let mut line = format!(
+        "{}  {:>3.0} FPS",
+        frame_clock(cctx.frame),
+        state.clamped_fps()
     );
+    let mut width = readout_width(ui, &line) + 10.0;
+    if width > ui.available_width() {
+        return;
+    }
+    if t.cuda_available && t.vram_total_mb > 0 {
+        let vram = format!(
+            "  VRAM {:.1}/{:.1} GB FREE",
+            t.vram_free_mb as f64 / 1024.0,
+            t.vram_total_mb as f64 / 1024.0
+        );
+        let extra = readout_width(ui, &vram);
+        if width + extra <= ui.available_width() {
+            line.push_str(&vram);
+            width += extra;
+        }
+    }
+    ui.allocate_ui_with_layout(vec2(width, 24.0), layout, |ui| {
+        let well = Frame::new()
+            .fill(BG_CANVAS)
+            .inner_margin(Margin::symmetric(5, 1))
+            .show(ui, |ui| {
+                ui.label(mono_readout(line, ACCENT_CYAN));
+            });
+        draw_bevel_rect(ui.painter(), well.response.rect, Color32::TRANSPARENT, true);
+        well.response.on_hover_text("Frame UTC · Playback rate");
+    });
+}
+
+fn readout_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, TEXT_PRIMARY)
+        .size()
+        .x
+}
+
+fn frame_clock(frame: Option<&CompactFrame>) -> String {
+    frame.map_or_else(
+        || "--:--:--Z".into(),
+        |f| f.timestamp_utc.format("%H:%M:%SZ").to_string(),
+    )
+}
+
+fn led_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+    let response = Frame::new()
+        .fill(BG_CANVAS)
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CONTROL_RADIUS)
+        .inner_margin(Margin::symmetric(4, 0))
+        .show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            tactical_led(ui, color, label);
+        })
+        .response
+        .interact(Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if response.hovered() || response.has_focus() {
+        draw_bevel_rect(
+            ui.painter(),
+            response.rect,
+            Color32::TRANSPARENT,
+            response.is_pointer_button_down_on(),
+        );
+    }
+    response
 }
 
 fn segmented(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    Frame::new()
+    let group = Frame::new()
         .fill(BG_CANVAS)
-        .corner_radius(4)
+        .corner_radius(CONTROL_RADIUS)
         .inner_margin(1)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
             ui.horizontal(contents);
         });
+    draw_bevel_rect(
+        ui.painter(),
+        group.response.rect,
+        Color32::TRANSPARENT,
+        true,
+    );
 }
 
 fn segment(label: &str, active: bool) -> egui::Button<'_> {
@@ -290,8 +357,11 @@ fn segment(label: &str, active: bool) -> egui::Button<'_> {
     } else {
         Color32::TRANSPARENT
     })
-    .corner_radius(3)
-    .stroke(Stroke::NONE)
+    .corner_radius(CONTROL_RADIUS)
+    .stroke(Stroke::new(
+        1.0,
+        if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+    ))
     .min_size(vec2(24.0, 22.0))
 }
 
@@ -306,7 +376,7 @@ pub fn draw_bottom_transport(
     let panel_frame = Frame::new()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(10, 5));
+        .inner_margin(Margin::symmetric(5, 2));
 
     Panel::bottom("recast_bottom_transport")
         .frame(panel_frame)
@@ -340,6 +410,7 @@ pub fn draw_bottom_transport(
                     ui.add(
                         ProgressBar::new(frac)
                             .fill(ACCENT_CYAN)
+                            .corner_radius(CONTROL_RADIUS)
                             .desired_width(bar_w)
                             .desired_height(15.0)
                             .text(
@@ -360,7 +431,7 @@ pub fn draw_bottom_transport(
                                 1.0,
                                 Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x4C, 120),
                             ))
-                            .corner_radius(CornerRadius::same(5))
+                            .corner_radius(CONTROL_RADIUS)
                             .min_size(vec2(56.0, 16.0)),
                         )
                         .clicked()
@@ -376,7 +447,7 @@ pub fn draw_bottom_transport(
 
             // Main playback transport controls + full-width timeline scrubber + UTC + FPS
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
                 let has_frames = cctx.frame_count > 0;
                 let last_idx = cctx.frame_count.saturating_sub(1);
 
@@ -416,14 +487,14 @@ pub fn draw_bottom_transport(
                 )
                 .fill(if state.playing { BG_ACTIVE } else { BG_SURFACE })
                 .stroke(Stroke::new(
-                    1.1,
+                    1.0,
                     if state.playing {
                         ACCENT_CYAN
                     } else {
                         BORDER_SUBTLE
                     },
                 ))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CONTROL_RADIUS)
                 .min_size(vec2(32.0, 24.0));
 
                 if ui
@@ -472,20 +543,18 @@ pub fn draw_bottom_transport(
 
                 ui.add_space(4.0);
 
-                // Format right-side metadata strings so we can reserve exact width for the slider
-                let frame_idx_label = if has_frames {
-                    format!(
-                        "{} / {}",
-                        format_thousands((state.current_frame_idx.min(last_idx) + 1) as u64),
-                        format_thousands(cctx.frame_count as u64)
-                    )
-                } else {
-                    "0 / 0".to_owned()
-                };
+                // A fixed number of digits keeps the scrubber still as the frame changes.
+                let total = format_thousands(cctx.frame_count as u64);
+                let current = (state.current_frame_idx.min(last_idx) + 1).min(cctx.frame_count);
+                let frame_idx_label = format!(
+                    "{:>width$} / {total}",
+                    format_thousands(current as u64),
+                    width = total.len()
+                );
 
                 let utc_label = match cctx.frame {
-                    Some(f) => f.timestamp_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                    None => "---- -- -- --:--:-- UTC".to_owned(),
+                    Some(f) => f.timestamp_utc.format("%Y-%m-%d %H:%M:%SZ").to_string(),
+                    None => "---- -- -- --:--:--Z".to_owned(),
                 };
 
                 let source_badge = match (state.feed_mode, cctx.frame) {
@@ -502,8 +571,14 @@ pub fn draw_bottom_transport(
                     (mode, _) => mode.label().to_owned(),
                 };
 
-                // Reserve space for: index (~82) + utc (~168) + badge (~76) + FPS controls (~150) + gaps
-                let right_reserved = 485.0;
+                // Allow for both dividers, badge and drag padding, and the three presets.
+                let right_reserved = readout_width(ui, &frame_idx_label)
+                    + readout_width(ui, &utc_label)
+                    + readout_width(ui, &source_badge)
+                    + readout_width(ui, "120 FPS")
+                    + 30.0
+                    + 24.0 * FPS_PRESETS.len() as f32
+                    + 10.0 * ui.spacing().item_spacing.x;
                 let slider_w = (ui.available_width() - right_reserved).max(90.0);
 
                 let mut scrub_idx = state.current_frame_idx.min(last_idx);
@@ -522,21 +597,12 @@ pub fn draw_bottom_transport(
                 ui.add_space(4.0);
 
                 // Frame counter
-                ui.label(
-                    RichText::new(frame_idx_label)
-                        .font(FontId::new(11.5, FontFamily::Monospace))
-                        .strong()
-                        .color(ACCENT_CYAN),
-                );
+                ui.label(mono_readout(frame_idx_label, ACCENT_CYAN).strong());
 
                 toolbar_divider(ui);
 
                 // Exact UTC timestamp
-                ui.label(
-                    RichText::new(utc_label)
-                        .font(FontId::new(11.5, FontFamily::Monospace))
-                        .color(TEXT_PRIMARY),
-                );
+                ui.label(mono_readout(utc_label, TEXT_PRIMARY));
 
                 // Compact source badge
                 let (src_bg, src_fg) = source_badge_colors(&source_badge, state.feed_mode);
@@ -548,12 +614,13 @@ pub fn draw_bottom_transport(
                 toolbar_divider(ui);
 
                 // FPS drag value + quick presets (10 / 30 / 60)
+                ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
                 ui.add(
                     egui::DragValue::new(&mut state.playback_fps)
                         .range(1.0..=120.0)
                         .speed(0.5)
                         .fixed_decimals(0)
-                        .suffix(" fps"),
+                        .suffix(" FPS"),
                 )
                 .on_hover_text("Playback speed (1–120 FPS)");
 
@@ -569,7 +636,7 @@ pub fn draw_bottom_transport(
                         1.0,
                         if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
                     ))
-                    .corner_radius(CornerRadius::same(4))
+                    .corner_radius(CONTROL_RADIUS)
                     .min_size(vec2(24.0, 20.0));
                     if ui.add(btn).clicked() {
                         state.playback_fps = preset;
@@ -595,7 +662,7 @@ pub fn draw_right_drawer(
     let panel_frame = Frame::new()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(8, 6));
+        .inner_margin(Margin::symmetric(4, 3));
 
     Panel::right("recast_right_drawer")
         .frame(panel_frame)
@@ -605,8 +672,9 @@ pub fn draw_right_drawer(
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
 
+                    draw_flash_da(ui);
                     if ui
                         .add_enabled(
                             cctx.frame.is_some(),
@@ -623,15 +691,67 @@ pub fn draw_right_drawer(
                     draw_overlays_section(ui, state, cctx, commands);
                     draw_cuda_engine_section(ui, state, cctx, commands);
                     draw_local_folder_section(ui, state, commands);
-
-                    ui.add_space(6.0);
                 });
         });
 }
 
+fn inspector_header(ui: &mut Ui, title: &str, controls: impl FnOnce(&mut Ui)) {
+    let strip = Frame::new()
+        .fill(BG_ACTIVE)
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(mono_readout(title, ACCENT_CYAN).size(11.0).strong());
+                controls(ui);
+            });
+        });
+    draw_bevel_rect(
+        ui.painter(),
+        strip.response.rect,
+        Color32::TRANSPARENT,
+        false,
+    );
+}
+
+fn draw_flash_da(ui: &mut Ui) {
+    // The host supplies the current ArwenStatus.da snapshot before drawing the inspector.
+    let Some(da) = ui.data(|data| {
+        data.get_temp::<rs_core::FlashDaTelemetry>(egui::Id::new("flash_da_telemetry"))
+    }) else {
+        return;
+    };
+    if da.total_da_ms > 0.0 {
+        let color = if da.active {
+            ACCENT_AMBER
+        } else {
+            ACCENT_PHOSPHOR
+        };
+        let summary = format!(
+            "DA {:.1}s · dBZ {:.1}→{:.1} · VR {:.1}→{:.1}",
+            da.total_da_ms / 1000.0,
+            da.bg_refl_rms_dbz,
+            da.an_refl_rms_dbz,
+            da.bg_vel_rms_mps,
+            da.an_vel_rms_mps
+        );
+        let well = Frame::new()
+            .fill(BG_CANVAS)
+            .inner_margin(Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                tactical_led(ui, color, "FLASHDA");
+                ui.label(mono_readout(summary, TEXT_PRIMARY).size(10.5))
+                    .on_hover_text(
+                        "Background → analysis RMS error · dBZ reflectivity · VR velocity (m/s)",
+                    );
+            });
+        draw_bevel_rect(ui.painter(), well.response.rect, Color32::TRANSPARENT, true);
+    }
+}
+
 fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
-    ui.horizontal(|ui| {
-        section_header(ui, "PRODUCTS");
+    inspector_header(ui, "PRODUCTS", |ui| {
         let pane_count = state.pane_count();
         if pane_count > 1 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -654,7 +774,7 @@ fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
                         1.0,
                         if active { ACCENT_CYAN } else { BORDER_SUBTLE },
                     ))
-                    .corner_radius(CornerRadius::same(4))
+                    .corner_radius(CONTROL_RADIUS)
                     .min_size(vec2(22.0, 17.0));
                     if ui.add(btn).clicked() {
                         state.active_pane = idx;
@@ -666,11 +786,11 @@ fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
 
     card_frame().show(ui, |ui| {
         let active_product = state.active_product();
-        let col_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+        let col_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
 
         egui::Grid::new("drawer_products_grid")
             .num_columns(2)
-            .spacing(vec2(6.0, 5.0))
+            .spacing(vec2(4.0, 2.0))
             .show(ui, |ui| {
                 for (i, &product) in Product::ALL.iter().enumerate() {
                     let selected = active_product == product;
@@ -690,11 +810,11 @@ fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
                     )
                     .fill(if selected { BG_ACTIVE } else { BG_CANVAS })
                     .stroke(Stroke::new(
-                        if selected { 1.2 } else { 1.0 },
+                        1.0,
                         if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
                     ))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(vec2(col_w, 24.0));
+                    .corner_radius(CONTROL_RADIUS)
+                    .min_size(vec2(col_w, 20.0));
 
                     if ui.add(btn).on_hover_text(product.display_name()).clicked() {
                         state.set_active_product(product);
@@ -713,7 +833,7 @@ fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFr
         ui.small("Uses all reflectivity tilts");
         return;
     }
-    section_header(ui, "ELEVATION TILT");
+    inspector_header(ui, "ELEVATION TILT", |_| {});
     card_frame().show(ui, |ui| {
         let tilts = frame
             .map(|f| f.available_tilts(state.active_product()))
@@ -739,7 +859,7 @@ fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFr
             .unwrap_or(state.target_tilt_deg);
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
             for tilt in tilts {
                 let selected = (tilt - best_tilt).abs() < 0.05;
                 let btn = egui::Button::new(
@@ -753,8 +873,8 @@ fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFr
                     1.0,
                     if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
                 ))
-                .corner_radius(CornerRadius::same(10))
-                .min_size(vec2(42.0, 21.0));
+                .corner_radius(CONTROL_RADIUS)
+                .min_size(vec2(39.0, 19.0));
 
                 if ui.add(btn).clicked() {
                     state.target_tilt_deg = tilt;
@@ -765,10 +885,8 @@ fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFr
 }
 
 fn draw_rendering_section(ui: &mut Ui, state: &mut UiState) {
-    section_header(ui, "RENDERING & PROCESSING");
+    inspector_header(ui, "RENDERING & PROCESSING", |_| {});
     card_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-
         // Native Crisp vs Bilinear Smooth segmented toggle
         let half_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
         ui.horizontal(|ui| {
@@ -798,8 +916,8 @@ fn draw_rendering_section(ui: &mut Ui, state: &mut UiState) {
                             BORDER_SUBTLE
                         },
                     ))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(vec2(half_w, 22.0)),
+                    .corner_radius(CONTROL_RADIUS)
+                    .min_size(vec2(half_w, 20.0)),
                 )
                 .clicked()
             {
@@ -831,8 +949,8 @@ fn draw_rendering_section(ui: &mut Ui, state: &mut UiState) {
                             BORDER_SUBTLE
                         },
                     ))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(vec2(half_w, 22.0)),
+                    .corner_radius(CONTROL_RADIUS)
+                    .min_size(vec2(half_w, 20.0)),
                 )
                 .clicked()
             {
@@ -902,9 +1020,8 @@ fn draw_overlays_section(
     cctx: &mut ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
-    section_header(ui, "MAP & OVERLAYS");
+    inspector_header(ui, "MAP & OVERLAYS", |_| {});
     card_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
 
         // Basemap style selector
         ui.horizontal(|ui| {
@@ -932,7 +1049,7 @@ fn draw_overlays_section(
         // Compact 2-column checkboxes
         egui::Grid::new("overlays_checkbox_grid")
             .num_columns(2)
-            .spacing(vec2(8.0, 3.0))
+            .spacing(vec2(8.0, 2.0))
             .show(ui, |ui| {
                 ui.checkbox(&mut state.overlays.show_us_states, "US States");
                 ui.checkbox(&mut state.overlays.show_cities, "Cities");
@@ -991,7 +1108,7 @@ fn draw_overlays_section(
                         )
                         .fill(BG_CANVAS)
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(4))
+                        .corner_radius(CONTROL_RADIUS)
                         .min_size(vec2(22.0, 19.0)),
                     )
                     .on_hover_text("Refresh live NWS active warning polygons")
@@ -1030,9 +1147,8 @@ fn draw_cuda_engine_section(
     cctx: &ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
-    section_header(ui, "CUDA PTX ENGINE & FRAME RING");
+    inspector_header(ui, "CUDA PTX ENGINE & FRAME RING", |_| {});
     card_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
         let t = cctx.telemetry;
 
         if t.cuda_available {
@@ -1133,8 +1249,8 @@ fn draw_cuda_engine_section(
                     BORDER_SUBTLE
                 },
             ))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(vec2(half_w + 18.0, 22.0));
+            .corner_radius(CONTROL_RADIUS)
+            .min_size(vec2(half_w + 18.0, 20.0));
 
             if ui
                 .add_enabled(t.cuda_available && cctx.frame_count > 0, preload_btn)
@@ -1153,8 +1269,8 @@ fn draw_cuda_engine_section(
             )
             .fill(BG_CANVAS)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(5))
-            .min_size(vec2((half_w - 18.0).max(62.0), 22.0));
+            .corner_radius(CONTROL_RADIUS)
+            .min_size(vec2((half_w - 18.0).max(62.0), 20.0));
 
             if ui
                 .add_enabled(t.cuda_available, clear_btn)
@@ -1168,9 +1284,8 @@ fn draw_cuda_engine_section(
 }
 
 fn draw_local_folder_section(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand>) {
-    section_header(ui, "LOCAL FOLDER LOADER");
+    inspector_header(ui, "LOCAL FOLDER LOADER", |_| {});
     card_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
         let edit_resp = ui.add(
             TextEdit::singleline(&mut state.local_path_input)
                 .desired_width(f32::INFINITY)
@@ -1200,8 +1315,8 @@ fn draw_local_folder_section(ui: &mut Ui, state: &mut UiState, commands: &mut Ve
                 BORDER_SUBTLE
             },
         ))
-        .corner_radius(CornerRadius::same(5))
-        .min_size(vec2(ui.available_width(), 23.0));
+        .corner_radius(CONTROL_RADIUS)
+        .min_size(vec2(ui.available_width(), 20.0));
 
         if (ui.add_enabled(load_enabled, load_btn).clicked() || enter_pressed) && load_enabled {
             state.feed_mode = DataFeedMode::Local;
@@ -1232,7 +1347,7 @@ fn compact_button(label: &str, active: bool, accent: Color32) -> egui::Button<'_
         BG_SURFACE
     };
     let stroke = if active {
-        Stroke::new(1.1, accent)
+        Stroke::new(1.0, accent)
     } else {
         Stroke::new(1.0, BORDER_SUBTLE)
     };
@@ -1245,7 +1360,7 @@ fn compact_button(label: &str, active: bool, accent: Color32) -> egui::Button<'_
     )
     .fill(fill)
     .stroke(stroke)
-    .corner_radius(CornerRadius::same(6))
+    .corner_radius(CONTROL_RADIUS)
     .min_size(vec2(0.0, 24.0))
 }
 
@@ -1260,8 +1375,8 @@ fn transport_icon_btn(glyph: &str, active: bool) -> egui::Button<'_> {
         1.0,
         if active { ACCENT_CYAN } else { BORDER_SUBTLE },
     ))
-    .corner_radius(CornerRadius::same(5))
-    .min_size(vec2(26.0, 24.0))
+    .corner_radius(CONTROL_RADIUS)
+    .min_size(vec2(24.0, 22.0))
 }
 
 fn format_site_pill(site_id: &str) -> String {
@@ -1313,8 +1428,8 @@ fn compact_gpu_name(raw: &str) -> String {
 
 fn source_badge_colors(source: &str, mode: DataFeedMode) -> (Color32, Color32) {
     let upper = source.to_ascii_uppercase();
-    if mode == DataFeedMode::ArwenSim {
-        (BG_ACTIVE, crate::theme::ACCENT_WARN_FFW)
+    if upper == "SIM" || (mode == DataFeedMode::ArwenSim && upper != "OBS") {
+        (BG_ACTIVE, ACCENT_AMBER)
     } else if upper.contains("LIVE") || mode == DataFeedMode::Live {
         (Color32::from_rgb(0x0B, 0x2D, 0x26), ACCENT_LIVE)
     } else if upper.contains("ARCHIVE") || upper.contains("AWS") || mode == DataFeedMode::Archive {
@@ -1353,6 +1468,57 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use rs_core::CompactSweep;
+
+    fn lamp_count(output: &egui::FullOutput, color: Color32) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.fill == color
+                        && r.rect.size() == vec2(6.0, 6.0) && r.corner_radius == CornerRadius::ZERO
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn flash_da_requires_a_timed_cycle_and_fits_the_drawer() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 60.0));
+        let render = |total_da_ms, active| {
+            let da = rs_core::FlashDaTelemetry {
+                active,
+                total_da_ms,
+                bg_refl_rms_dbz: 12.3,
+                an_refl_rms_dbz: 6.7,
+                bg_vel_rms_mps: 5.4,
+                an_vel_rms_mps: 3.2,
+                ..Default::default()
+            };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("flash_da_telemetry"), da));
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                draw_flash_da,
+            )
+        };
+        assert!(render(0.0, true).shapes.is_empty());
+        assert_eq!(lamp_count(&render(4800.0, true), ACCENT_AMBER), 1);
+        let output = render(4800.0, false);
+        assert_eq!(lamp_count(&output, ACCENT_PHOSPHOR), 1);
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert!(screen.contains_rect(text.visual_bounding_rect()));
+                labels.push(text.galley.text());
+            }
+        }
+        assert_eq!(labels, ["FLASHDA", "DA 4.8s · dBZ 12.3→6.7 · VR 5.4→3.2"]);
+    }
 
     #[test]
     fn helpers_format_cleanly() {
@@ -1432,6 +1598,11 @@ mod tests {
         assert_eq!(state.compare_mode, CompareMode::SideBySide);
         click(&mut state, "Compare");
         assert_eq!(state.compare_mode, CompareMode::Off);
+        click(&mut state, "ARWEN");
+        assert!(state.arwen_modal_open);
+        state.feed_mode = DataFeedMode::ArwenSim;
+        click(&mut state, "ARWEN SIM");
+        assert!(egui::Popup::is_any_open(&ctx));
         assert_eq!(commands, [UiCommand::FetchMatchingObsForSim]);
     }
 
@@ -1523,12 +1694,12 @@ mod tests {
 
         crate::theme::apply_radarscope_theme(&ctx);
         state.feed_mode = DataFeedMode::Live;
-        let mut compact = raw_input;
+        let mut compact = raw_input.clone();
         compact.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             vec2(960.0, 620.0),
         ));
-        let out2 = ctx.run_ui(compact, |ui| {
+        let mut draw = |ui: &mut Ui| {
             let mut cctx = ChromeContext {
                 frame: Some(&frame),
                 frame_count: 2000,
@@ -1547,7 +1718,16 @@ mod tests {
             assert_eq!(before - ui.available_height(), 36.0);
             draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
             draw_right_drawer(ui, &mut state, &mut cctx, &mut cmds);
-        });
+        };
+        let out2 = ctx.run_ui(compact, &mut draw);
+        assert_eq!(lamp_count(&out2, ACCENT_PHOSPHOR), 2);
+        assert_eq!(lamp_count(&out2, ACCENT_AMBER), 1);
+        let wide = ctx.run_ui(raw_input, draw);
+        let time = frame.timestamp_utc.format("%H:%M:%SZ").to_string();
+        assert!(wide.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.pos.y < 36.0 && t.galley.text().starts_with(&time)
+                && t.galley.text().contains("15 FPS  VRAM 8.7/10.0 GB FREE")
+        )));
         let mut labels = Vec::new();
         for shape in &out2.shapes {
             if let egui::Shape::Text(t) = &shape.shape

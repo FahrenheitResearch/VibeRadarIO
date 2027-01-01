@@ -1,12 +1,12 @@
-//! Floating obsidian modals for RecastScope Pro:
+//! Radar workstation modals:
 //! - Global 467-site radar picker (`Ctrl+K`)
 //! - Historical AWS NEXRAD Level II archive & iconic severe storm presets bulk loader
 //! - NWS active warning bulletin viewer
 
 use chrono::{NaiveDate, NaiveTime, Utc};
 use egui::{
-    Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout,
-    Margin, Order, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Window, vec2,
+    Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
+    Order, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Window, vec2,
 };
 use rs_ingest::{HISTORIC_STORM_PRESETS, SiteInfo, SiteNetwork, all_radar_sites, search_sites};
 use rs_map::{AlertKind, WeatherAlert};
@@ -15,8 +15,13 @@ use crate::state::{DataFeedMode, UiCommand, UiState};
 use crate::theme::{
     ACCENT_CUDA, ACCENT_CYAN, ACCENT_WARN_FFW, ACCENT_WARN_SMW, ACCENT_WARN_SVR, ACCENT_WARN_TOR,
     BG_ACTIVE, BG_CANVAS, BG_FAINT, BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED,
-    TEXT_PRIMARY, card_frame, pill_badge, section_header,
+    TEXT_PRIMARY, card_frame, draw_bevel_rect, mono_readout, pill_badge, section_header,
 };
+
+// Share column anchors between the fixed header and the virtualized rows.
+const SITE_PAD: f32 = 10.0;
+const LOCATION_LEFT: f32 = 78.0;
+const NETWORK_RIGHT: f32 = 186.0;
 
 const MAX_FRAME_PRESETS: &[usize] = &[20, 60, 120, 240];
 
@@ -91,14 +96,14 @@ pub fn draw_site_picker_modal(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Select Radar Site")
-                        .font(FontId::new(15.0, FontFamily::Proportional))
+                        .font(FontId::monospace(14.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 pill_badge(
                     ui,
                     &format!("{total_count} Global Sites"),
-                    Color32::from_rgba_unmultiplied(0x16, 0x34, 0x4D, 190),
+                    BG_ACTIVE,
                     ACCENT_CYAN,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -124,7 +129,7 @@ pub fn draw_site_picker_modal(
                 TextEdit::singleline(&mut state.site_picker.query)
                     .desired_width(f32::INFINITY)
                     .hint_text("Search code (KTLX, TOKC, DEPRO), city, or country…")
-                    .font(FontId::new(13.0, FontFamily::Proportional))
+                    .font(FontId::monospace(13.0))
                     .margin(Margin::symmetric(10, 7)),
             );
             if just_opened {
@@ -146,16 +151,16 @@ pub fn draw_site_picker_modal(
                     let active = state.site_picker.filter_network == *tab_id;
                     let btn = egui::Button::new(
                         RichText::new(label)
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .strong()
-                            .color(if active { ACCENT_CYAN } else { TEXT_MUTED }),
+                            .color(if active { ACCENT_CYAN } else { TEXT_PRIMARY }),
                     )
                     .fill(if active { BG_ACTIVE } else { BG_SURFACE })
                     .stroke(Stroke::new(
                         1.0,
                         if active { ACCENT_CYAN } else { BORDER_SUBTLE },
                     ))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(CornerRadius::same(1))
                     .min_size(vec2(0.0, 24.0));
                     if ui.add(btn).clicked() {
                         state.site_picker.filter_network = *tab_id;
@@ -199,12 +204,12 @@ pub fn draw_site_picker_modal(
             });
             ui.add_space(3.0);
 
-            // Virtualized scrollable site rows for instant 120 FPS browsing across 467 sites
-            let row_h = 34.0;
-            Frame::new()
+            // The heading stays fixed while the site rows scroll.
+            let row_h = 26.0;
+            let table = Frame::new()
                 .fill(BG_CANVAS)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
                     if filtered.is_empty() {
@@ -220,9 +225,31 @@ pub fn draw_site_picker_modal(
                         return;
                     }
 
+                    let (head, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                    let painter = ui.painter();
+                    draw_bevel_rect(painter, head, BG_SURFACE, false);
+                    for (x, align, label) in [
+                        (head.left() + SITE_PAD, Align2::LEFT_CENTER, "SITE"),
+                        (head.left() + LOCATION_LEFT, Align2::LEFT_CENTER, "LOCATION"),
+                        (
+                            head.right() - NETWORK_RIGHT,
+                            Align2::CENTER_CENTER,
+                            "NETWORK",
+                        ),
+                        (head.right() - SITE_PAD, Align2::RIGHT_CENTER, "LAT / LON"),
+                    ] {
+                        painter.text(
+                            egui::pos2(x, head.center().y),
+                            align,
+                            label,
+                            FontId::monospace(11.0),
+                            ACCENT_CYAN,
+                        );
+                    }
                     ScrollArea::vertical()
                         .id_salt("site_picker_scroll")
-                        .max_height(355.0)
+                        .max_height(333.0)
                         .auto_shrink([false, false])
                         .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
                             for idx in row_range {
@@ -235,6 +262,12 @@ pub fn draw_site_picker_modal(
                             }
                         });
                 });
+            draw_bevel_rect(
+                ui.painter(),
+                table.response.rect,
+                Color32::TRANSPARENT,
+                true,
+            );
         });
 
     if let Some(id) = selected_site_id {
@@ -274,7 +307,7 @@ fn draw_site_row(ui: &mut Ui, site: &SiteInfo, idx: usize, row_h: f32, is_curren
         let painter = ui.painter();
         painter.rect(
             rect.shrink(1.0),
-            CornerRadius::same(4),
+            CornerRadius::same(1),
             bg,
             stroke,
             egui::StrokeKind::Inside,
@@ -283,11 +316,15 @@ fn draw_site_row(ui: &mut Ui, site: &SiteInfo, idx: usize, row_h: f32, is_curren
         let cy = rect.center().y;
         // Code column
         painter.text(
-            egui::pos2(rect.left() + 10.0, cy),
+            egui::pos2(rect.left() + SITE_PAD, cy),
             Align2::LEFT_CENTER,
             &site.code,
             FontId::new(12.5, FontFamily::Monospace),
-            if is_current { ACCENT_CYAN } else { TEXT_PRIMARY },
+            if is_current {
+                ACCENT_CYAN
+            } else {
+                TEXT_PRIMARY
+            },
         );
 
         // Name + Country
@@ -297,43 +334,43 @@ fn draw_site_row(ui: &mut Ui, site: &SiteInfo, idx: usize, row_h: f32, is_curren
             format!("{} · {}", site.name, site.country)
         };
         painter.text(
-            egui::pos2(rect.left() + 78.0, cy),
+            egui::pos2(rect.left() + LOCATION_LEFT, cy),
             Align2::LEFT_CENTER,
             truncate_str(&name_text, 34),
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::monospace(12.0),
             TEXT_PRIMARY,
         );
 
-        // Network badge pill
+        // Network badge
         let (nbg, nfg) = network_badge_colors(&site.network);
         let badge_label = truncate_str(site.network.label(), 12);
         let badge_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - 178.0, cy),
-            vec2(78.0, 18.0),
+            egui::pos2(rect.right() - NETWORK_RIGHT, cy),
+            vec2(92.0, 18.0),
         );
         painter.rect(
             badge_rect,
-            CornerRadius::same(8),
+            CornerRadius::same(1),
             nbg,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(nfg.r(), nfg.g(), nfg.b(), 80)),
+            Stroke::new(1.0, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
         painter.text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
             badge_label,
-            FontId::new(9.5, FontFamily::Proportional),
+            FontId::monospace(11.0),
             nfg,
         );
 
         // Right-aligned coordinates
         let coords = format_lat_lon(site.lat, site.lon);
         painter.text(
-            egui::pos2(rect.right() - 10.0, cy),
+            egui::pos2(rect.right() - SITE_PAD, cy),
             Align2::RIGHT_CENTER,
             coords,
-            FontId::new(10.5, FontFamily::Monospace),
-            TEXT_MUTED,
+            FontId::monospace(11.5),
+            TEXT_PRIMARY,
         );
     }
 
@@ -377,14 +414,14 @@ pub fn draw_archive_modal(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("AWS NEXRAD Level II Historical Archive")
-                        .font(FontId::new(15.0, FontFamily::Proportional))
+                        .font(FontId::monospace(14.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 pill_badge(
                     ui,
                     "unidata-nexrad-level2 · 32 Parallel Streams",
-                    Color32::from_rgba_unmultiplied(0x16, 0x34, 0x4D, 190),
+                    BG_ACTIVE,
                     ACCENT_CYAN,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -416,16 +453,12 @@ pub fn draw_archive_modal(
                             for (idx, preset) in HISTORIC_STORM_PRESETS.iter().enumerate() {
                                 let selected = state.archive_modal.selected_preset == Some(idx);
                                 let border_col = if selected { ACCENT_CYAN } else { BORDER_SUBTLE };
-                                let fill_col = if selected {
-                                    Color32::from_rgb(0x13, 0x26, 0x38)
-                                } else {
-                                    BG_SURFACE
-                                };
+                                let fill_col = if selected { BG_ACTIVE } else { BG_SURFACE };
 
-                                Frame::new()
+                                let card = Frame::new()
                                     .fill(fill_col)
-                                    .stroke(Stroke::new(if selected { 1.3 } else { 1.0 }, border_col))
-                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0, border_col))
+                                    .corner_radius(CornerRadius::same(2))
                                     .inner_margin(Margin::same(8))
                                     .show(ui, |ui| {
                                         ui.set_width(card_w - 18.0);
@@ -433,28 +466,22 @@ pub fn draw_archive_modal(
 
                                         ui.label(
                                             RichText::new(preset.name)
-                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .font(FontId::monospace(12.0))
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
 
                                         ui.horizontal(|ui| {
-                                            pill_badge(
-                                                ui,
-                                                preset.site_id,
-                                                Color32::from_rgba_unmultiplied(0x16, 0x34, 0x4D, 220),
-                                                ACCENT_CYAN,
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
+                                            pill_badge(ui, preset.site_id, BG_ACTIVE, ACCENT_CYAN);
+                                            ui.label(mono_readout(
+                                                format!(
                                                     "{}  {}–{} UTC",
                                                     preset.date_ymd,
                                                     preset.start_utc,
                                                     preset.end_utc
-                                                ))
-                                                .font(FontId::new(10.5, FontFamily::Monospace))
-                                                .color(TEXT_MUTED),
-                                            );
+                                                ),
+                                                TEXT_PRIMARY,
+                                            ));
                                         });
 
                                         ui.label(
@@ -468,15 +495,12 @@ pub fn draw_archive_modal(
                                                 .add(
                                                     egui::Button::new(
                                                         RichText::new("Fill Form")
-                                                            .font(FontId::new(
-                                                                10.5,
-                                                                FontFamily::Proportional,
-                                                            ))
+                                                            .font(FontId::monospace(11.0))
                                                             .color(TEXT_PRIMARY),
                                                     )
                                                     .fill(BG_CANVAS)
                                                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                                    .corner_radius(CornerRadius::same(5))
+                                                    .corner_radius(CornerRadius::same(1))
                                                     .min_size(vec2(66.0, 21.0)),
                                                 )
                                                 .clicked()
@@ -491,16 +515,15 @@ pub fn draw_archive_modal(
                                                         .add(
                                                             egui::Button::new(
                                                                 RichText::new("Load Case")
-                                                                    .font(FontId::new(
-                                                                        10.5,
-                                                                        FontFamily::Proportional,
-                                                                    ))
+                                                                    .font(FontId::monospace(11.0))
                                                                     .strong()
                                                                     .color(ACCENT_CUDA),
                                                             )
-                                                            .fill(Color32::from_rgb(0x13, 0x26, 0x0E))
+                                                            .fill(Color32::from_rgb(
+                                                                0x13, 0x26, 0x0E,
+                                                            ))
                                                             .stroke(Stroke::new(1.0, ACCENT_CUDA))
-                                                            .corner_radius(CornerRadius::same(5))
+                                                            .corner_radius(CornerRadius::same(1))
                                                             .min_size(vec2(84.0, 21.0)),
                                                         )
                                                         .clicked()
@@ -509,7 +532,9 @@ pub fn draw_archive_modal(
                                                         launch_command =
                                                             Some(UiCommand::FetchArchiveWindow {
                                                                 site_id: preset.site_id.to_owned(),
-                                                                date_ymd: preset.date_ymd.to_owned(),
+                                                                date_ymd: preset
+                                                                    .date_ymd
+                                                                    .to_owned(),
                                                                 start_hhmm: preset
                                                                     .start_utc
                                                                     .to_owned(),
@@ -524,6 +549,15 @@ pub fn draw_archive_modal(
                                         });
                                     });
 
+                                if !selected {
+                                    draw_bevel_rect(
+                                        ui.painter(),
+                                        card.response.rect,
+                                        Color32::TRANSPARENT,
+                                        false,
+                                    );
+                                }
+
                                 if idx % 2 == 1 {
                                     ui.end_row();
                                 }
@@ -535,7 +569,7 @@ pub fn draw_archive_modal(
 
             // ── Custom AWS S3 Archive Downloader ──────────────────────────────────────
             section_header(ui, "CUSTOM AWS S3 ARCHIVE DOWNLOADER");
-            card_frame().show(ui, |ui| {
+            let form = card_frame().show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
 
                 // Row 1: Site ID, Date, Start UTC, End UTC
@@ -544,57 +578,53 @@ pub fn draw_archive_modal(
 
                     ui.label(
                         RichText::new("Site")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .color(TEXT_MUTED),
                     );
                     ui.add(
                         TextEdit::singleline(&mut state.archive_modal.site_input)
                             .desired_width(68.0)
                             .hint_text("KTLX")
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                            .font(FontId::monospace(12.0)),
                     );
 
                     ui.label(
                         RichText::new("Date (UTC)")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .color(TEXT_MUTED),
                     );
                     ui.add(
                         TextEdit::singleline(&mut state.archive_modal.date_input)
                             .desired_width(102.0)
                             .hint_text("YYYY-MM-DD")
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                            .font(FontId::monospace(12.0)),
                     );
 
                     ui.label(
                         RichText::new("Start")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .color(TEXT_MUTED),
                     );
                     ui.add(
                         TextEdit::singleline(&mut state.archive_modal.start_hhmm)
                             .desired_width(62.0)
                             .hint_text("HH:MM")
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                            .font(FontId::monospace(12.0)),
                     );
 
                     ui.label(
                         RichText::new("End")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .color(TEXT_MUTED),
                     );
                     ui.add(
                         TextEdit::singleline(&mut state.archive_modal.end_hhmm)
                             .desired_width(62.0)
                             .hint_text("HH:MM")
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
+                            .font(FontId::monospace(12.0)),
                     );
 
-                    ui.label(
-                        RichText::new("UTC")
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
-                    );
+                    ui.label(mono_readout("UTC", ACCENT_CYAN));
                 });
 
                 // Row 2: Max Frames presets (20 / 60 / 120 / 240)
@@ -602,7 +632,7 @@ pub fn draw_archive_modal(
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(
                         RichText::new("Max Frames")
-                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .font(FontId::monospace(11.5))
                             .color(TEXT_MUTED),
                     );
 
@@ -612,14 +642,14 @@ pub fn draw_archive_modal(
                             RichText::new(preset_n.to_string())
                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                 .strong()
-                                .color(if selected { ACCENT_CYAN } else { TEXT_MUTED }),
+                                .color(if selected { ACCENT_CYAN } else { TEXT_PRIMARY }),
                         )
                         .fill(if selected { BG_ACTIVE } else { BG_CANVAS })
                         .stroke(Stroke::new(
                             1.0,
                             if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
                         ))
-                        .corner_radius(CornerRadius::same(5))
+                        .corner_radius(CornerRadius::same(1))
                         .min_size(vec2(46.0, 22.0));
 
                         if ui.add(btn).clicked() {
@@ -664,16 +694,16 @@ pub fn draw_archive_modal(
                         let valid = validation.is_ok();
                         let dl_btn = egui::Button::new(
                             RichText::new("Load archive")
-                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .font(FontId::monospace(12.0))
                                 .strong()
                                 .color(if valid { ACCENT_CYAN } else { TEXT_MUTED }),
                         )
                         .fill(if valid { BG_ACTIVE } else { BG_CANVAS })
                         .stroke(Stroke::new(
-                            1.2,
+                            1.0,
                             if valid { ACCENT_CYAN } else { BORDER_SUBTLE },
                         ))
-                        .corner_radius(CornerRadius::same(6))
+                        .corner_radius(CornerRadius::same(1))
                         .min_size(vec2(230.0, 28.0));
 
                         if ui.add_enabled(valid, dl_btn).clicked() {
@@ -690,12 +720,12 @@ pub fn draw_archive_modal(
                             .add(
                                 egui::Button::new(
                                     RichText::new("Cancel")
-                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .font(FontId::monospace(11.5))
                                         .color(TEXT_MUTED),
                                 )
                                 .fill(BG_CANVAS)
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(6))
+                                .corner_radius(CornerRadius::same(1))
                                 .min_size(vec2(68.0, 28.0)),
                             )
                             .clicked()
@@ -705,6 +735,12 @@ pub fn draw_archive_modal(
                     });
                 });
             });
+            draw_bevel_rect(
+                ui.painter(),
+                form.response.rect,
+                Color32::TRANSPARENT,
+                false,
+            );
         });
 
     if let Some(cmd) = launch_command {
@@ -775,8 +811,8 @@ pub fn draw_alert_inspector_modal(
             // Event color banner
             Frame::new()
                 .fill(banner_bg)
-                .stroke(Stroke::new(1.2, accent))
-                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0, accent))
+                .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -835,7 +871,7 @@ pub fn draw_alert_inspector_modal(
                 Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(5))
+                    .corner_radius(CornerRadius::same(2))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -858,10 +894,10 @@ pub fn draw_alert_inspector_modal(
 
             // Scrollable full NWS warning bulletin text
             section_header(ui, "NWS WARNING BULLETIN");
-            Frame::new()
+            let bulletin = Frame::new()
                 .fill(BG_CANVAS)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -883,6 +919,12 @@ pub fn draw_alert_inspector_modal(
                         });
                 });
 
+            draw_bevel_rect(
+                ui.painter(),
+                bulletin.response.rect,
+                Color32::TRANSPARENT,
+                true,
+            );
             ui.add_space(8.0);
 
             // Footer
@@ -903,13 +945,13 @@ pub fn draw_alert_inspector_modal(
                         .add(
                             egui::Button::new(
                                 RichText::new("Close")
-                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .font(FontId::monospace(12.0))
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             )
                             .fill(BG_SURFACE)
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(6))
+                            .corner_radius(CornerRadius::same(1))
                             .min_size(vec2(76.0, 26.0)),
                         )
                         .clicked()
@@ -930,21 +972,21 @@ pub fn draw_alert_inspector_modal(
 fn modal_window_frame() -> Frame {
     Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(1.2, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::same(12))
 }
 
 fn close_icon_button() -> egui::Button<'static> {
     egui::Button::new(
         RichText::new("×")
-            .font(FontId::new(12.0, FontFamily::Proportional))
+            .font(FontId::monospace(12.0))
             .strong()
             .color(TEXT_MUTED),
     )
     .fill(BG_SURFACE)
     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-    .corner_radius(CornerRadius::same(5))
+    .corner_radius(CornerRadius::same(1))
     .min_size(vec2(24.0, 22.0))
 }
 

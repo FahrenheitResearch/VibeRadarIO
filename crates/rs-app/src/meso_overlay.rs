@@ -1,17 +1,17 @@
 //! SPC map symbols and the linked point sounding inspector.
 
+use egui::emath::GuiRounding;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 use rs_core::{MercatorCamera, MesoField, SoundingLevel, SoundingProfile};
 
 use crate::overlays::{lat_lon_to_pos, rect_bounds};
 use crate::theme::{
-    ACCENT_CYAN, BG_CANVAS, BG_FAINT, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT_AMBER as AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR as GREEN, ACCENT_WARN_TOR as RED,
+    BG_CANVAS, BG_FAINT, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    draw_bevel_rect, mono_readout,
 };
 
 const KT: f32 = 1.943_844;
-const RED: Color32 = Color32::from_rgb(255, 85, 96);
-const GREEN: Color32 = Color32::from_rgb(60, 242, 154);
-const AMBER: Color32 = Color32::from_rgb(255, 185, 61);
 const PINK: Color32 = Color32::from_rgb(255, 101, 210);
 
 /// A borrowed isoline in field units, with vertices in (latitude, longitude) order.
@@ -76,6 +76,9 @@ pub fn draw_meso_contours(
     }
     let bounds = rect_bounds(rect, camera);
     let color = contour_color(field);
+    let scale = painter.pixels_per_point();
+    let pixel = scale.recip();
+    let mut halos = egui::Mesh::default();
     let mut labels = Vec::new();
     for line in contours.iter().map(ContourLineRef::from) {
         if !line.level.is_finite() {
@@ -95,17 +98,20 @@ pub fn draw_meso_contours(
                 } else {
                     format!("{:.0}", line.level)
                 };
-                let galley = painter.layout_no_wrap(text, FontId::monospace(11.5), color);
-                let size = galley.size() + vec2(10.0, 4.0);
+                let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
+                let size = galley.size() + vec2(10.0, 6.0);
                 let interval = length / (length / 280.0).round().max(1.0);
                 let mut next = interval * 0.5;
                 for w in path.windows(2) {
                     let len = w[0].distance(w[1]);
                     while next <= len && len > 0.0 {
-                        let badge = Rect::from_center_size(w[0].lerp(w[1], next / len), size);
-                        if clip.contains_rect(badge)
+                        let badge = Rect::from_center_size(w[0].lerp(w[1], next / len), size)
+                            .round_to_pixels(scale);
+                        let halo = badge.expand(pixel);
+                        if clip.contains_rect(halo)
                             && !labels.iter().any(|(r, _)| badge.expand(8.0).intersects(*r))
                         {
+                            halos.add_colored_rect(halo, Color32::BLACK);
                             labels.push((badge, galley.clone()));
                         }
                         next += interval;
@@ -135,15 +141,20 @@ pub fn draw_meso_contours(
         }
         finish(&mut path);
     }
+    // Keep a black keyline outside the field-colored rim even on bright fills.
+    if !halos.is_empty() {
+        painter.add(Shape::mesh(halos));
+    }
     for (badge, galley) in labels {
         painter.rect(
             badge,
-            4,
-            BG_PANEL,
-            Stroke::new(1.0, color.gamma_multiply(0.65)),
+            0,
+            BG_CANVAS,
+            Stroke::new(pixel, color),
             StrokeKind::Inside,
         );
-        painter.galley(badge.min + vec2(5.0, 2.0), galley, color);
+        let origin = (badge.center() - galley.size() * 0.5).round_to_pixels(scale);
+        painter.galley(origin, galley, color);
     }
 }
 
@@ -412,20 +423,18 @@ fn label(p: &Painter, pos: Pos2, anchor: Align2, text: impl ToString, color: Col
     p.text(pos, anchor, text, FontId::monospace(11.0), color);
 }
 
+const HEADER_HEIGHT: f32 = 24.0;
+
 fn card(p: &Painter, rect: Rect, title: &str, legend: &[(&str, Color32)]) {
-    p.rect(
-        rect,
-        6,
-        BG_CANVAS,
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
-    let y = rect.top() + 15.0;
+    let (header, body) = rect.split_top_bottom_at_y(rect.top() + HEADER_HEIGHT);
+    draw_bevel_rect(p, body, BG_CANVAS, true);
+    draw_bevel_rect(p, header, BG_SURFACE, false);
+    let y = header.center().y;
     p.text(
         pos2(rect.left() + 10.0, y),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.0),
+        FontId::monospace(12.0),
         TEXT_PRIMARY,
     );
     let mut right = rect.right() - 10.0;
@@ -456,7 +465,7 @@ fn hodograph<'a>(
     rm: (f32, f32),
     hover: Option<Pos2>,
 ) -> Option<&'a SoundingLevel> {
-    card(p, rect, "0–6 km Hodograph", &LAYERS.map(|(_, s, c)| (s, c)));
+    card(p, rect, "0–6 km HODOGRAPH", &LAYERS.map(|(_, s, c)| (s, c)));
     let area = Rect::from_min_max(rect.min + vec2(12.0, 32.0), rect.max - vec2(12.0, 10.0));
     let center = area.center();
     let radius = area.width().min(area.height()) * 0.5 - 8.0;
@@ -526,7 +535,7 @@ fn hodograph<'a>(
         }
         let offset = if target.x > center.x { -22.0 } else { 22.0 };
         let badge = Rect::from_center_size(target + vec2(offset, 0.0), vec2(24.0, 17.0));
-        p.rect_filled(badge, 4, BG_SURFACE);
+        draw_bevel_rect(p, badge, BG_SURFACE, false);
         label(p, badge.center(), Align2::CENTER_CENTER, "RM", TEXT_PRIMARY);
     }
 
@@ -557,46 +566,132 @@ fn value(n: f32, digits: usize, unit: &str) -> String {
     }
 }
 
-fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
-    card(p, rect, "SPC Severe Parameters", &[]);
-    let entries = [
-        ("SBCAPE", value(s.sbcape, 0, " J/kg"), AMBER),
-        ("MLCAPE", value(s.mlcape, 0, " J/kg"), AMBER),
-        ("SBCIN", value(s.sbcin, 0, " J/kg"), ACCENT_CYAN),
-        ("0-6 Shear", value(s.shear06_kt, 0, " kt"), ACCENT_CYAN),
-        ("LCL", value(s.lcl_m, 0, " m"), TEXT_PRIMARY),
-        ("LFC", value(s.lfc_m, 0, " m"), TEXT_PRIMARY),
-        ("0-1 SRH", value(s.srh01, 0, " m²/s²"), PINK),
-        ("0-3 SRH", value(s.srh03, 0, " m²/s²"), PINK),
-        ("STP", value(s.stp, 1, ""), PINK),
-        ("2-5 UH", value(s.uh25, 0, " m²/s²"), RED),
-        (
-            "T2 / Td2",
-            format!("{} / {}", value(s.t2_f, 1, ""), value(s.td2_f, 1, " °F")),
-            GREEN,
-        ),
-    ];
-    let width = (rect.width() - 12.0) * 0.5;
-    let height = (rect.height() - 36.0) / 6.0;
-    for (i, (name, val, color)) in entries.into_iter().enumerate() {
-        let pos = rect.min + vec2(6.0 + (i % 2) as f32 * width, 30.0 + (i / 2) as f32 * height);
-        let size = vec2(if i == 10 { 2.0 * width } else { width }, height);
-        let cell = Rect::from_min_size(pos, size).shrink(1.0);
-        p.rect_filled(cell, 3, if i / 2 % 2 == 0 { BG_SURFACE } else { BG_FAINT });
-        label(
-            p,
-            cell.left_center() + vec2(6.0, 0.0),
+const PARAMETER_HEIGHT: f32 = HEADER_HEIGHT + 7.0 * 23.0 + 10.0;
+const PARAMETER_WIDTH: f32 = 378.0;
+
+fn readout(p: &Painter, cell: Rect, code: &str, layer: &str, val: &str, color: Color32) {
+    let (key, well) = cell.split_left_right_at_x(cell.right() - 92.0);
+    let key_rect = p.text(
+        key.left_center() + vec2(5.0, 0.0),
+        Align2::LEFT_CENTER,
+        code,
+        FontId::monospace(12.0),
+        TEXT_PRIMARY,
+    );
+    if !layer.is_empty() {
+        p.text(
+            key_rect.right_center() + vec2(7.0, 0.0),
             Align2::LEFT_CENTER,
-            name,
+            layer,
+            FontId::monospace(10.5),
             TEXT_MUTED,
         );
+    }
+    draw_bevel_rect(p, well, BG_CANVAS, true);
+    p.with_clip_rect(well).text(
+        well.right_center() - vec2(5.0, 0.0),
+        Align2::RIGHT_CENTER,
+        val,
+        FontId::monospace(12.0),
+        if val == "—" { TEXT_MUTED } else { color },
+    );
+}
+
+// Report the right mover in the same meteorological "from" convention as the hover wind.
+fn storm_motion((u, v): (f32, f32)) -> (String, String) {
+    let speed = u.hypot(v) * KT;
+    let direction = if !speed.is_finite() {
+        "—".to_owned()
+    } else if speed.round() == 0.0 {
+        "CALM".to_owned()
+    } else {
+        let degrees = (-u).atan2(-v).to_degrees().round().rem_euclid(360.0) as u16;
+        format!("{degrees:03}°")
+    };
+    (direction, value(speed, 0, " kt"))
+}
+
+fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
+    card(
+        p,
+        rect,
+        "SPC SEVERE PARAMETERS",
+        &[("LAYERS IN km AGL", TEXT_MUTED)],
+    );
+    let table = Rect::from_min_max(
+        rect.min + vec2(5.0, HEADER_HEIGHT + 5.0),
+        rect.max - vec2(5.0, 5.0),
+    );
+    let row = |i: usize| {
+        let height = table.height() / 7.0;
+        let r = Rect::from_min_size(
+            table.min + vec2(0.0, i as f32 * height),
+            vec2(table.width(), height),
+        );
+        p.rect_filled(
+            r,
+            0,
+            if i.is_multiple_of(2) {
+                BG_SURFACE
+            } else {
+                BG_FAINT
+            },
+        );
+        r.shrink2(vec2(2.0, 1.0))
+    };
+
+    // Keep the layer descriptions beside their product codes. The two columns
+    // share a fixed readout width so values stay aligned as the window resizes.
+    let thermo = [
+        ("SBCAPE", value(s.sbcape, 0, " J/kg"), AMBER),
+        ("MLCAPE", value(s.mlcape, 0, " J/kg"), AMBER),
+        ("SBCIN", value(s.sbcin, 0, " J/kg"), GREEN),
+        ("LCL", value(s.lcl_m, 0, " m"), GREEN),
+        ("LFC", value(s.lfc_m, 0, " m"), GREEN),
+    ];
+    let severe = [
+        ("SRH01", "0-1 SRH", value(s.srh01, 0, " m²/s²"), AMBER),
+        ("SRH03", "0-3 SRH", value(s.srh03, 0, " m²/s²"), AMBER),
+        ("SHR06", "0-6 Shear", value(s.shear06_kt, 0, " kt"), AMBER),
+        ("UH25", "2-5 UH", value(s.uh25, 0, " m²/s²"), RED),
+        ("STP", "", value(s.stp, 1, ""), RED),
+    ];
+    for (i, ((code, val, color), (other, layer, reading, accent))) in
+        thermo.into_iter().zip(severe).enumerate()
+    {
+        let r = row(i);
+        let (left, right) = r.split_left_right_at_x(r.left() + r.width() * 0.42);
+        readout(p, left, code, "", &val, color);
+        readout(p, right, other, layer, &reading, accent);
+    }
+
+    let (direction, speed) = storm_motion(s.bunkers_rm_uv);
+    for (i, name, a, b) in [
+        (
+            5,
+            "T2 / Td2",
+            ("T2", value(s.t2_f, 1, " °F"), RED),
+            ("TD2", value(s.td2_f, 1, " °F"), GREEN),
+        ),
+        (
+            6,
+            "Bunkers RM",
+            ("FROM", direction, AMBER),
+            ("SPD", speed, AMBER),
+        ),
+    ] {
+        let r = row(i);
+        let (key, pair) = r.split_left_right_at_x(r.left() + 94.0);
         label(
             p,
-            cell.right_center() - vec2(6.0, 0.0),
-            Align2::RIGHT_CENTER,
-            val,
-            color,
+            key.left_center() + vec2(5.0, 0.0),
+            Align2::LEFT_CENTER,
+            name,
+            TEXT_PRIMARY,
         );
+        let (left, right) = pair.split_left_right_at_x(pair.center().x);
+        readout(p, left, a.0, "", &a.1, a.2);
+        readout(p, right, b.0, "", &b.1, b.2);
     }
 }
 
@@ -605,12 +700,14 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
     if !*open {
         return;
     }
-    egui::Window::new("ArWen Live Point Sounding & Hodograph")
+    let title = mono_readout("ArWen Live Point Sounding & Hodograph", TEXT_PRIMARY).size(13.0);
+    let window = egui::Window::new(title)
         .open(open)
         .frame(
             egui::Frame::window(&ctx.global_style())
                 .fill(BG_PANEL)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                .corner_radius(1)
+                .stroke(Stroke::new(ctx.pixels_per_point().recip(), BORDER_SUBTLE)),
         )
         .default_size(vec2(852.0, 576.0))
         .min_size(vec2(330.0, 280.0))
@@ -643,14 +740,14 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
 
             let body = rect.shrink2(vec2(0.0, 23.0));
             let (mut left, right) =
-                body.split_left_right_at_x(body.right() - (size.x * 0.42).max(338.0));
+                body.split_left_right_at_x(body.right() - (size.x * 0.42).max(PARAMETER_WIDTH));
             left.max.x -= 8.0;
-            let (mut top, bottom) = right.split_top_bottom_at_y(right.bottom() - 186.0);
+            let (mut top, bottom) = right.split_top_bottom_at_y(right.bottom() - PARAMETER_HEIGHT);
             top.max.y -= 8.0;
             card(
                 p,
                 left,
-                "Skew-T log-P  ·  hPa / °C",
+                "SKEW-T LOG-P  hPa / °C",
                 &[("T", RED), ("Td", GREEN), ("Parcel", ACCENT_CYAN)],
             );
             let plot = Rect::from_min_max(left.min + vec2(40.0, 38.0), left.max - vec2(14.0, 26.0));
@@ -708,6 +805,14 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
                 label(p, footer, Align2::LEFT_BOTTOM, hint, TEXT_MUTED);
             }
         });
+    if let Some(window) = window {
+        draw_bevel_rect(
+            &ctx.layer_painter(window.response.layer_id),
+            window.response.rect,
+            Color32::TRANSPARENT,
+            false,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -756,6 +861,9 @@ mod tests {
         ];
         let ctx = egui::Context::default();
         for (field, level, expected) in [
+            (MesoField::Temp2m, 90.0, "90"),
+            (MesoField::Dewpoint2m, 70.0, "70"),
+            (MesoField::RelVort500, -20.0, "-20"),
             (MesoField::Mslp, 1008.0, "1008"),
             (MesoField::SbCape, 2500.0, "2500"),
             (MesoField::Srh01, 300.0, "300"),
@@ -793,6 +901,42 @@ mod tests {
             assert!(!badges[0].intersects(badges[1]));
             assert!(badges.iter().all(|b| rect.contains_rect(*b)));
         }
+    }
+
+    #[test]
+    fn contour_badges_have_pixel_aligned_rims_and_black_halos() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(2.0);
+        let camera = MercatorCamera::default();
+        let rect = Rect::from_min_size(pos2(0.2, 0.3), vec2(300.0, 180.0));
+        let line = vec![
+            (camera.center_lat, camera.center_lon - 5.0),
+            (camera.center_lat, camera.center_lon + 5.0),
+        ];
+        let contours = [(70.0, line)];
+        let shapes = frame(&ctx, None, |ui| {
+            draw_meso_contours(
+                ui.painter(),
+                rect,
+                &camera,
+                MesoField::Dewpoint2m,
+                &contours,
+            )
+        });
+        let badge = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(badge.corner_radius, egui::CornerRadius::ZERO);
+        assert_eq!(badge.fill, BG_CANVAS);
+        assert_eq!(badge.stroke, Stroke::new(0.5, GREEN));
+        assert_eq!(badge.rect, badge.rect.round_to_pixels(2.0));
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
+            if mesh.calc_bounds() == badge.rect.expand(0.5)
+                && mesh.vertices.iter().all(|v| v.color == Color32::BLACK))));
     }
 
     #[test]
@@ -876,6 +1020,70 @@ mod tests {
             t2_f: 86.0,
             td2_f: 73.4,
             bunkers_rm_uv: (13.0, -2.0),
+        }
+    }
+
+    #[test]
+    fn right_mover_uses_wind_from_direction_and_knots() {
+        assert_eq!(storm_motion((13.0, -2.0)), ("279°".into(), "26 kt".into()));
+        assert_eq!(storm_motion((0.0, -10.0)), ("000°".into(), "19 kt".into()));
+        assert_eq!(storm_motion((0.0, 0.0)), ("CALM".into(), "0 kt".into()));
+        assert_eq!(storm_motion((f32::NAN, 1.0)), ("—".into(), "—".into()));
+    }
+
+    #[test]
+    fn compact_table_keeps_labels_and_readings_separate() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(PARAMETER_WIDTH, PARAMETER_HEIGHT));
+        let mut profile = sounding();
+        profile.srh03 = -1234.0;
+        profile.lfc_m = f32::NAN;
+        for scale in [1.0, 1.25, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            let shapes = frame(&ctx, None, |ui| parameters(ui.painter(), rect, &profile));
+            let labels = texts(&shapes);
+            for name in [
+                "SRH01",
+                "SRH03",
+                "SHR06",
+                "T2",
+                "TD2",
+                "Bunkers RM",
+                "279°",
+                "26 kt",
+                "—",
+            ] {
+                assert!(labels.contains(&name), "missing {name}");
+            }
+            let wells: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Rect(r) if r.fill == BG_CANVAS && r.rect.height() < HEADER_HEIGHT => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(wells.len(), 14);
+            let mut bounds = Vec::new();
+            for shape in &shapes {
+                if let Shape::Text(t) = shape {
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(rect.contains_rect(r));
+                    assert!(
+                        bounds.iter().all(|prev| !r.intersects(*prev)),
+                        "overlap at {}",
+                        t.galley.text()
+                    );
+                    assert!(
+                        wells.iter().all(|w| !w.intersects(r) || w.contains_rect(r)),
+                        "clipped {}",
+                        t.galley.text()
+                    );
+                    bounds.push(r);
+                }
+            }
         }
     }
 

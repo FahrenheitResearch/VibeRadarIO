@@ -1,14 +1,14 @@
 //! Interactive storm volume and its in-viewport controls.
 
 use egui::{
-    Align, Button, Color32, Frame, Layout, Margin, PointerButton, Rect, RichText, Sense, Slider,
-    Stroke, Ui, UiBuilder, Vec2, vec2,
+    Align, Button, Color32, CornerRadius, FontId, Layout, Margin, PointerButton, Rect, Sense,
+    Slider, Stroke, Ui, UiBuilder, Vec2, vec2,
 };
 use rs_core::{Camera3D, Product, VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, Volume3DParams};
 
 use crate::theme::{
-    ACCENT_CUDA, ACCENT_CYAN, BG_ACTIVE, BG_PANEL, BG_SURFACE, TEXT_MUTED, TEXT_PRIMARY,
-    card_frame, pill_badge,
+    ACCENT_AMBER, ACCENT_CUDA, ACCENT_CYAN, BG_ACTIVE, BG_CANVAS, BG_PANEL, BG_SURFACE,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame, draw_bevel_rect, mono_readout, pill_badge,
 };
 
 pub struct View3dOutput {
@@ -31,7 +31,7 @@ pub fn draw_volume_3d_panel(
     let (old_camera, old_params) = (*camera, *params);
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0, Color32::from_rgb(0x05, 0x08, 0x0F));
+    painter.rect_filled(rect, 0, BG_CANVAS);
     if let Some(texture) = texture {
         let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         painter.image(texture, rect, uv, Color32::WHITE);
@@ -124,26 +124,35 @@ fn overlay(ui: &mut Ui, id: &str, rect: Rect, layout: Layout) -> Ui {
     )
 }
 
-fn hud_frame() -> Frame {
-    card_frame()
-        .fill(BG_PANEL.gamma_multiply_u8(232))
-        .corner_radius(4)
+fn hud_card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let card = card_frame()
+        .fill(BG_PANEL)
+        .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, contents);
+    draw_bevel_rect(
+        ui.painter(),
+        card.response.rect,
+        Color32::TRANSPARENT,
+        false,
+    );
 }
 
-fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+fn hud_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     let color = if active { ACCENT_CYAN } else { TEXT_PRIMARY };
-    let mut button = Button::new(RichText::new(label).size(11.5).color(color)).corner_radius(4);
+    let mut button =
+        Button::new(mono_readout(label, color).size(11.0)).corner_radius(CornerRadius::same(1));
     if active {
         button = button.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
     }
     ui.add(button)
 }
 
-fn product_pills(ui: &mut Ui, params: &mut Volume3DParams) {
+fn product_buttons(ui: &mut Ui, params: &mut Volume3DParams) {
     for product in Product::QUAD_DEFAULTS {
         let selected = params.product == product;
-        let button = pill(ui, product.short_code(), selected).on_hover_text(product.display_name());
+        let button =
+            hud_button(ui, product.short_code(), selected).on_hover_text(product.display_name());
         if button.clicked() && !selected {
             // A dBZ threshold would hide the entire CC or ZDR volume.
             let id = ui.id().with("threshold");
@@ -180,7 +189,7 @@ fn header(
         let width = (ui.available_width() - 130.0).max(0.0);
         ui.scope(|ui| {
             ui.set_max_width(width);
-            ui.add(egui::Label::new(RichText::new(frame_label).monospace().size(11.0)).truncate());
+            ui.add(egui::Label::new(mono_readout(frame_label, TEXT_PRIMARY).size(11.0)).truncate());
         });
         let (backend, color) = if using_cuda {
             ("CUDA", ACCENT_CUDA)
@@ -190,11 +199,11 @@ fn header(
         let timing = format!("{backend} · {:.2} ms", render_us / 1000.0);
         pill_badge(ui, &timing, BG_SURFACE, color);
     };
-    hud_frame().show(&mut info, |ui| {
+    hud_card(&mut info, |ui| {
         let inline = ui.available_width() >= 480.0;
         ui.horizontal(|ui| {
             pill_badge(ui, "3D VOLUME", BG_ACTIVE, ACCENT_CYAN);
-            product_pills(ui, params);
+            product_buttons(ui, params);
             if inline {
                 metadata(ui);
             }
@@ -209,13 +218,12 @@ fn header(
         right.min.y = info.min_rect().bottom() + 4.0;
     }
     let mut presets = overlay(ui, "presets", right, Layout::top_down(Align::Max));
-    if bounds.width() < 310.0 {
-        presets.spacing_mut().button_padding.x = 3.0;
-    }
-    hud_frame().show(&mut presets, |ui| {
+    // Keep all five presets on one line in the narrowest supported pane.
+    presets.spacing_mut().button_padding.x = if bounds.width() < 320.0 { 1.0 } else { 4.0 };
+    hud_card(&mut presets, |ui| {
         // Right-to-left layout. Keep the horizontal target when changing angles.
         ui.horizontal(|ui| {
-            if pill(ui, "Reset", false).clicked() {
+            if hud_button(ui, "Reset", false).clicked() {
                 *camera = Camera3D::default();
             }
             for (name, orbit_deg, tilt_deg, distance_km, target_z_km) in [
@@ -231,7 +239,7 @@ fn header(
                     target_z_km,
                     ..*camera
                 };
-                if pill(ui, name, *camera == preset).clicked() {
+                if hud_button(ui, name, *camera == preset).clicked() {
                     *camera = preset;
                 }
             }
@@ -244,7 +252,7 @@ fn controls(ui: &mut Ui, bounds: Rect, params: &mut Volume3DParams) -> Rect {
     let id = ui.id().with("controls_open");
     let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
     let mut toggle = overlay(ui, "toggle", bounds, Layout::bottom_up(Align::Max));
-    if pill(&mut toggle, "3D Controls", open).clicked() {
+    if hud_button(&mut toggle, "3D Controls", open).clicked() {
         open = !open;
         ui.data_mut(|data| data.insert_temp(id, open));
     }
@@ -257,7 +265,7 @@ fn controls(ui: &mut Ui, bounds: Rect, params: &mut Volume3DParams) -> Rect {
     rect.min.x = rect.right() - 278.0;
     rect.min.y = rect.top().max(rect.bottom() - 234.0);
     let mut card = overlay(ui, "controls", rect, Layout::top_down(Align::Min));
-    hud_frame().inner_margin(8).show(&mut card, |ui| {
+    hud_card(&mut card, |ui| {
         egui::ScrollArea::vertical()
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
@@ -270,8 +278,8 @@ fn control_rows(ui: &mut Ui, params: &mut Volume3DParams) {
     ui.spacing_mut().slider_width = 100.0;
     let label = |ui: &mut Ui, name: &str| {
         ui.scope(|ui| {
-            ui.set_min_width(78.0);
-            ui.label(RichText::new(name).size(11.5).color(TEXT_MUTED));
+            ui.set_min_width(92.0);
+            ui.label(mono_readout(name, TEXT_MUTED).size(11.0));
         });
     };
     let row = |ui: &mut Ui, name: &str, slider: Slider<'_>| {
@@ -340,7 +348,7 @@ fn control_rows(ui: &mut Ui, params: &mut Volume3DParams) {
     ui.horizontal(|ui| {
         label(ui, "Smoothing");
         for passes in 0..=2 {
-            if pill(ui, &passes.to_string(), params.smooth_passes == passes).clicked() {
+            if hud_button(ui, &passes.to_string(), params.smooth_passes == passes).clicked() {
                 params.smooth_passes = passes;
             }
         }
@@ -348,40 +356,114 @@ fn control_rows(ui: &mut Ui, params: &mut Volume3DParams) {
     ui.checkbox(&mut params.show_ground_grid, "Ground Range Grid");
 }
 
-fn legend(
-    ui: &mut Ui,
-    bounds: Rect,
-    camera: &Camera3D,
-    product: Product,
-    arwen_palette: bool,
-) {
-    if bounds.height() < 54.0 {
+fn legend(ui: &mut Ui, bounds: Rect, camera: &Camera3D, product: Product, arwen_palette: bool) {
+    const WIDTH: f32 = 240.0;
+    const STRIP_HEIGHT: f32 = 28.0;
+    const MIN_DIAL: f32 = 24.0;
+    if bounds.height() < MIN_DIAL {
         return;
     }
     let mut legend = overlay(ui, "legend", bounds, Layout::bottom_up(Align::Min));
-    crate::colorbar::draw_colorbar_strip(&mut legend, product, arwen_palette, 240.0, 14.0);
-    legend.horizontal(|ui| {
-        let (dial, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-        let center = dial.center();
-        let needle = Vec2::angled(camera.orbit_deg.to_radians() - std::f32::consts::FRAC_PI_2);
-        ui.painter()
-            .circle_stroke(center, 8.0, Stroke::new(1.0, TEXT_MUTED));
-        ui.painter().line_segment(
-            [center, center + needle * 7.0],
-            Stroke::new(2.0, ACCENT_CYAN),
+    legend.spacing_mut().item_spacing.y = 2.0;
+    if bounds.height() >= MIN_DIAL + STRIP_HEIGHT + legend.spacing().item_spacing.y {
+        crate::colorbar::draw_colorbar_strip(
+            &mut legend,
+            product,
+            arwen_palette,
+            WIDTH,
+            STRIP_HEIGHT,
         );
-        let text = format!(
-            "AZ {:.0}° · EL {:.0}° · {:.0} km",
-            camera.orbit_deg, camera.tilt_deg, camera.distance_km
+    }
+    let dial_height = legend.available_height().min(32.0);
+    let (rect, _) = legend.allocate_exact_size(vec2(WIDTH, dial_height), Sense::hover());
+    let painter = legend.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), BG_PANEL);
+    draw_bevel_rect(painter, rect, Color32::TRANSPARENT, false);
+
+    let center = rect.left_center() + vec2(18.0, 0.0);
+    let pixel = 1.0 / painter.pixels_per_point();
+    let direction = |degrees: f32| Vec2::angled(degrees.to_radians() - std::f32::consts::FRAC_PI_2);
+    painter.circle(center, 11.0, BG_CANVAS, Stroke::new(pixel, TEXT_MUTED));
+    for tick in 0..12 {
+        let dir = direction(tick as f32 * 30.0);
+        let inner = if tick % 3 == 0 { 7.0 } else { 9.0 };
+        let color = if tick == 0 {
+            ACCENT_AMBER
+        } else {
+            TEXT_PRIMARY
+        };
+        painter.line_segment(
+            [center + dir * inner, center + dir * 11.0],
+            Stroke::new(pixel, color),
         );
-        ui.label(RichText::new(text).monospace().size(11.0).color(TEXT_MUTED));
-    });
+    }
+    let needle = direction(camera.orbit_deg);
+    painter.line_segment(
+        [center, center + needle * 9.0],
+        Stroke::new(2.0, ACCENT_CYAN),
+    );
+    painter.circle_filled(center, 2.0, ACCENT_CYAN);
+
+    let az = camera.orbit_deg.round().rem_euclid(360.0);
+    for (x, label, value) in [
+        (36.0, "AZ", format!("{az:03.0}°")),
+        (99.0, "EL", format!("{:02.0}°", camera.tilt_deg)),
+        (155.0, "RNG", format!("{:.0} km", camera.distance_km)),
+    ] {
+        let origin = rect.left_center() + vec2(x, 0.0);
+        painter.vline(
+            origin.x,
+            rect.top() + 5.0..=rect.bottom() - 5.0,
+            Stroke::new(pixel, BORDER_SUBTLE),
+        );
+        let key = painter.text(
+            origin + vec2(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::monospace(11.0),
+            ACCENT_CYAN,
+        );
+        painter.text(
+            key.right_center() + vec2(5.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            value,
+            FontId::monospace(12.0),
+            TEXT_PRIMARY,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Event, Pos2, RawInput, TextureId, pos2};
+
+    #[test]
+    fn compact_dial_fits_all_fields_and_wraps_north() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let camera = Camera3D {
+            orbit_deg: 359.9,
+            tilt_deg: 85.0,
+            distance_km: 520.0,
+            ..Default::default()
+        };
+        let bounds = Rect::from_min_size(pos2(10.0, 10.0), vec2(240.0, 24.0));
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            legend(ui, bounds, &camera, Product::Reflectivity, false);
+        });
+        let mut fields = Vec::new();
+        let mut right = bounds.left();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(bounds.contains_rect(rect) && rect.left() >= right, "{rect:?}");
+                fields.push(text.galley.text());
+                right = rect.right();
+            }
+        }
+        assert_eq!(fields, ["AZ", "000°", "EL", "85°", "RNG", "520 km"]);
+    }
 
     #[test]
     fn headless_volume_panel_paints_and_zooms_once_per_wheel_step() {

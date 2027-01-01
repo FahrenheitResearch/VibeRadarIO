@@ -4,10 +4,9 @@
 
 use std::sync::Arc;
 
+use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, PathShape, Shape};
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2,
-};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use rs_core::colortable::sample_stops;
 use rs_core::{
     CrossSectionLine, CursorProbe, DetectionKind, DetectionMarker, GateSample, MercatorCamera,
@@ -21,11 +20,30 @@ use rs_map::{
 };
 
 use crate::state::RulerState;
-use crate::theme::{ACCENT_CYAN, BG_CANVAS, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::{ACCENT_CYAN, BG_CANVAS, BG_PANEL, BG_SURFACE, TEXT_MUTED, TEXT_PRIMARY};
 
 const KM_TO_MI: f64 = 0.621_371_192_237;
 const KM_TO_NM: f64 = 0.539_956_803_456;
 const M_TO_FT: f64 = 3.280_839_895_013;
+
+const BEVEL_LIGHT: Color32 = Color32::from_rgb(0x33, 0x45, 0x5C);
+const BEVEL_DARK: Color32 = Color32::from_rgb(0x05, 0x08, 0x0D);
+const LABEL_INK: Color32 = Color32::from_rgb(0xC6, 0xD8, 0xEB);
+
+/// Keep all four edges one physical pixel wide, including at fractional UI scales.
+pub(super) fn draw_beveled_rect(painter: &egui::Painter, rect: Rect, fill: Color32) {
+    let scale = painter.pixels_per_point();
+    let px = 1.0 / scale;
+    let rect = rect.round_to_pixels(scale);
+    painter.rect_filled(rect, CornerRadius::same(1), fill);
+    let edge = rect.shrink(px * 0.5);
+    let light = Stroke::new(px, BEVEL_LIGHT);
+    let dark = Stroke::new(px, BEVEL_DARK);
+    painter.hline(edge.x_range(), edge.top(), light);
+    painter.vline(edge.left(), edge.y_range(), light);
+    painter.hline(edge.x_range(), edge.bottom(), dark);
+    painter.vline(edge.right(), edge.y_range(), dark);
+}
 
 /// Project normalized Web Mercator `(mx, my)` into screen coordinates inside `rect`.
 #[inline]
@@ -103,14 +121,13 @@ pub fn draw_vector_basemap_underlay(
                 cull_rect,
                 MAX_WATER_RING_VERTS,
                 &mut scratch,
-            ) {
-                if let Some(mesh) = triangulate_polygon_mesh(&scratch, water_fill) {
-                    water_shapes.push(Shape::mesh(mesh));
-                    water_shapes.push(Shape::Path(PathShape::closed_line(
-                        scratch.clone(),
-                        water_stroke,
-                    )));
-                }
+            ) && let Some(mesh) = triangulate_polygon_mesh(&scratch, water_fill)
+            {
+                water_shapes.push(Shape::mesh(mesh));
+                water_shapes.push(Shape::Path(PathShape::closed_line(
+                    scratch.clone(),
+                    water_stroke,
+                )));
             }
         }
 
@@ -246,7 +263,7 @@ pub fn draw_vector_basemap_underlay(
 
 /// Draw crisp RadarScope Pro geographic context **on top of** the radar sweep:
 /// interstate tracelines, county/state/country borders, collision-culled city/town/state/country
-/// labels with dark 1px halos, and sleek highway shield badge pills (`I 35`, `I 40`, `US 77`).
+/// labels with dark 1px halos, and compact highway shields (`I 35`, `I 40`, `US 77`).
 pub fn draw_vector_basemap_overlay(
     painter: &egui::Painter,
     rect: Rect,
@@ -413,7 +430,6 @@ fn draw_vector_labels(
     let town_fg = Color32::from_rgb(0xCB, 0xD8, 0xEA);
     let city_dot_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(6, 10, 16, 235));
     let shield_fill = Color32::from_rgba_unmultiplied(0x14, 0x21, 0x36, 238);
-    let shield_stroke = Stroke::new(1.0, Color32::from_rgb(0x4B, 0x6B, 0x99));
     let shield_fg = Color32::from_rgb(0xDC, 0xE8, 0xF8);
 
     let country_font = FontId::proportional(11.5);
@@ -523,13 +539,7 @@ fn draw_vector_labels(
                 }
                 occupied.push(occ);
                 placed_shields.push((&label.text, pos));
-                painter.rect(
-                    pill_rect,
-                    CornerRadius::same(3),
-                    shield_fill,
-                    shield_stroke,
-                    StrokeKind::Inside,
-                );
+                draw_beveled_rect(painter, pill_rect, shield_fill);
                 painter.galley(pill_rect.min + pad, galley, shield_fg);
             }
         }
@@ -748,9 +758,7 @@ pub fn draw_range_rings(
     }
 
     // Concentric 64-vertex geodesic range rings
-    let label_font = FontId::monospace(9.5);
-    let label_bg = Color32::from_rgba_unmultiplied(BG_CANVAS.r(), BG_CANVAS.g(), BG_CANVAS.b(), 185);
-    let label_fg = Color32::from_rgba_unmultiplied(178, 206, 232, 210);
+    let mut occupied = Vec::with_capacity(RINGS_KM.len());
 
     for &radius_km in RINGS_KM {
         let mut pts = Vec::with_capacity(RING_VERTICES);
@@ -768,18 +776,19 @@ pub fn draw_range_rings(
         };
         painter.add(Shape::Path(PathShape::closed_line(pts, stroke)));
 
-        // Label placed cleanly along the north spoke (0 deg) when the ring has enough screen radius
+        // Keep the distance beside its north crossing, with room between close rings.
         let (n_lat, n_lon) = destination_lat_lon(site_lat, site_lon, radius_km, 0.0);
-        let north_pt = lat_lon_to_pos(rect, &bounds, n_lat, n_lon);
-        let screen_r = center.distance(north_pt);
-        if screen_r >= 22.0 && rect.expand(20.0).contains(north_pt) {
-            let label = format!("{radius_km:.0} km");
-            let galley = painter.layout_no_wrap(label, label_font.clone(), label_fg);
-            let pad = vec2(4.0, 1.5);
-            let badge_pos = pos2(north_pt.x + 4.0, north_pt.y - galley.size().y * 0.5);
-            let bg_rect = Rect::from_min_size(badge_pos - pad, galley.size() + pad * 2.0);
-            painter.rect_filled(bg_rect, CornerRadius::same(3), label_bg);
-            painter.galley(badge_pos, galley, label_fg);
+        let north = lat_lon_to_pos(rect, &bounds, n_lat, n_lon);
+        if center.distance(north) >= 22.0 && rect.contains(north) {
+            draw_map_tag(
+                &painter,
+                Rect::from_center_size(north, Vec2::splat(4.0)),
+                &[Vec2::RIGHT, Vec2::LEFT],
+                &format!("{radius_km:.0} km"),
+                BG_PANEL,
+                if is_primary { ACCENT_CYAN } else { LABEL_INK },
+                &mut occupied,
+            );
         }
     }
 
@@ -864,7 +873,8 @@ pub fn draw_nws_warnings(
     let (max_lat, min_lon) = merc_norm_to_lat_lon(bounds.mx_min, bounds.my_min);
     let (min_lat, max_lon) = merc_norm_to_lat_lon(bounds.mx_max, bounds.my_max);
 
-    let draw_single = |alert: &WeatherAlert, is_selected: bool| {
+    let mut tags = Vec::new();
+    let mut draw_single = |alert: &WeatherAlert, is_selected: bool| {
         let (a_min_lat, a_min_lon, a_max_lat, a_max_lon) = alert.bbox;
         if a_max_lat < min_lat || a_min_lat > max_lat || a_max_lon < min_lon || a_min_lon > max_lon
         {
@@ -927,32 +937,20 @@ pub fn draw_nws_warnings(
                 )));
             }
 
-            // Vivid warning perimeter outline
+            let poly_rect = Rect::from_points(&pts);
             painter.add(Shape::Path(PathShape::closed_line(
-                pts.clone(),
+                pts,
                 Stroke::new(stroke_width, stroke_color),
             )));
 
-            // Optional compact warning tag pill when polygon is reasonably large on screen
-            let poly_rect = Rect::from_points(&pts);
-            if poly_rect.width() >= 46.0 && poly_rect.height() >= 26.0 {
-                let short = alert_short_tag(alert.kind);
-                if !short.is_empty() && (is_selected || alert.kind.severity_rank() >= 3) {
-                    let center = poly_rect.center();
-                    if rect.contains(center) {
-                        let bg = Color32::from_rgba_unmultiplied(sr, sg, sb, 210);
-                        let fg = if matches!(
-                            alert.kind,
-                            AlertKind::SevereThunderstormWarning
-                                | AlertKind::SevereThunderstormWatch
-                        ) {
-                            Color32::from_rgb(16, 20, 28)
-                        } else {
-                            Color32::WHITE
-                        };
-                        draw_pill_label(&painter, center, short, bg, fg, 9.5);
-                    }
-                }
+            let short = alert_short_tag(alert.kind);
+            if poly_rect.width() >= 46.0
+                && poly_rect.height() >= 26.0
+                && !short.is_empty()
+                && (is_selected || alert.kind.severity_rank() >= 3)
+                && rect.contains(poly_rect.center())
+            {
+                tags.push((poly_rect.center(), short, Color32::from_rgb(sr, sg, sb)));
             }
         }
     };
@@ -970,6 +968,20 @@ pub fn draw_nws_warnings(
                 draw_single(alert, true);
             }
         }
+    }
+
+    // Place the selected and most severe tags first, above all polygon fills.
+    let mut occupied = Vec::new();
+    for (center, short, color) in tags.into_iter().rev() {
+        draw_map_tag(
+            &painter,
+            Rect::from_center_size(center, Vec2::ZERO),
+            &[Vec2::ZERO],
+            short,
+            color,
+            BEVEL_DARK,
+            &mut occupied,
+        );
     }
 }
 
@@ -997,15 +1009,10 @@ pub fn draw_radar_sites(
     let mut active_site_draw: Option<(&rs_ingest::SiteInfo, Pos2)> = None;
     let mut occupied_labels: Vec<Rect> = Vec::with_capacity(64);
     let show_site_codes = camera.zoom >= 5.6;
-    let code_font = FontId::monospace(9.5);
+    let mut site_labels = Vec::new();
 
     const HIT_RADIUS_PX: f32 = 9.0;
     let hit_radius_sq = HIT_RADIUS_PX * HIT_RADIUS_PX;
-
-    let dark_outline = Stroke::new(1.2, BG_CANVAS);
-    let tdwr_amber = Color32::from_rgb(251, 191, 36);
-    let intl_violet = Color32::from_rgb(167, 139, 250);
-    let research_emerald = Color32::from_rgb(52, 211, 153);
 
     for site in all_radar_sites() {
         let pos = lat_lon_to_pos(rect, &bounds, site.lat, site.lon);
@@ -1030,47 +1037,11 @@ pub fn draw_radar_sites(
             continue;
         }
 
-        match &site.network {
-            SiteNetwork::Wsr88d => {
-                painter.circle(pos, 3.6, ACCENT_CYAN, dark_outline);
-            }
-            SiteNetwork::Tdwr => {
-                draw_diamond(&painter, pos, 4.4, tdwr_amber, dark_outline);
-            }
-            SiteNetwork::Research => {
-                let sq = Rect::from_center_size(pos, vec2(6.5, 6.5));
-                painter.rect(
-                    sq,
-                    CornerRadius::same(1),
-                    research_emerald,
-                    dark_outline,
-                    StrokeKind::Outside,
-                );
-            }
-            SiteNetwork::International { .. } => {
-                painter.circle(pos, 3.1, intl_violet, dark_outline);
-            }
-        }
-
+        draw_site_pin(&painter, pos, &site.network, false);
         if show_site_codes {
-            let galley = painter.layout_no_wrap(
-                site.code.clone(),
-                code_font.clone(),
-                Color32::from_rgba_unmultiplied(190, 210, 232, 200),
-            );
-            let label_pos = pos2(pos.x + 6.0, pos.y - galley.size().y * 0.5);
-            let label_rect = Rect::from_min_size(label_pos, galley.size()).expand(2.0);
-            if !occupied_labels.iter().any(|r| r.intersects(label_rect)) {
-                occupied_labels.push(label_rect);
-                draw_halo_text(
-                    &painter,
-                    label_pos,
-                    &site.code,
-                    &code_font,
-                    Color32::from_rgba_unmultiplied(196, 216, 236, 205),
-                    Color32::from_rgba_unmultiplied(7, 11, 18, 210),
-                );
-            }
+            let pin = Rect::from_center_size(pos, Vec2::splat(10.0));
+            occupied_labels.push(pin);
+            site_labels.push((pin, site.code.as_str()));
         }
     }
 
@@ -1094,40 +1065,32 @@ pub fn draw_radar_sites(
         );
         painter.circle_stroke(pos, 6.2, Stroke::new(1.5, Color32::WHITE));
 
-        match &site.network {
-            SiteNetwork::Tdwr => {
-                draw_diamond(&painter, pos, 5.2, tdwr_amber, dark_outline);
-            }
-            SiteNetwork::International { .. } => {
-                painter.circle(pos, 4.4, intl_violet, dark_outline);
-            }
-            SiteNetwork::Research => {
-                let sq = Rect::from_center_size(pos, vec2(7.5, 7.5));
-                painter.rect(
-                    sq,
-                    CornerRadius::same(1),
-                    research_emerald,
-                    dark_outline,
-                    StrokeKind::Outside,
-                );
-            }
-            SiteNetwork::Wsr88d => {
-                painter.circle(pos, 4.4, ACCENT_CYAN, dark_outline);
-            }
-        }
-
-        // Active site code pill directly underneath
-        draw_pill_label(
+        draw_site_pin(&painter, pos, &site.network, true);
+        let beacon = Rect::from_center_size(pos, Vec2::splat(28.0));
+        occupied_labels.push(beacon);
+        draw_map_tag(
             &painter,
-            pos2(pos.x, pos.y + 14.5),
+            beacon,
+            &[Vec2::DOWN, Vec2::UP, Vec2::RIGHT, Vec2::LEFT],
             &site.code,
-            Color32::from_rgba_unmultiplied(14, 24, 38, 232),
+            BG_PANEL,
             ACCENT_CYAN,
-            10.0,
+            &mut occupied_labels,
         );
     }
 
-    // Draw hover highlight + obsidian tooltip
+    // Reserve every pin and the active code before placing nearby station labels.
+    for (pin, code) in site_labels {
+        draw_map_tag(
+            &painter,
+            pin,
+            &[Vec2::RIGHT, Vec2::LEFT],
+            code,
+            BG_PANEL,
+            LABEL_INK,
+            &mut occupied_labels,
+        );
+    }
     if let Some((site, pos, _)) = hovered_site {
         painter.circle_stroke(pos, 8.0, Stroke::new(1.8, Color32::WHITE));
 
@@ -1138,12 +1101,12 @@ pub fn draw_radar_sites(
         };
         let subtitle = format!("{}  ·  {}  (Click to switch)", site.network.label(), site.country);
 
-        let title_font = FontId::proportional(11.5);
-        let sub_font = FontId::proportional(10.0);
+        let title_font = FontId::monospace(11.0);
+        let sub_font = FontId::monospace(10.0);
         let title_galley = painter.layout_no_wrap(title, title_font, TEXT_PRIMARY);
-        let sub_galley = painter.layout_no_wrap(subtitle, sub_font, TEXT_MUTED);
+        let sub_galley = painter.layout_no_wrap(subtitle, sub_font, LABEL_INK);
 
-        let pad = vec2(8.0, 5.0);
+        let pad = vec2(6.0, 4.0);
         let box_w = title_galley.size().x.max(sub_galley.size().x) + pad.x * 2.0;
         let box_h = title_galley.size().y + sub_galley.size().y + 2.0 + pad.y * 2.0;
 
@@ -1156,17 +1119,11 @@ pub fn draw_radar_sites(
         }
 
         let tip_rect = Rect::from_min_size(tip_min, vec2(box_w, box_h));
-        painter.rect(
-            tip_rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(BG_PANEL.r(), BG_PANEL.g(), BG_PANEL.b(), 242),
-            Stroke::new(1.0, ACCENT_CYAN),
-            StrokeKind::Inside,
-        );
+        draw_beveled_rect(&painter, tip_rect, BG_PANEL);
         let t_pos = tip_rect.min + pad;
         let s_pos = pos2(t_pos.x, t_pos.y + title_galley.size().y + 2.0);
         painter.galley(t_pos, title_galley, TEXT_PRIMARY);
-        painter.galley(s_pos, sub_galley, TEXT_MUTED);
+        painter.galley(s_pos, sub_galley, LABEL_INK);
 
         return Some(site.id.clone());
     }
@@ -1187,7 +1144,10 @@ pub fn draw_detections(
 
     let painter = painter.with_clip_rect(rect);
     let bounds = rect_bounds(rect, camera);
-    let cull_rect = rect.expand(48.0);
+    let cull_rect = rect.expand(17.0);
+    let mut tags = Vec::with_capacity(markers.len());
+    let mut occupied = Vec::with_capacity(markers.len() * 2);
+    let px = 1.0 / painter.pixels_per_point();
 
     for marker in markers {
         if !marker.lat.is_finite() || !marker.lon.is_finite() {
@@ -1198,78 +1158,56 @@ pub fn draw_detections(
             continue;
         }
 
-        match marker.kind {
+        // Keep the reflectivity visible through the center of each symbol.
+        let (text, color) = match marker.kind {
             DetectionKind::Tds => {
-                let magenta = Color32::from_rgb(255, 32, 138);
-                let crimson = Color32::from_rgb(255, 46, 76);
-                let halo = Color32::from_rgba_unmultiplied(255, 32, 138, 52);
-
-                painter.circle_filled(pos, 14.0, halo);
-                painter.circle_stroke(pos, 13.0, Stroke::new(2.2, magenta));
-                painter.circle_stroke(pos, 7.0, Stroke::new(1.8, crimson));
-                // Target reticle ticks
-                let tick_stroke = Stroke::new(1.6, Color32::WHITE);
-                painter.line_segment([pos2(pos.x - 16.0, pos.y), pos2(pos.x - 10.0, pos.y)], tick_stroke);
-                painter.line_segment([pos2(pos.x + 10.0, pos.y), pos2(pos.x + 16.0, pos.y)], tick_stroke);
-                painter.line_segment([pos2(pos.x, pos.y - 16.0), pos2(pos.x, pos.y - 10.0)], tick_stroke);
-                painter.line_segment([pos2(pos.x, pos.y + 10.0), pos2(pos.x, pos.y + 16.0)], tick_stroke);
-
-                draw_pill_label(
-                    &painter,
-                    pos2(pos.x, pos.y - 22.0),
-                    "TDS",
-                    Color32::from_rgba_unmultiplied(218, 22, 92, 240),
-                    Color32::WHITE,
-                    10.0,
-                );
+                let magenta = Color32::from_rgb(255, 76, 151);
+                painter.circle_stroke(pos, 12.0, Stroke::new(2.0 + 2.0 * px, BEVEL_DARK));
+                painter.circle_stroke(pos, 12.0, Stroke::new(2.0, magenta));
+                let tick = Stroke::new(px, TEXT_PRIMARY);
+                for dir in [Vec2::UP, Vec2::DOWN, Vec2::LEFT, Vec2::RIGHT] {
+                    painter.line_segment([pos + dir * 8.0, pos + dir * 16.0], tick);
+                }
+                ("TDS", magenta)
             }
             DetectionKind::Mesocyclone => {
-                let yellow = Color32::from_rgb(250, 204, 21);
-                let orange = Color32::from_rgb(249, 115, 22);
-                let fill = Color32::from_rgba_unmultiplied(250, 204, 21, 36);
-
-                painter.circle_filled(pos, 11.0, fill);
-                painter.circle_stroke(pos, 11.0, Stroke::new(2.4, orange));
-                painter.circle_stroke(pos, 8.2, Stroke::new(1.5, yellow));
-
-                draw_pill_label(
-                    &painter,
-                    pos2(pos.x, pos.y - 20.0),
-                    "MESO",
-                    Color32::from_rgba_unmultiplied(180, 92, 8, 235),
-                    Color32::from_rgb(255, 245, 190),
-                    9.5,
-                );
+                let yellow = Color32::from_rgb(255, 219, 64);
+                painter.circle_stroke(pos, 10.0, Stroke::new(4.0 + 2.0 * px, BEVEL_DARK));
+                painter.circle_stroke(pos, 11.0, Stroke::new(2.0, Color32::from_rgb(249, 115, 22)));
+                painter.circle_stroke(pos, 8.0, Stroke::new(px, yellow));
+                ("MESO", yellow)
             }
             DetectionKind::HailCore => {
-                let cyan = Color32::from_rgb(34, 211, 238);
-                let fill = Color32::from_rgba_unmultiplied(34, 211, 238, 65);
-                let r = 10.0;
+                let cyan = Color32::from_rgb(70, 225, 255);
                 let tri = vec![
-                    pos2(pos.x, pos.y - r),
-                    pos2(pos.x + r * 0.9, pos.y + r * 0.72),
-                    pos2(pos.x - r * 0.9, pos.y + r * 0.72),
+                    pos + vec2(0.0, -10.0),
+                    pos + vec2(9.0, 7.0),
+                    pos + vec2(-9.0, 7.0),
                 ];
-                painter.add(Shape::Path(PathShape::convex_polygon(
+                painter.add(Shape::closed_line(
                     tri.clone(),
-                    fill,
-                    Stroke::new(2.0, Color32::WHITE),
-                )));
-                painter.add(Shape::Path(PathShape::closed_line(
-                    tri,
-                    Stroke::new(1.1, cyan),
-                )));
-
-                draw_pill_label(
-                    &painter,
-                    pos2(pos.x, pos.y - 19.0),
-                    "HAIL 65+",
-                    Color32::from_rgba_unmultiplied(12, 68, 92, 235),
-                    Color32::from_rgb(225, 250, 255),
-                    9.5,
-                );
+                    Stroke::new(2.0 + 2.0 * px, BEVEL_DARK),
+                ));
+                painter.add(Shape::closed_line(tri, Stroke::new(2.0, cyan)));
+                ("HAIL 65+", cyan)
             }
-        }
+        };
+        // Use the full reticle footprint for coincident signatures of different kinds.
+        let target = Rect::from_center_size(pos, Vec2::splat(32.0));
+        occupied.push(target);
+        tags.push((target, text, color));
+    }
+
+    for (target, text, color) in tags {
+        draw_map_tag(
+            &painter,
+            target,
+            &[Vec2::UP, Vec2::DOWN, Vec2::RIGHT, Vec2::LEFT],
+            text,
+            BG_PANEL,
+            color,
+            &mut occupied,
+        );
     }
 }
 
@@ -1470,7 +1408,7 @@ pub fn draw_ruler(
             painter.circle_stroke(pt, 5.2, Stroke::new(1.2, Color32::WHITE));
         }
 
-        // Live midpoint readout pill
+        // Live midpoint readout
         let (dist_km, bearing_deg) = haversine_bearing_km(lat1, lon1, lat2, lon2);
         let dist_mi = dist_km * KM_TO_MI;
         let dist_nm = dist_km * KM_TO_NM;
@@ -1489,13 +1427,7 @@ pub fn draw_ruler(
             .clamp(rect.top() + 8.0, (rect.bottom() - size.y - 8.0).max(rect.top() + 8.0));
         let pill_rect = Rect::from_min_size(pos2(clamped_x, clamped_y), size);
 
-        painter.rect(
-            pill_rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(BG_PANEL.r(), BG_PANEL.g(), BG_PANEL.b(), 238),
-            Stroke::new(1.2, ACCENT_CYAN),
-            StrokeKind::Inside,
-        );
+        draw_beveled_rect(&painter, pill_rect, BG_PANEL);
         painter.galley(pill_rect.min + pad, galley, TEXT_PRIMARY);
     } else {
         // Only start anchor placed so far
@@ -1541,7 +1473,7 @@ pub fn draw_crosshair(
     painter.circle_filled(pos, 1.5, ACCENT_CYAN);
 }
 
-/// Draw a compact obsidian floating multi-product Data Inspector card in the top-right corner
+/// Draw a compact multi-product Data Inspector card in the top-right corner
 /// of the active pane showing Lat/Lon, Range/Azimuth, 4/3-Earth Beam Height (ft & km AGL),
 /// and color-coded live values for `REF`, `VEL`, `SRV`, `CC`, `ZDR`, and `SW`.
 pub fn draw_cursor_inspector(
@@ -1564,20 +1496,13 @@ pub fn draw_cursor_inspector(
         vec2(card_w, card_h),
     );
 
-    // Obsidian translucent backdrop + crisp hairline border
-    painter.rect(
-        card_rect,
-        CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(BG_PANEL.r(), BG_PANEL.g(), BG_PANEL.b(), 232),
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
+    draw_beveled_rect(&painter, card_rect, BG_PANEL);
 
     let inner = card_rect.shrink2(vec2(9.0, 7.0));
     let mut y = inner.top();
 
     // Header row: INSPECTOR + Lat/Lon
-    let hdr_font = FontId::proportional(10.0);
+    let hdr_font = FontId::monospace(11.0);
     let mono_sm = FontId::monospace(10.0);
     let mono_val = FontId::monospace(10.5);
 
@@ -1606,16 +1531,16 @@ pub fn draw_cursor_inspector(
         Align2::LEFT_TOP,
         format!("RNG {:.1} km ({range_nm:.1} nm)", probe.range_km),
         mono_sm.clone(),
-        TEXT_MUTED,
+        LABEL_INK,
     );
     painter.text(
         pos2(inner.right(), y),
         Align2::RIGHT_TOP,
         format!("AZ {:05.1}°", probe.azimuth_deg),
         mono_sm.clone(),
-        TEXT_MUTED,
+        LABEL_INK,
     );
-    y += 13.5;
+    y += 14.0;
 
     // 4/3-Earth Beam Height row (ft & km AGL + tilt)
     let beam_km = probe.beam_agl_m * 0.001;
@@ -1625,7 +1550,7 @@ pub fn draw_cursor_inspector(
         Align2::LEFT_TOP,
         format!("BEAM {:.0} ft ({beam_km:.2} km) AGL", beam_ft.max(0.0)),
         mono_sm.clone(),
-        TEXT_MUTED,
+        LABEL_INK,
     );
     painter.text(
         pos2(inner.right(), y),
@@ -1639,7 +1564,7 @@ pub fn draw_cursor_inspector(
     // Divider line
     painter.line_segment(
         [pos2(inner.left(), y), pos2(inner.right(), y)],
-        Stroke::new(1.0, BORDER_SUBTLE),
+        Stroke::new(1.0 / painter.pixels_per_point(), BEVEL_LIGHT),
     );
     y += 6.0;
 
@@ -1671,7 +1596,7 @@ pub fn draw_cursor_inspector(
         ),
     ];
 
-    let col_gap = 8.0;
+    let col_gap = 4.0;
     let col_w = (inner.width() - col_gap) * 0.5;
     let row_h = 22.0;
 
@@ -1693,14 +1618,13 @@ fn draw_probe_cell(
     sample: GateSample,
     font: &FontId,
 ) {
-    let cell_bg = Color32::from_rgba_unmultiplied(BG_SURFACE.r(), BG_SURFACE.g(), BG_SURFACE.b(), 210);
-    painter.rect_filled(cell, CornerRadius::same(4), cell_bg);
+    draw_beveled_rect(painter, cell, BG_SURFACE);
 
     let (swatch, val_text, val_color) = format_gate_sample(product, sample);
     let cy = cell.center().y;
 
-    // Color swatch dot
-    painter.circle_filled(pos2(cell.left() + 6.5, cy), 3.0, swatch);
+    let swatch_rect = Rect::from_center_size(pos2(cell.left() + 6.0, cy), vec2(4.0, 11.0));
+    painter.rect_filled(swatch_rect, 0, swatch);
 
     // Product short code
     painter.text(
@@ -1708,7 +1632,7 @@ fn draw_probe_cell(
         Align2::LEFT_CENTER,
         code,
         FontId::monospace(9.5),
-        TEXT_MUTED,
+        LABEL_INK,
     );
 
     // Value right-aligned
@@ -1738,9 +1662,9 @@ fn format_gate_sample(product: Product, sample: GateSample) -> (Color32, String,
             let swatch = Color32::from_rgb(r, g, b);
             // Lift dark swatches slightly so text stays razor-readable on obsidian cards
             let text_col = Color32::from_rgb(
-                r.saturating_add(38).max(115),
-                g.saturating_add(38).max(115),
-                b.saturating_add(38).max(115),
+                r.saturating_add(38).max(156),
+                g.saturating_add(38).max(156),
+                b.saturating_add(38).max(156),
             );
             let text = match product {
                 Product::Reflectivity | Product::CompositeReflectivity => format!("{v:.1}"),
@@ -1785,38 +1709,63 @@ fn draw_halo_text(
     painter.text(pos, Align2::LEFT_TOP, text, font.clone(), fg);
 }
 
-fn draw_diamond(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color32, stroke: Stroke) {
-    let pts = vec![
-        pos2(center.x, center.y - radius),
-        pos2(center.x + radius, center.y),
-        pos2(center.x, center.y + radius),
-        pos2(center.x - radius, center.y),
-    ];
-    painter.add(Shape::Path(PathShape::convex_polygon(pts, fill, stroke)));
+fn draw_site_pin(painter: &egui::Painter, pos: Pos2, network: &SiteNetwork, active: bool) {
+    let px = 1.0 / painter.pixels_per_point();
+    let radius = if active { 4.5 } else { 3.5 };
+    match network {
+        SiteNetwork::Research => {
+            let square = Rect::from_center_size(pos, Vec2::splat(2.0 * radius + px));
+            draw_beveled_rect(painter, square, Color32::from_rgb(52, 211, 153));
+        }
+        SiteNetwork::Tdwr => {
+            let r = radius + 1.0;
+            let top = pos - vec2(0.0, r);
+            let right = pos + vec2(r, 0.0);
+            let bottom = pos + vec2(0.0, r);
+            let left = pos - vec2(r, 0.0);
+            painter.add(Shape::convex_polygon(
+                vec![top, right, bottom, left],
+                Color32::from_rgb(251, 191, 36),
+                Stroke::new(px, BEVEL_DARK),
+            ));
+            painter.line_segment([left, top], Stroke::new(px, BEVEL_LIGHT));
+        }
+        SiteNetwork::Wsr88d | SiteNetwork::International { .. } => {
+            let color = if matches!(network, SiteNetwork::Wsr88d) {
+                ACCENT_CYAN
+            } else {
+                Color32::from_rgb(167, 139, 250)
+            };
+            let offset = Vec2::splat(px * 0.5);
+            painter.circle_filled(pos - offset, radius, BEVEL_LIGHT);
+            painter.circle_filled(pos + offset, radius, BEVEL_DARK);
+            painter.circle_filled(pos, radius - px * 0.5, color);
+        }
+    }
 }
 
-fn draw_pill_label(
+/// Try the preferred sides in order. Never clip a tag or paint it over another target.
+fn draw_map_tag(
     painter: &egui::Painter,
-    center: Pos2,
+    target: Rect,
+    directions: &[Vec2],
     text: &str,
     bg: Color32,
     fg: Color32,
-    font_size: f32,
+    occupied: &mut Vec<Rect>,
 ) {
-    let font = FontId::monospace(font_size);
-    let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
-    let pad = vec2(5.0, 1.8);
-    let size = galley.size() + pad * 2.0;
-    let rect = Rect::from_center_size(center, size);
-    let border = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 110);
-    painter.rect(
-        rect,
-        CornerRadius::same(4),
-        bg,
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
-    painter.galley(rect.min + pad, galley, fg);
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(10.0), fg);
+    let size = galley.size() + vec2(8.0, 4.0);
+    let offset = (target.size() + size) * 0.5 + Vec2::splat(2.0);
+    for &direction in directions {
+        let rect = Rect::from_center_size(target.center() + direction * offset, size);
+        if painter.clip_rect().contains_rect(rect) && !occupied.iter().any(|r| r.intersects(rect)) {
+            draw_beveled_rect(painter, rect, bg);
+            painter.galley(rect.min + vec2(4.0, 2.0), galley, fg);
+            occupied.push(rect.expand(1.0));
+            return;
+        }
+    }
 }
 
 fn draw_dashed_line(
@@ -1937,6 +1886,63 @@ fn point_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2, orient: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bevel_edges_are_one_device_pixel_at_fractional_scale() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let rect = Rect::from_min_size(pos2(11.2, 10.4), vec2(40.0, 16.0));
+        let out = ctx.run_ui(Default::default(), |ui| {
+            draw_beveled_rect(ui.painter(), rect, BG_PANEL);
+        });
+        assert_eq!(out.pixels_per_point, 1.25);
+        let mut edges = 0;
+        for shape in out.shapes {
+            if let Shape::LineSegment { points, stroke } = shape.shape {
+                assert_eq!(stroke.width * out.pixels_per_point, 1.0);
+                let midpoint = points[0].lerp(points[1], 0.5);
+                let lit = if points[0].x == points[1].x {
+                    midpoint.x < rect.center().x
+                } else {
+                    midpoint.y < rect.center().y
+                };
+                assert_eq!(stroke.color, if lit { BEVEL_LIGHT } else { BEVEL_DARK });
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 4);
+    }
+
+    #[test]
+    fn coincident_storm_signatures_keep_separate_labels() {
+        let camera = MercatorCamera::default();
+        use DetectionKind::{HailCore, Mesocyclone, Tds};
+        let markers = [Tds, Mesocyclone, HailCore].map(|kind| DetectionMarker {
+            kind,
+            lat: camera.center_lat,
+            lon: camera.center_lon,
+            strength: 1.0,
+            ref_dbz: 70.0,
+            cc: 0.7,
+            shear_1e3: 20.0,
+        });
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 180.0));
+            draw_detections(ui.painter(), rect, &camera, &markers);
+        });
+        let mut labels = Vec::new();
+        let mut bounds = Vec::new();
+        for shape in &out.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(bounds.iter().all(|&other| !rect.intersects(other)));
+                bounds.push(rect);
+                labels.push(text.galley.text());
+            }
+        }
+        assert_eq!(labels, ["TDS", "MESO", "HAIL 65+"]);
+    }
 
     #[test]
     fn storm_overlays_show_mping_categories_and_exclude_future_rotation() {

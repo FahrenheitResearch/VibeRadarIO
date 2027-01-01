@@ -5,10 +5,15 @@
 pub mod bootstrap;
 pub mod bridge;
 pub mod export;
+pub mod flash_da_4denvar;
+pub mod flash_da_cloud;
+pub mod flash_da_obs;
 pub mod forward_op;
 pub mod hrrr_runner;
 pub mod live_sim;
 pub mod meso_compute;
+pub mod nowcast_flow;
+pub mod progress;
 pub mod radar_da;
 pub mod tile_plan;
 pub mod wrfout_reader;
@@ -20,10 +25,22 @@ pub use bridge::{
     managed_arwen_venv_dir, spawn_arwen_run,
 };
 pub use export::{read_vrio_file, write_cfradial_nc, write_vrio_file};
+pub use flash_da_4denvar::{
+    FourDEnVarConfig, FourDEnVarObs, FourDEnVarResult, build_compact_ensemble, solve_4denvar,
+};
+pub use flash_da_cloud::{
+    CloudAnalysisParams, CloudAnalysisReport, apply_physical_cloud_analysis, damp_3d_divergence_cpu,
+};
+pub use flash_da_obs::{ObsKind, RadarSuperOb, SuperObBatch, build_superobs_for_wrf};
 pub use forward_op::{ForwardGridRef, simulate_nexrad_volume};
 pub use hrrr_runner::*;
 pub use live_sim::{LiveWeatherSimulator, SCENARIO_NAMES};
 pub use meso_compute::*;
+pub use nowcast_flow::{
+    MotionVectorField, NowcastFlowConfig, blend_nowcast_with_wrf_dbz, estimate_storm_motion,
+    generate_5min_nowcast_frames,
+};
+pub use progress::{ParsedProgress, SimPhase, SimProgressTracker};
 pub use radar_da::*;
 pub use tile_plan::{TilePlanReport, plan_arwen_tiles, render_arwen_tiles_toml};
 pub use wrfout_reader::{

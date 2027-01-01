@@ -2,7 +2,22 @@
 //! and multi-thousand-frame VRAM polar sweep ring for RecastScope.
 
 pub mod derived;
+/// # Safety
+///
+/// For [`crate::driver::CudaDriver::launch_kernel`], the function must belong to a live
+/// module in the current context. Each parameter must point to a live value
+/// matching the kernel's argument order, size and alignment. Keep all device
+/// allocations valid and prevent conflicting accesses until the launch completes.
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "CUcontext and CUmodule are opaque CUDA handles passed back to the driver"
+)]
+#[expect(
+    clippy::missing_safety_doc,
+    reason = "the launch_kernel safety contract is documented on the driver module"
+)]
 pub mod driver;
+pub mod flash_da;
 pub mod meso;
 pub mod volume3d;
 pub mod vram_ring;
@@ -21,6 +36,7 @@ use rs_core::{
 use rs_core::lut_for_product;
 
 pub use driver::CudaError;
+pub use flash_da::{FlashDaGpu, FlashDaGpuIncrements, GpuSuperOb};
 pub use vram_ring::{ResidentSweepView, SweepKey, VramRing};
 
 use driver::{
@@ -125,6 +141,7 @@ struct CudaEngineInner {
     volume3d: LazyModule<volume3d::Volume3dGpu>,
     derived: LazyModule<derived::DerivedGpu>,
     meso: LazyModule<meso::MesoGpu>,
+    flash_da: Option<FlashDaGpu>,
 
     ptx_kernel_launches: u64,
     last_render_us: f64,
@@ -143,6 +160,9 @@ impl Drop for CudaEngineInner {
         }
         if let Some(meso) = self.meso.loaded() {
             meso.destroy(&self.driver);
+        }
+        if let Some(mut flash_da) = self.flash_da.take() {
+            flash_da.destroy(&self.driver);
         }
         self.vram_ring.clear(&self.driver);
         let _ = self.driver.mem_free(self.d_out_rgba);
@@ -280,12 +300,10 @@ impl CudaEngineInner {
         &mut self,
         d_src: CUdeviceptr,
         d_dst: CUdeviceptr,
-        num_radials: u32,
-        num_gates: u32,
-        nyquist_mps: f32,
-        scale: f32,
-        offset: f32,
+        sweep: &CompactSweep,
     ) -> Result<(), CudaError> {
+        let (num_radials, num_gates) = (sweep.num_radials, sweep.num_gates);
+        let (nyquist_mps, scale, offset) = (sweep.nyquist_mps, sweep.scale, sweep.offset);
         let gate_bytes = (num_radials as usize).saturating_mul(num_gates as usize);
         let d_tmp = Self::ensure_buf(
             &self.driver,
@@ -398,15 +416,7 @@ impl CudaEngineInner {
             return Err(e);
         }
 
-        if let Err(e) = self.launch_dealias_passes(
-            raw_view.d_gates,
-            d_gates,
-            sweep.num_radials,
-            sweep.num_gates,
-            sweep.nyquist_mps,
-            sweep.scale,
-            sweep.offset,
-        ) {
+        if let Err(e) = self.launch_dealias_passes(raw_view.d_gates, d_gates, sweep) {
             let _ = self.driver.mem_free(d_base);
             return Err(e);
         }
@@ -557,6 +567,7 @@ impl CudaEngine {
                 volume3d: LazyModule(None),
                 derived: LazyModule(None),
                 meso: LazyModule(None),
+                flash_da: None,
                 ptx_kernel_launches: 0,
                 last_render_us: 0.0,
                 last_detect_us: 0.0,
@@ -866,15 +877,7 @@ impl CudaEngine {
             .driver
             .memcpy_htod(d_src, &sweep.gates[..gate_bytes])?;
 
-        if let Err(e) = inner.launch_dealias_passes(
-            d_src,
-            d_dst,
-            sweep.num_radials,
-            sweep.num_gates,
-            sweep.nyquist_mps,
-            sweep.scale,
-            sweep.offset,
-        ) {
+        if let Err(e) = inner.launch_dealias_passes(d_src, d_dst, sweep) {
             inner.last_error = Some(e.to_string());
             return Err(e);
         }
@@ -1277,6 +1280,83 @@ impl CudaEngine {
     }
 }
 
+impl CudaEngine {
+    fn with_flash_da<T>(
+        &self,
+        launches: u64,
+        run: impl FnOnce(&mut FlashDaGpu, &CudaDriver) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        let mut inner = self.inner.lock();
+        let result = inner.bind_ctx().and_then(|()| {
+            let CudaEngineInner {
+                driver, flash_da, ..
+            } = &mut *inner;
+            let gpu = match flash_da {
+                Some(gpu) => gpu,
+                None => flash_da.insert(FlashDaGpu::new(driver)?),
+            };
+            run(gpu, driver)
+        });
+        match &result {
+            Ok(_) => {
+                inner.ptx_kernel_launches = inner.ptx_kernel_launches.saturating_add(launches);
+                inner.last_error = None;
+            }
+            Err(e) => inner.last_error = Some(e.to_string()),
+        }
+        result
+    }
+
+    /// Localize super-observations using horizontal and vertical half-support
+    /// radii measured in grid cells and levels, respectively.
+    pub fn run_flash_da_cressman_3d(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        obs: &[GpuSuperOb],
+        radius_h: f32,
+        radius_z: f32,
+    ) -> Result<FlashDaGpuIncrements, CudaError> {
+        self.with_flash_da(1, |gpu, driver| {
+            gpu.run_cressman_3d(driver, nx, ny, nz, obs, radius_h, radius_z)
+        })
+    }
+
+    /// Damp wind divergence in place using grid spacings in meters.
+    /// Returns elapsed microseconds including transfers, or zero for no iterations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn damp_flash_da_divergence_3d(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx_m: f32,
+        dz_m: f32,
+        u_inc: &mut [f32],
+        v_inc: &mut [f32],
+        w_inc: &mut [f32],
+        jacobi_iters: u32,
+    ) -> Result<f64, CudaError> {
+        // Each sweep launches one kernel, followed by a single gradient update.
+        let launches = u64::from(jacobi_iters) + u64::from(jacobi_iters != 0);
+        self.with_flash_da(launches, |gpu, driver| {
+            gpu.damp_divergence_3d(
+                driver, nx, ny, nz, dx_m, dz_m, u_inc, v_inc, w_inc, jacobi_iters,
+            )
+        })
+    }
+
+    /// Peak FlashDA device buffer usage in MiB. Reading this never loads the module.
+    pub fn flash_da_peak_vram_mb(&self) -> f32 {
+        self.inner
+            .lock()
+            .flash_da
+            .as_ref()
+            .map_or(0.0, FlashDaGpu::peak_vram_mb)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,8 +1415,10 @@ mod tests {
     fn test_init_and_telemetry_rtx3080() {
         let engine = CudaEngine::try_init().expect("CUDA PTX engine must initialize on RTX 3080");
         engine.invalidate_3d();
+        assert_eq!(engine.flash_da_peak_vram_mb(), 0.0);
         {
             let inner = engine.inner.lock();
+            assert!(inner.flash_da.is_none());
             assert!(
                 inner.volume3d.0.is_none() && inner.derived.0.is_none() && inner.meso.0.is_none()
             );
@@ -1358,6 +1440,43 @@ mod tests {
     }
 
     #[test]
+    fn flash_da_engine_reuses_workspace_across_threads() -> Result<(), CudaError> {
+        let engine = CudaEngine::try_init()?;
+        let ob = GpuSuperOb {
+            ix: 0.0,
+            iy: 0.0,
+            iz: 0.0,
+            innov: 3.0,
+            inv_err_var: 1.0,
+            beam_ux: 1.0,
+            beam_uy: 0.0,
+            kind: 1,
+        };
+        let mut out = std::thread::scope(|scope| {
+            scope
+                .spawn(|| engine.run_flash_da_cressman_3d(2, 1, 1, &[ob], 0.5, 1.0))
+                .join()
+                .unwrap()
+        })?;
+        assert_eq!(out.u_inc, [3.0, 0.0]);
+        let peak = engine.flash_da_peak_vram_mb();
+        assert!(peak > 0.0);
+
+        let mut w = [0.0; 2];
+        let mut damp = |iters| {
+            engine.damp_flash_da_divergence_3d(
+                2, 1, 1, 1.0, 1.0, &mut out.u_inc, &mut out.v_inc, &mut w, iters,
+            )
+        };
+        assert_eq!(damp(0)?, 0.0);
+        damp(1)?;
+        assert!((out.u_inc[0] - 2.0).abs() < 1e-6);
+        assert_eq!(engine.flash_da_peak_vram_mb(), peak);
+        assert_eq!(engine.telemetry().ptx_kernel_launches, 3);
+        Ok(())
+    }
+
+    #[test]
     fn test_render_ref_nearest_bilinear_vel_srv() {
         let engine = CudaEngine::try_init().expect("CUDA init");
 
@@ -1368,7 +1487,7 @@ mod tests {
         //   SW (180..270°): 25 dBZ (green)
         //   NW (270..360°): 10 dBZ (cyan)
         let ref_sweep = make_uniform_sweep(Product::Reflectivity, 720, 400, |az, range_m| {
-            if range_m < 10_000.0 || range_m > 90_000.0 {
+            if !(10_000.0..=90_000.0).contains(&range_m) {
                 f32::NAN
             } else if az < 90.0 {
                 60.0
@@ -1383,7 +1502,7 @@ mod tests {
 
         // Build a velocity sweep: uniform +20.0 m/s everywhere in [10..90 km].
         let vel_sweep = make_uniform_sweep(Product::Velocity, 720, 400, |_az, range_m| {
-            if range_m < 10_000.0 || range_m > 90_000.0 {
+            if !(10_000.0..=90_000.0).contains(&range_m) {
                 f32::NAN
             } else {
                 20.0
@@ -1744,7 +1863,7 @@ mod tests {
         // 2,000 sweeps resident simultaneously in RTX 3080 VRAM ≈ 1.65 GB!
         let template_sweep = make_uniform_sweep(Product::Reflectivity, 720, 1200, |az, range_m| {
             let r_km = range_m * 0.001;
-            if r_km < 5.0 || r_km > 280.0 {
+            if !(5.0..=280.0).contains(&r_km) {
                 f32::NAN
             } else {
                 20.0 + 35.0 * (az.to_radians() * 3.0).sin().abs() * (-(r_km - 100.0).powi(2) / 5000.0).exp()
@@ -1845,11 +1964,11 @@ mod tests {
         // 1. Cross-thread invocation verifies `cuCtxSetCurrent` works from arbitrary worker threads.
         let vel_sweep = make_uniform_sweep(Product::Velocity, 720, 400, |az, range_m| {
             let r_km = range_m * 0.001;
-            if r_km < 5.0 || r_km > 90.0 {
+            if !(5.0..=90.0).contains(&r_km) {
                 return f32::NAN;
             }
             // Place a strong couplet right across the 0/360 deg North seam!
-            if (r_km - 40.0).abs() < 4.0 && (az < 3.0 || az > 357.0) {
+            if (r_km - 40.0).abs() < 4.0 && !(3.0..=357.0).contains(&az) {
                 if az < 180.0 { 28.0 } else { -28.0 }
             } else {
                 0.0

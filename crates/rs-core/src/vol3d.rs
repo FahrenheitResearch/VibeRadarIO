@@ -363,6 +363,8 @@ pub enum ArwenLaunchMode {
     WatchWrfoutDir,
     /// Find rotating storms and rerun them in two storm-following nests.
     HuntStorm,
+    /// Initialize a nowcast with FlashDA and optional 4DEnVar refinement.
+    FlashDaNowcast,
 }
 
 impl ArwenLaunchMode {
@@ -373,6 +375,7 @@ impl ArwenLaunchMode {
             Self::RadarDaLetkf => "Radar DA",
             Self::WatchWrfoutDir => "Watch wrfout Dir",
             Self::HuntStorm => "Hunt Storm (300m/100m)",
+            Self::FlashDaNowcast => "FlashDA 7s + 4DEnVar Nowcast",
         }
     }
 }
@@ -389,8 +392,88 @@ pub enum ArwenSimBackend {
     WatchWrfinOutDir,
 }
 
-/// Full configuration for running real ArWen (HRRR 1 km Live, Reanalysis, ArWen Radar DA (LETKF))
-/// + real-time mesoanalysis + 14-tilt radar forward simulation.
+/// Two-stage radar assimilation and nowcasting settings for consumer GPUs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlashDaConfig {
+    pub enabled: bool,
+    /// Refine the Stage 1 FlashDA analysis with Stage 2 4DEnVar.
+    pub enable_4denvar: bool,
+    /// GPU memory budget in GB.
+    pub target_vram_gb: f32,
+    /// Number of compact ensemble perturbations held in host RAM (`4..=24`).
+    #[serde(deserialize_with = "deserialize_ensemble_members")]
+    pub ensemble_members: u32,
+    /// Horizontal Gaspari-Cohn cutoff radius in km.
+    pub localization_h_km: f32,
+    /// Vertical Gaspari-Cohn cutoff radius in km.
+    pub localization_z_km: f32,
+    /// Length of the 4DEnVar assimilation window in minutes.
+    pub da_window_minutes: u32,
+    pub diabatic_cloud_init: bool,
+    pub clear_air_suppression: bool,
+    pub mass_continuity_damping: bool,
+    /// Extrapolate five-minute nowcast frames while WRF integrates.
+    pub instant_5min_nowcast: bool,
+    /// Extrapolation horizon in minutes (60 minutes yields 12 frames).
+    pub nowcast_lead_minutes: u32,
+    /// Maximum number of overlapping NEXRAD sites to select within 250 km.
+    pub max_radar_sites: u32,
+}
+
+fn deserialize_ensemble_members<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let members = u32::deserialize(deserializer)?;
+    if !(4..=24).contains(&members) {
+        return Err(serde::de::Error::custom(
+            "ensemble_members must be in 4..=24",
+        ));
+    }
+    Ok(members)
+}
+
+impl Default for FlashDaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            enable_4denvar: true,
+            target_vram_gb: 8.0,
+            ensemble_members: 10,
+            localization_h_km: 18.0,
+            localization_z_km: 3.5,
+            da_window_minutes: 15,
+            diabatic_cloud_init: true,
+            clear_air_suppression: true,
+            mass_continuity_damping: true,
+            instant_5min_nowcast: true,
+            nowcast_lead_minutes: 60,
+            max_radar_sites: 4,
+        }
+    }
+}
+
+/// Timing, resource use and background/analysis RMS errors for one assimilation cycle.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlashDaTelemetry {
+    pub active: bool,
+    pub stage_label: String,
+    pub cycle_index: u32,
+    pub radar_sites_used: u32,
+    pub superobs_count: usize,
+    pub stage1_ms: f32,
+    pub stage2_4denvar_ms: f32,
+    pub total_da_ms: f32,
+    pub peak_vram_mb: f32,
+    pub bg_refl_rms_dbz: f32,
+    pub an_refl_rms_dbz: f32,
+    pub bg_vel_rms_mps: f32,
+    pub an_vel_rms_mps: f32,
+    pub iterations_4denvar: u32,
+    pub used_cuda: bool,
+}
+
+/// Configuration for ArWen forecasts, reanalysis, radar assimilation and nowcasting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArwenRunConfig {
     pub launch_mode: ArwenLaunchMode,
@@ -442,6 +525,8 @@ pub struct ArwenRunConfig {
     pub rda_mesh_receipt: String,
     #[serde(default)]
     pub rda_obs_dir: String,
+    #[serde(default)]
+    pub flash_da: FlashDaConfig,
 }
 
 fn default_hunt_minutes() -> u32 {
@@ -484,6 +569,7 @@ impl Default for ArwenRunConfig {
             rda_dealias: true,
             rda_mesh_receipt: String::new(),
             rda_obs_dir: String::new(),
+            flash_da: FlashDaConfig::default(),
         }
     }
 }
@@ -562,4 +648,55 @@ pub struct ArwenStatus {
     pub meso_ready: bool,
     pub last_message: String,
     pub bootstrap: ArwenBootstrapStatus,
+    /// Human-readable name of the current run phase.
+    pub phase: String,
+    /// 0 idle, 1 domain, 2 fetch, 3 prep, 4 FlashDA, 5 integrate/stream, 6 done.
+    pub phase_step: u8,
+    /// Overall progress in `0.0..=1.0`, or `None` while indeterminate.
+    pub progress_fraction: Option<f32>,
+    pub expected_frames: usize,
+    pub elapsed_secs: f32,
+    pub eta_secs: Option<f32>,
+    pub current_valid_utc: Option<String>,
+    pub recent_log: Vec<String>,
+    pub da: FlashDaTelemetry,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+
+    #[test]
+    fn flash_da_defaults_to_two_stages_and_an_hour_of_nowcasts() {
+        let config = ArwenRunConfig::default().flash_da;
+        assert!(config.enabled && config.enable_4denvar);
+        assert_eq!(config.target_vram_gb, 8.0);
+        assert_eq!(config.ensemble_members, 10);
+        assert!(config.instant_5min_nowcast);
+        assert_eq!(config.nowcast_lead_minutes, 60);
+        assert_eq!(
+            ArwenLaunchMode::FlashDaNowcast.label(),
+            "FlashDA 7s + 4DEnVar Nowcast"
+        );
+    }
+
+    #[test]
+    fn flash_da_partial_config_checks_ensemble_size_and_defaults_other_fields() {
+        let load = |members: u32| {
+            let fields = [("ensemble_members", members)];
+            FlashDaConfig::deserialize(MapDeserializer::<_, Error>::new(fields.into_iter()))
+        };
+        for ensemble_members in [4, 24] {
+            assert_eq!(
+                load(ensemble_members).unwrap(),
+                FlashDaConfig {
+                    ensemble_members,
+                    ..Default::default()
+                }
+            );
+        }
+        assert!(load(3).is_err());
+        assert!(load(25).is_err());
+    }
 }

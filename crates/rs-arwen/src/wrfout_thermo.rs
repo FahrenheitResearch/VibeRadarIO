@@ -34,6 +34,12 @@ pub struct WrfFullState3D {
     pub p_pa: Vec<f32>,
     pub t_k: Vec<f32>,
     pub qv_kgkg: Vec<f32>,
+    /// Rain mixing ratio (QRAIN), zero-filled when absent.
+    pub qr_kgkg: Vec<f32>,
+    /// Graupel mixing ratio (QGRAUP), zero-filled when absent.
+    pub qg_kgkg: Vec<f32>,
+    /// Hail mixing ratio (QHAIL), zero-filled when absent.
+    pub qh_kgkg: Vec<f32>,
     pub u_mps: Vec<f32>,
     pub v_mps: Vec<f32>,
     pub w_mps: Vec<f32>,
@@ -609,6 +615,13 @@ trait Fields {
         let u_mps = self.wind("U", shape, 2)?;
         let v_mps = self.wind("V", shape, 1)?;
         let w_mps = self.wind("W", shape, 0)?;
+        let refl_dbz = self.optional("REFL_10CM", &shape)?;
+        let derive_z = refl_dbz.is_none();
+        let rain = self.optional("QRAIN", &shape)?;
+        let graupel = self.optional("QGRAUP", &shape)?;
+        let hail = self.optional("QHAIL", &shape)?;
+        let has_hydrometeors = rain.is_some() || graupel.is_some() || hail.is_some();
+        let zeros = || vec![0.0; nz * plane];
         let mut near_surface = |key: &str, volume: &[f32]| -> io::Result<Vec<f32>> {
             Ok(self
                 .optional(key, &surface)?
@@ -637,55 +650,47 @@ trait Fields {
             p_pa,
             t_k,
             qv_kgkg,
+            qr_kgkg: rain.unwrap_or_else(zeros),
+            qg_kgkg: graupel.unwrap_or_else(zeros),
+            qh_kgkg: hail.unwrap_or_else(zeros),
             u_mps,
             v_mps,
             w_mps,
-            refl_dbz: self.optional("REFL_10CM", &shape)?.unwrap_or_default(),
+            refl_dbz: refl_dbz.unwrap_or_else(|| vec![-40.0; nz * plane]),
             zdr_db: None,
             cc: None,
         };
-        self.radar(&mut state, shape)?;
+        if has_hydrometeors {
+            state.derive_radar(derive_z);
+        }
         Ok(state)
     }
+}
 
-    fn radar(&mut self, state: &mut WrfFullState3D, shape: [usize; 3]) -> io::Result<()> {
-        let rain = self.optional("QRAIN", &shape)?;
-        let graupel = self.optional("QGRAUP", &shape)?;
-        let hail = self.optional("QHAIL", &shape)?;
-        let n = state.p_pa.len();
-        let derive_z = state.refl_dbz.is_empty();
-        if derive_z {
-            state.refl_dbz.resize(n, -40.0);
-        }
-        if rain.is_none() && graupel.is_none() && hail.is_none() {
-            return Ok(());
-        }
-
+impl WrfFullState3D {
+    fn derive_radar(&mut self, derive_z: bool) {
         // Fixed intercepts (m^-4), particle densities (kg/m^3) and dry-ice
         // dielectric correction. Compute the three prefactors once per frame.
         const RAIN_N0: f32 = 8.0e6;
         let rain_factor = smith_factor(RAIN_N0, 1000.0, 1.0);
         let graupel_factor = smith_factor(4.0e6, 400.0, 0.224 * 0.4_f32.powi(2));
         let hail_factor = smith_factor(4.0e4, 900.0, 0.224 * 0.9_f32.powi(2));
-        // Each point depends only on its own mixing ratios. Reuse the two
-        // input volumes for the polarimetric outputs on large domains.
-        let mut zdr = rain.unwrap_or_else(|| vec![0.0; n]);
-        let mut cc = graupel.unwrap_or_else(|| vec![0.0; n]);
-        (&mut state.refl_dbz, &mut zdr, &mut cc)
+        let n = self.refl_dbz.len();
+        let mut zdr = vec![0.0; n];
+        let mut cc = vec![1.0; n];
+        (&mut self.refl_dbz, &mut zdr, &mut cc)
             .into_par_iter()
             .enumerate()
             .for_each(|(i, (dbz, zdr, cc))| {
-                let qr = zdr.max(0.0);
-                let qg = cc.max(0.0);
-                let qh = hail.as_ref().map_or(0.0, |q| q[i].max(0.0));
-                *zdr = 0.0;
-                *cc = 1.0;
+                // Clamp only for radar calculations, preserving the original fields.
+                let qr = self.qr_kgkg[i].max(0.0);
+                let qg = self.qg_kgkg[i].max(0.0);
+                let qh = self.qh_kgkg[i].max(0.0);
                 if qr + qg + qh == 0.0 {
                     return;
                 }
                 // WRF mixing ratios are per unit dry-air mass.
-                let rho_d =
-                    state.p_pa[i] / (287.05 * state.t_k[i] * (1.0 + state.qv_kgkg[i] / 0.622));
+                let rho_d = self.p_pa[i] / (287.05 * self.t_k[i] * (1.0 + self.qv_kgkg[i] / 0.622));
                 let zr = rain_factor * (rho_d * qr).powf(1.75);
                 let zg = graupel_factor * (rho_d * qg).powf(1.75);
                 let zh = hail_factor * (rho_d * qh).powf(1.75);
@@ -711,9 +716,8 @@ trait Fields {
                 *zdr = 10.0 * (horizontal / vertical).log10();
                 *cc = (covariance / (horizontal * vertical).sqrt()).clamp(0.0, 1.0);
             });
-        state.zdr_db = Some(zdr);
-        state.cc = Some(cc);
-        Ok(())
+        self.zdr_db = Some(zdr);
+        self.cc = Some(cc);
     }
 }
 
@@ -848,6 +852,18 @@ mod tests {
             fs::write(path, as_hdf(path)).unwrap();
             assert_eq!(wrfout_num_times(path).unwrap(), 3);
             for (i, state) in expected.iter().enumerate() {
+                for (key, field, level) in [
+                    ("QRAIN", &state.qr_kgkg, [0., 0.001, 0., 0., 0.001, -0.001]),
+                    ("QGRAUP", &state.qg_kgkg, [0., 0., 0.001, 0., 0., 0.]),
+                    ("QHAIL", &state.qh_kgkg, [0., 0., 0., 0.001, 0.001, 0.]),
+                ] {
+                    let values = if extras.contains(&key) {
+                        level
+                    } else {
+                        [0.; 6]
+                    };
+                    assert_eq!(field, &values.repeat(state.nz), "{key} at time {i}");
+                }
                 assert_eq!(&read_wrfout_full_state(path, Some(i)).unwrap(), state);
             }
             assert_eq!(read_wrfout_full_state(path, None).unwrap(), expected[2]);

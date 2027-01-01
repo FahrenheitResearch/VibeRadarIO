@@ -9,6 +9,7 @@ mod meso_panel;
 mod modals;
 mod overlays;
 mod rhi_panel;
+mod sim_progress;
 mod state;
 mod theme;
 mod view3d;
@@ -30,6 +31,7 @@ struct RecastScopeApp {
     engine: RadarEngine,
     tile_cache: TileTextureCache,
     last_step_at: Instant,
+    sim_log_expanded: bool,
     commands: Vec<UiCommand>,
 }
 
@@ -47,6 +49,7 @@ impl RecastScopeApp {
             engine,
             tile_cache: TileTextureCache::new(),
             last_step_at: Instant::now(),
+            sim_log_expanded: false,
             commands: Vec::with_capacity(16),
         }
     }
@@ -109,6 +112,36 @@ impl RecastScopeApp {
             self.state.show_right_drawer = !self.state.show_right_drawer;
         }
         if pressed(egui::Key::A) {
+            self.state.arwen_modal_open = true;
+            return;
+        }
+        if self.state.selected_alert_id.is_none()
+            && !self.state.sounding_open
+            && pressed(egui::Key::F)
+        {
+            let cfg = &mut self.state.arwen_config;
+            if cfg.launch_mode != rs_core::ArwenLaunchMode::FlashDaNowcast {
+                // Preserve Studio's per-mode inputs when bypassing its tab buttons.
+                let id = egui::Id::new("arwen_inputs");
+                ctx.data_mut(|data| {
+                    data.insert_temp(id.with("forecast_dx"), cfg.dx_m);
+                    data.insert_temp(
+                        id.with(cfg.launch_mode.label()),
+                        (
+                            cfg.site_id.clone(),
+                            cfg.init_source,
+                            cfg.reanalysis_cycle_utc.clone(),
+                        ),
+                    );
+                    if cfg.launch_mode == rs_core::ArwenLaunchMode::WatchWrfoutDir {
+                        std::mem::swap(
+                            &mut cfg.arwen_python_or_dir,
+                            data.get_temp_mut_or_default(id.with("path")),
+                        );
+                    }
+                });
+                cfg.launch_mode = rs_core::ArwenLaunchMode::FlashDaNowcast;
+            }
             self.state.arwen_modal_open = true;
             return;
         }
@@ -254,6 +287,18 @@ impl eframe::App for RecastScopeApp {
                 mping: &self.engine.mping_manager,
             };
             draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
+            let progress = sim_progress::SimProgressView::from((
+                &self.engine.arwen_status,
+                self.state.arwen_config.duration_hours,
+            ));
+            let action =
+                sim_progress::draw_sim_progress_strip(ui, &progress, &mut self.sim_log_expanded);
+            if action.open_studio {
+                self.state.arwen_modal_open = true;
+            }
+            if action.stop_sim {
+                self.commands.push(UiCommand::StopArwenSim);
+            }
             let timeline = self.engine.timeline(&self.state);
             self.state.current_frame_idx = self
                 .state
@@ -288,6 +333,14 @@ impl eframe::App for RecastScopeApp {
             draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
             let focused = self.engine.focused_frame(&self.state);
             cctx.frame = focused.as_deref();
+            if self.state.show_right_drawer {
+                ctx.data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new("flash_da_telemetry"),
+                        self.engine.arwen_status.da.clone(),
+                    );
+                });
+            }
             draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
             self.engine.basemap_style = style;
         }
@@ -501,6 +554,9 @@ impl eframe::App for RecastScopeApp {
         }
 
         // Keep UI smooth while tiles or frames are streaming in.
+        if self.engine.arwen_status.running {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.state.loading_progress.is_some()
             || self.engine.tile_manager.pending_count() > 0
             || self.engine.vector_tile_manager.pending_count() > 0
@@ -564,6 +620,7 @@ mod tests {
             state,
             tile_cache: TileTextureCache::new(),
             last_step_at: Instant::now(),
+            sim_log_expanded: false,
             commands: Vec::new(),
         };
         let mut frame = eframe::Frame::_new_kittest();
@@ -641,5 +698,19 @@ mod tests {
             assert_eq!(app.state.active_pane, pane);
             assert_eq!(app.state.status_banner, "No WRF sounding for this scan");
         }
+        app.state.arwen_config.launch_mode = rs_core::ArwenLaunchMode::WatchWrfoutDir;
+        app.state.arwen_config.arwen_python_or_dir = "watched directory".into();
+        app.state.archive_modal.open = true;
+        tick(&mut app, vec![key(Key::F, true), key(Key::F, false)]);
+        assert!(!app.state.arwen_modal_open);
+        app.state.archive_modal.open = false;
+        tick(&mut app, vec![]);
+        tick(&mut app, vec![key(Key::F, true), key(Key::F, false)]);
+        assert!(app.state.arwen_modal_open);
+        assert!(app.state.arwen_config.arwen_python_or_dir.is_empty());
+        assert_eq!(
+            app.state.arwen_config.launch_mode,
+            rs_core::ArwenLaunchMode::FlashDaNowcast
+        );
     }
 }

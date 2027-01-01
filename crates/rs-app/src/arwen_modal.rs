@@ -1,18 +1,19 @@
 //! ArWen configuration and live telemetry. The caller owns the simulation and handles actions.
 
 use egui::{
-    Align, Button, Color32, ComboBox, DragValue, Frame, Id, Label, Layout, Modal, ProgressBar,
-    RichText, ScrollArea, Slider, Stroke, TextEdit, Ui, vec2,
+    Align, Button, Color32, ComboBox, CornerRadius, DragValue, Frame, Id, Label, Layout, Modal,
+    ProgressBar, RichText, ScrollArea, Slider, Stroke, TextEdit, Ui, vec2,
 };
 use rs_core::{
     ArwenBootstrapStatus, ArwenInitSource, ArwenLaunchMode, ArwenPhysicsSuite, ArwenRunConfig,
     ArwenSimBackend, ArwenStatus, ArwenTileConfig, ArwenTileMode, ArwenTileStore,
-    ArwenTileWriteMode,
+    ArwenTileWriteMode, FlashDaConfig,
 };
 
 use crate::theme::{
-    ACCENT_CYAN, ACCENT_WARN_FFW, ACCENT_WARN_SMW, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_PANEL,
-    BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame, pill_badge, section_header,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_SMW, ACCENT_WARN_TOR, BG_ACTIVE,
+    BG_CANVAS, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame,
+    draw_bevel_rect, mono_readout, pill_badge, section_header,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +34,10 @@ pub enum ArwenStudioAction {
 
 const ACTION_HEIGHT: f32 = 36.0;
 const FULL_SETUP: &str = "One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)";
-const DA_MISSING: &str = "WOOF-RDA 4D-Var (woof-rda) is not installed on this machine. Use HRRR 1 km or Hunt 300m/100m for consumer NVIDIA GPUs.";
+const FLASH_DA: &str = "FlashDA 7s + 4DEnVar";
+const FLASH_GPU: &str = "Built-in FlashDA + 4DEnVar targets < 7s on 8–10 GB consumer NVIDIA GPUs, including the RTX 3080.";
+const DA_MISSING: &str =
+    "WOOF-RDA 4D-Var is not installed. Choose built-in FlashDA for radar assimilation.";
 
 /// Edit the run configuration in place and return the requested host operation, if any.
 pub fn draw_arwen_studio_modal_v2(
@@ -49,9 +53,8 @@ pub fn draw_arwen_studio_modal_v2(
 
     let frame = Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(1.2, BORDER_SUBTLE))
-        .corner_radius(10)
-        .inner_margin(12);
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(8);
     let size = (ctx.content_rect().size().min(vec2(740.0, 860.0)) - frame.total_margin().sum())
         .max(egui::Vec2::ZERO);
     let mut action = None;
@@ -64,7 +67,10 @@ pub fn draw_arwen_studio_modal_v2(
             let header_size = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(header_size, Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(Button::new(RichText::new("×").color(TEXT_MUTED)).corner_radius(5))
+                    .add(
+                        Button::new(mono_readout("×", TEXT_MUTED))
+                            .corner_radius(CornerRadius::same(1)),
+                    )
                     .on_hover_text("Close (Esc)")
                     .clicked()
                 {
@@ -74,7 +80,14 @@ pub fn draw_arwen_studio_modal_v2(
                     ui.label(RichText::new("Esc").small().monospace().color(TEXT_MUTED));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(Label::new(RichText::new("ArWen Studio").heading().strong()).truncate());
+                    ui.add(
+                        Label::new(
+                            mono_readout("ArWen Studio", TEXT_PRIMARY)
+                                .size(16.0)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
                 });
             });
 
@@ -87,6 +100,7 @@ pub fn draw_arwen_studio_modal_v2(
                 .max_height((ui.available_height() - footer_height).max(0.0))
                 .show(ui, |ui| {
                     ui.set_width((ui.available_width() - 6.0).max(600.0));
+                    telemetry_card(ui, status);
                     action = runtime_card(ui, status);
                     mode_cards(ui, cfg);
                     mode_controls(ui, cfg, status);
@@ -99,25 +113,50 @@ pub fn draw_arwen_studio_modal_v2(
                 action = Some(command);
             }
         });
+    draw_bevel_rect(
+        &ctx.layer_painter(modal.response.layer_id),
+        modal.response.rect,
+        Color32::TRANSPARENT,
+        false,
+    );
     if modal.should_close() {
         *open = false;
     }
     action
 }
 
+fn studio_card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let card = card_frame().stroke(Stroke::NONE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        contents(ui)
+    });
+    draw_bevel_rect(
+        ui.painter(),
+        card.response.rect,
+        Color32::TRANSPARENT,
+        false,
+    );
+    card.inner
+}
+
 fn choice(label: &str, selected: bool) -> Button<'_> {
-    Button::new(RichText::new(label).size(11.5).strong().color(if selected {
-        ACCENT_CYAN
+    let color = if selected {
+        ACCENT_PHOSPHOR
     } else {
         TEXT_PRIMARY
-    }))
-    .selected(selected)
-    .fill(if selected { BG_ACTIVE } else { BG_SURFACE })
-    .stroke(Stroke::new(
-        1.0,
-        if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
-    ))
-    .corner_radius(6)
+    };
+    Button::new(mono_readout(label, color).size(11.5).strong())
+        .selected(selected)
+        .fill(if selected { BG_ACTIVE } else { BG_SURFACE })
+        .stroke(Stroke::new(
+            1.0,
+            if selected {
+                ACCENT_PHOSPHOR
+            } else {
+                BORDER_SUBTLE
+            },
+        ))
+        .corner_radius(CornerRadius::same(1))
 }
 
 fn cuda_package(health: &ArwenBootstrapStatus) -> u32 {
@@ -135,8 +174,7 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
     let health = &status.bootstrap;
     let mut action = None;
     section_header(ui, "ArWen 3.1.5 Runtime Health");
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    studio_card(ui, |ui| {
         if health.probing {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -158,7 +196,11 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
         ui.horizontal_wrapped(|ui| {
             for (name, ok, detail) in [
                 ("Python", health.python_ok, health.python_info.as_str()),
-                (version.as_str(), health.gpuwm_ok && !upgrade, health.gpuwm_info.as_str()),
+                (
+                    version.as_str(),
+                    health.gpuwm_ok && !upgrade,
+                    health.gpuwm_info.as_str(),
+                ),
                 (cuda.as_str(), health.cupy_ok, ""),
                 (
                     "Bridges & Tables",
@@ -167,7 +209,7 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
                 ),
                 ("WPS_GEOG", health.geog_ok, health.geog_path.as_str()),
             ] {
-                let color = if ok { ACCENT_WARN_FFW } else { ACCENT_WARN_SMW };
+                let color = if ok { ACCENT_PHOSPHOR } else { ACCENT_WARN_SMW };
                 let pill = ui.scope(|ui| pill_badge(ui, name, BG_CANVAS, color));
                 if !detail.is_empty() {
                     pill.response.on_hover_text(detail);
@@ -215,10 +257,16 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
                 .on_hover_text(health.install_log.join("\n"));
         }
         if health.ready_for_real_runs() {
-            pill_badge(ui, "Ready · HRRR / Reanalysis / Hunt", BG_CANVAS, ACCENT_WARN_FFW);
+            pill_badge(
+                ui,
+                "READY · HRRR / FlashDA / Reanalysis / Hunt",
+                BG_CANVAS,
+                ACCENT_PHOSPHOR,
+            );
         } else {
             let button = Button::new(RichText::new(FULL_SETUP).strong().color(BG_CANVAS))
-                .fill(ACCENT_WARN_FFW).min_size(vec2(ui.available_width(), 32.0));
+                .fill(ACCENT_PHOSPHOR)
+                .min_size(vec2(ui.available_width(), 32.0));
             if ui.add_enabled(!status.running, button)
                 .on_hover_text("Create a private Python environment, install gpuwm and CuPy, stage bridges and tables, then fetch WRF geography.")
                 .clicked() {
@@ -226,24 +274,46 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
             }
         }
         ui.horizontal_wrapped(|ui| {
-            let install = if upgrade { "Upgrade to ArWen 3.1.5" } else { "Install ArWen 3.1.5" };
+            let install = if upgrade {
+                "Upgrade to ArWen 3.1.5"
+            } else {
+                "Install ArWen 3.1.5"
+            };
             if (!health.ready_for_real_runs() || upgrade)
-                && ui.add_enabled(!status.running, Button::new(install))
-                    .on_hover_text(format!("Managed venv · gpuwm[all-cu{}]==3.1.5 + setup", cuda_package(health)))
-                    .clicked() {
+                && ui
+                    .add_enabled(!status.running, Button::new(install))
+                    .on_hover_text(format!(
+                        "Managed venv · gpuwm[all-cu{}]==3.1.5 + setup",
+                        cuda_package(health)
+                    ))
+                    .clicked()
+            {
                 action = Some(InstallArwenGpuwm);
             }
             let available = health.gpuwm_ok || !health.gpuwm_version.is_empty();
-            if ui.add_enabled(available && !status.running, Button::new("Run gpuwm setup"))
-                .on_hover_text("Stage bridges and Thompson, P3 and Noah tables").clicked() {
+            if ui
+                .add_enabled(available && !status.running, Button::new("Run gpuwm setup"))
+                .on_hover_text("Stage bridges and Thompson, P3 and Noah tables")
+                .clicked()
+            {
                 action = Some(RunArwenSetup);
             }
-            if ui.add_enabled(available && !status.running, Button::new("Download WRF Geog"))
-                .on_hover_text("gpuwm fetch-geog --datasets wrf").clicked() {
+            if ui
+                .add_enabled(
+                    available && !status.running,
+                    Button::new("Download WRF Geog"),
+                )
+                .on_hover_text("gpuwm fetch-geog --datasets wrf")
+                .clicked()
+            {
                 action = Some(DownloadWpsGeog);
             }
             if !health.recommended_pip_cmd.is_empty()
-                && ui.small_button("Copy pip command").on_hover_text(&health.recommended_pip_cmd).clicked() {
+                && ui
+                    .small_button("Copy pip command")
+                    .on_hover_text(&health.recommended_pip_cmd)
+                    .clicked()
+            {
                 ui.ctx().copy_text(health.recommended_pip_cmd.clone());
             }
         });
@@ -264,6 +334,13 @@ fn select_mode(ui: &Ui, cfg: &mut ArwenRunConfig, mode: ArwenLaunchMode) {
     }
     let id = Id::new("arwen_inputs");
     ui.data_mut(|data| {
+        // The nowcast worker fixes its HRRR grid at 1 km. Restore the forecast
+        // spacing when leaving this tab, including sub-km configurations.
+        if mode == FlashDaNowcast {
+            data.insert_temp(id.with("forecast_dx"), cfg.dx_m);
+        } else if cfg.launch_mode == FlashDaNowcast {
+            cfg.dx_m = data.get_temp(id.with("forecast_dx")).unwrap_or(cfg.dx_m);
+        }
         if (mode == WatchWrfoutDir) != (cfg.launch_mode == WatchWrfoutDir) {
             std::mem::swap(
                 &mut cfg.arwen_python_or_dir,
@@ -294,24 +371,35 @@ fn select_mode(ui: &Ui, cfg: &mut ArwenRunConfig, mode: ArwenLaunchMode) {
 fn mode_cards(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     use ArwenLaunchMode::*;
     section_header(ui, "LAUNCH MODE");
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0;
-        for (mode, label) in [
+    let width = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+    for row in [
+        [
             (Hrrr1kmLive, "HRRR 1 km"),
-            (HuntStorm, "Hunt 300m/100m"),
+            (FlashDaNowcast, FLASH_DA),
             (ReanalysisHistorical, "Reanalysis"),
+        ],
+        [
+            (HuntStorm, "Hunt 300m/100m"),
             (RadarDaLetkf, "Radar DA"),
             (WatchWrfoutDir, "Watch Dir"),
-        ] {
-            if ui
-                .add_sized([width, 32.0], choice(label, cfg.launch_mode == mode))
-                .on_hover_text(mode.label())
-                .clicked()
-            {
-                select_mode(ui, cfg, mode);
+        ],
+    ] {
+        ui.horizontal(|ui| {
+            for (mode, label) in row {
+                if ui
+                    .add_sized([width, 24.0], choice(label, cfg.launch_mode == mode))
+                    .on_hover_text(if mode == FlashDaNowcast {
+                        FLASH_GPU
+                    } else {
+                        mode.label()
+                    })
+                    .clicked()
+                {
+                    select_mode(ui, cfg, mode);
+                }
             }
-        }
-    });
+        });
+    }
     cfg.backend = if cfg.launch_mode == WatchWrfoutDir {
         ArwenSimBackend::WatchWrfinOutDir
     } else {
@@ -344,7 +432,7 @@ fn site_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (text, color) = if status.meso_ready {
-                ("Real-time mesoanalysis · Ready", ACCENT_WARN_FFW)
+                ("Real-time mesoanalysis · READY", ACCENT_PHOSPHOR)
             } else if status.running {
                 ("Real-time mesoanalysis · Waiting", ACCENT_WARN_SMW)
             } else {
@@ -357,9 +445,23 @@ fn site_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
 
 fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
     use ArwenLaunchMode::*;
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    studio_card(ui, |ui| {
         match cfg.launch_mode {
+            FlashDaNowcast => {
+                cfg.init_source = ArwenInitSource::Hrrr;
+                cfg.dx_m = 1000;
+                if cfg.reanalysis_cycle_utc != "latest" {
+                    cfg.reanalysis_cycle_utc = "latest".into();
+                }
+                if status.bootstrap.ready_for_real_runs() {
+                    ui.label(mono_readout(
+                        "LIVE   HRRR 1 km   /   Latest cycle",
+                        ACCENT_PHOSPHOR,
+                    ));
+                } else {
+                    ui.label("Standalone nowcast uses the latest loaded radar reflectivity scan. Set up ArWen to add the HRRR 1 km forecast.");
+                }
+            }
             Hrrr1kmLive => {
                 use ArwenInitSource::{Hrrr, HrrrPrs};
                 if !matches!(cfg.init_source, Hrrr | HrrrPrs) {
@@ -396,10 +498,44 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
             }
         }
         site_controls(ui, cfg, status);
+        // The core defaults to enabled for nowcasts. Forecasts opt in independently
+        // so visiting the dedicated tab never enables DA on an archived run.
+        let enabled = match cfg.launch_mode {
+            FlashDaNowcast => true,
+            Hrrr1kmLive | ReanalysisHistorical => {
+                let id = Id::new(("arwen_flash_da", cfg.launch_mode.label()));
+                let mut enabled = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+                if ui
+                    .checkbox(&mut enabled, "Enable FlashDA + 4DEnVar")
+                    .changed()
+                {
+                    ui.data_mut(|data| data.insert_temp(id, enabled));
+                }
+                enabled
+            }
+            HuntStorm | RadarDaLetkf | WatchWrfoutDir => false,
+        };
+        // Instant extrapolation is also read independently by the run worker.
+        // Keep the user's preference while preventing it on opted-out runs.
+        if enabled != cfg.flash_da.enabled {
+            let id = Id::new("arwen_instant_nowcast");
+            if enabled {
+                cfg.flash_da.instant_5min_nowcast =
+                    ui.data(|data| data.get_temp(id).unwrap_or(true));
+            } else {
+                ui.data_mut(|data| data.insert_temp(id, cfg.flash_da.instant_5min_nowcast));
+                cfg.flash_da.instant_5min_nowcast = false;
+            }
+            cfg.flash_da.enabled = enabled;
+        }
+        if enabled {
+            flash_da_controls(ui, &mut cfg.flash_da);
+        }
         if matches!(
             cfg.launch_mode,
             Hrrr1kmLive | HuntStorm | ReanalysisHistorical
-        ) {
+        ) || (cfg.launch_mode == FlashDaNowcast && status.bootstrap.ready_for_real_runs())
+        {
             forecast_controls(ui, cfg);
         }
         if cfg.launch_mode != WatchWrfoutDir {
@@ -548,9 +684,11 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                 .step_by(1.0)
                 .suffix(" min"),
         );
-        ui.label("Grid spacing");
-        for (dx, label) in [(3000, "3 km"), (1000, "1 km"), (500, "500 m")] {
-            ui.selectable_value(&mut cfg.dx_m, dx, label);
+        if cfg.launch_mode != ArwenLaunchMode::FlashDaNowcast {
+            ui.label("Grid spacing");
+            for (dx, label) in [(3000, "3 km"), (1000, "1 km"), (500, "500 m")] {
+                ui.selectable_value(&mut cfg.dx_m, dx, label);
+            }
         }
     });
     let hunt = cfg.launch_mode == ArwenLaunchMode::HuntStorm;
@@ -598,14 +736,14 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                 .range(1..=u32::MAX),
         );
         let extent_km = |cells: u32| f64::from(cells) * f64::from(cfg.dx_m) / 1000.0;
-        ui.colored_label(
-            ACCENT_CYAN,
+        ui.label(mono_readout(
             format!(
                 "{} × {} km",
                 extent_km(cfg.domain_nx),
                 extent_km(cfg.domain_ny)
             ),
-        );
+            ACCENT_CYAN,
+        ));
         ui.separator();
         for km in [300, 600, 800, 1000] {
             let edge = (km * 1000 / cfg.dx_m.max(1)).max(64);
@@ -618,11 +756,77 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     });
 }
 
+fn flash_da_controls(ui: &mut Ui, da: &mut FlashDaConfig) {
+    ui.separator();
+    ui.label(mono_readout(FLASH_GPU, ACCENT_PHOSPHOR).size(11.0));
+    ui.columns(2, |cols| {
+        cols[0].checkbox(&mut da.enable_4denvar, "Stage 2 4DEnVar Refinement");
+        cols[0].checkbox(
+            &mut da.diabatic_cloud_init,
+            "Diabatic Cloud/Hydrometeor Init",
+        );
+        cols[0].checkbox(&mut da.clear_air_suppression, "Clear-Air Suppression");
+        cols[1].checkbox(
+            &mut da.mass_continuity_damping,
+            "3D Anelastic Mass-Continuity Damper",
+        );
+        if cols[1]
+            .checkbox(&mut da.instant_5min_nowcast, "Instant 5-min Nowcast (+60m)")
+            .on_hover_text("Adds 5-minute frames to Live and Reanalysis runs. The dedicated FlashDA mode always generates a nowcast from loaded reflectivity.")
+            .changed()
+            && da.instant_5min_nowcast
+        {
+            da.nowcast_lead_minutes = 60;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().slider_width = 72.0;
+        ui.add(Slider::new(&mut da.ensemble_members, 4..=24).text("Ensemble K"));
+        ui.separator();
+        ui.add(
+            Slider::new(&mut da.localization_h_km, 6.0..=40.0)
+                .step_by(1.0)
+                .suffix(" km")
+                .text("H-Loc"),
+        );
+        ui.separator();
+        ui.add(Slider::new(&mut da.max_radar_sites, 1..=4).text("Max Radars"));
+    });
+    ui.horizontal(|ui| {
+        ui.label("VRAM Target");
+        for gb in [8, 10, 16, 24] {
+            if ui
+                .add(choice(&format!("{gb} GB"), da.target_vram_gb == gb as f32))
+                .clicked()
+            {
+                da.target_vram_gb = gb as f32;
+            }
+        }
+    });
+    ui.separator();
+}
+
 fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, health: &ArwenBootstrapStatus) {
     use ArwenInitSource::{Gfs, Hrrr, Rrfs};
-    ui.label("WOOF-RDA is a separate proprietary 4D-Var package for gpuwm-hex. Its woof-rda CLI targets GPUs with 32–96 GB of VRAM.");
+    ui.label(mono_readout("WOOF-RDA 4D-Var", ACCENT_PHOSPHOR).strong());
+    ui.label("The optional woof-rda CLI can use 8–10 GB or larger consumer GPUs for tiled or compact runs.");
+    ui.label(FLASH_GPU);
+    if ui
+        .add(
+            Button::new(mono_readout(
+                format!("Switch to {FLASH_DA}"),
+                ACCENT_PHOSPHOR,
+            ))
+            .stroke(Stroke::new(1.0, ACCENT_PHOSPHOR))
+            .corner_radius(CornerRadius::same(1)),
+        )
+        .clicked()
+    {
+        select_mode(ui, cfg, ArwenLaunchMode::FlashDaNowcast);
+        return;
+    }
     if health.woof_rda_detected {
-        ui.colored_label(ACCENT_WARN_FFW, &health.woof_rda_info);
+        ui.label(mono_readout(&health.woof_rda_info, ACCENT_PHOSPHOR));
         if !matches!(cfg.init_source, Hrrr | Rrfs) {
             cfg.init_source = Hrrr;
         }
@@ -664,7 +868,10 @@ fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, health: &ArwenBootstrapSt
         }
         return;
     };
-    ui.colored_label(ACCENT_WARN_FFW, format!("Checkout LETKF · {path}"));
+    ui.label(mono_readout(
+        format!("Checkout LETKF · {path}"),
+        ACCENT_PHOSPHOR,
+    ));
     if !matches!(cfg.init_source, Hrrr | Gfs) {
         cfg.init_source = Hrrr;
     }
@@ -732,70 +939,63 @@ fn tile_controls(
     gpu_vram_gb: f32,
 ) -> bool {
     section_header(ui, "TILE STREAMING");
-    card_frame()
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let tiles = &mut cfg.tiles;
-            let copy = ui
-                .horizontal(|ui| {
-                    for (mode, label) in [
-                        (ArwenTileMode::Auto, "Auto (Default)"),
-                        (ArwenTileMode::On, "Force On"),
-                        (ArwenTileMode::Off, "Off"),
-                    ] {
-                        if ui.add(choice(label, tiles.mode == mode)).clicked() {
-                            tiles.mode = mode;
-                        }
+    studio_card(ui, |ui| {
+        let tiles = &mut cfg.tiles;
+        let copy = ui
+            .horizontal(|ui| {
+                for (mode, label) in [
+                    (ArwenTileMode::Auto, "Auto (Default)"),
+                    (ArwenTileMode::On, "Force On"),
+                    (ArwenTileMode::Off, "Off"),
+                ] {
+                    if ui.add(choice(label, tiles.mode == mode)).clicked() {
+                        tiles.mode = mode;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.button("Copy [tiles] TOML")
-                            .on_hover_ui(|ui| {
-                                ui.monospace(tiles_toml(tiles));
-                            })
-                            .clicked()
-                    })
-                    .inner
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.button("Copy [tiles] TOML")
+                        .on_hover_ui(|ui| {
+                            ui.monospace(tiles_toml(tiles));
+                        })
+                        .clicked()
                 })
-                .inner;
-            if tiles.mode == ArwenTileMode::Auto {
-                ui.label("Auto streams tiles when the full domain exceeds available VRAM.");
-                ui.small("gpuwm domain --tiles auto budgets VRAM per tile, so 600+ km domains keep their full size.");
-            }
-            ui.add_enabled_ui(tiles.mode == ArwenTileMode::On, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Tile size");
-                    for edge in [128, 256, 512] {
-                        let selected = tiles.tile_nx == edge && tiles.tile_ny == edge;
-                        if ui.selectable_label(selected, format!("{edge}²")).clicked() {
-                            tiles.tile_nx = edge;
-                            tiles.tile_ny = edge;
-                        }
-                    }
-                    let mut double = tiles.nbuffers == 2;
-                    if ui.checkbox(&mut double, "Double-Buffer").changed() {
-                        tiles.nbuffers = if double { 2 } else { 1 };
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Store");
-                    ui.selectable_value(&mut tiles.store, ArwenTileStore::Host, "Host Pinned RAM");
-                    ui.selectable_value(&mut tiles.store, ArwenTileStore::Device, "Device VRAM");
-                    ui.separator();
-                    ui.label("Write mode");
-                    ui.selectable_value(&mut tiles.write_mode, ArwenTileWriteMode::Ring, "Ring");
-                    ui.selectable_value(
-                        &mut tiles.write_mode,
-                        ArwenTileWriteMode::Shadow,
-                        "Shadow",
-                    );
-                });
+                .inner
             })
-            .response
-            .on_disabled_hover_text("Choose Force On to set manual tile options.");
-            vram_readout(ui, cfg, status, gpu_vram_gb);
-            copy
+            .inner;
+        if tiles.mode == ArwenTileMode::Auto {
+            ui.label("Auto streams tiles when the full domain exceeds available VRAM.");
+            ui.small("gpuwm domain --tiles auto budgets VRAM per tile, so 600+ km domains keep their full size.");
+        }
+        ui.add_enabled_ui(tiles.mode == ArwenTileMode::On, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Tile size");
+                for edge in [128, 256, 512] {
+                    let selected = tiles.tile_nx == edge && tiles.tile_ny == edge;
+                    if ui.selectable_label(selected, format!("{edge}²")).clicked() {
+                        tiles.tile_nx = edge;
+                        tiles.tile_ny = edge;
+                    }
+                }
+                let mut double = tiles.nbuffers == 2;
+                if ui.checkbox(&mut double, "Double-Buffer").changed() {
+                    tiles.nbuffers = if double { 2 } else { 1 };
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Store");
+                ui.selectable_value(&mut tiles.store, ArwenTileStore::Host, "Host Pinned RAM");
+                ui.selectable_value(&mut tiles.store, ArwenTileStore::Device, "Device VRAM");
+                ui.separator();
+                ui.label("Write mode");
+                ui.selectable_value(&mut tiles.write_mode, ArwenTileWriteMode::Ring, "Ring");
+                ui.selectable_value(&mut tiles.write_mode, ArwenTileWriteMode::Shadow, "Shadow");
+            });
         })
-        .inner
+        .response
+        .on_disabled_hover_text("Choose Force On to set manual tile options.");
+        vram_readout(ui, cfg, status, gpu_vram_gb);
+        copy
+    })
 }
 
 fn resident_gb(nx: u32, ny: u32) -> f32 {
@@ -808,7 +1008,7 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
     let live = status.running && cfg.backend == ArwenSimBackend::ExternalArwenGpuwm;
     let (label, color) = if live {
         if status.tile_streaming_active {
-            ("Tile streaming active", ACCENT_CYAN)
+            ("Tile streaming active", ACCENT_PHOSPHOR)
         } else {
             ("Tile streaming inactive", TEXT_MUTED)
         }
@@ -817,7 +1017,7 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
     } else if !known {
         ("GPU VRAM unknown", TEXT_MUTED)
     } else if resident <= available {
-        ("Fits Resident", ACCENT_WARN_FFW)
+        ("Fits Resident", ACCENT_PHOSPHOR)
     } else if cfg.tiles.mode == ArwenTileMode::Auto {
         ("Auto · Will stream tiles", ACCENT_CYAN)
     } else {
@@ -831,6 +1031,7 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
         };
         ui.label(
             RichText::new(format!("Resident ~{resident:.2} GB · GPU {budget}"))
+                .monospace()
                 .small()
                 .color(TEXT_MUTED),
         );
@@ -845,9 +1046,9 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
             "Estimate for 49 levels. Actual memory use depends on the tile plan, physics and GPU.",
         );
         if live && status.estimated_vram_gb > 0.0 {
-            ui.label(format!(
-                "Live ArWen estimate: {:.2} GB",
-                status.estimated_vram_gb
+            ui.label(mono_readout(
+                format!("Live ArWen estimate {:.2} GB", status.estimated_vram_gb),
+                ACCENT_PHOSPHOR,
             ));
         }
     });
@@ -855,8 +1056,7 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
 
 fn export_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, files: usize) {
     section_header(ui, "RADAR EXPORT");
-    card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+    studio_card(ui, |ui| {
         ui.checkbox(
             &mut cfg.export_radar_files,
             "Export radar volumes (.nc CfRadial + .vrio)",
@@ -885,6 +1085,10 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     use ArwenLaunchMode::*;
     if rs_ingest::find_site(&cfg.site_id).is_none() {
         return Some("Choose a radar site from the catalog.");
+    }
+    // FlashDA can run directly on a loaded reflectivity scan without gpuwm.
+    if cfg.launch_mode == FlashDaNowcast {
+        return None;
     }
     if cfg.launch_mode == WatchWrfoutDir {
         return cfg
@@ -948,6 +1152,81 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     None
 }
 
+fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
+    let da = &status.da;
+    let has_da = *da != rs_core::FlashDaTelemetry::default();
+    if !status.running
+        && status.phase.is_empty()
+        && status.elapsed_secs == 0.0
+        && status.eta_secs.is_none()
+        && !has_da
+        && status.recent_log.is_empty()
+    {
+        return;
+    }
+    section_header(ui, "RUN TELEMETRY");
+    studio_card(ui, |ui| {
+        let phase = if status.phase.is_empty() {
+            &status.stage
+        } else {
+            &status.phase
+        };
+        let eta = status
+            .eta_secs
+            .map_or_else(|| "--".into(), |s| format!("{s:.1} s"));
+        ui.horizontal(|ui| {
+            pill_badge(ui, "SIM", BG_CANVAS, ACCENT_AMBER);
+            if status.running {
+                pill_badge(ui, "LIVE TELEMETRY", BG_CANVAS, ACCENT_PHOSPHOR);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(mono_readout(
+                    format!("Elapsed {:.1} s   ETA {eta}", status.elapsed_secs),
+                    ACCENT_AMBER,
+                ));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(mono_readout(phase, TEXT_PRIMARY)).truncate())
+                        .on_hover_text(phase);
+                });
+            });
+        });
+        if has_da {
+            if !da.stage_label.is_empty() {
+                ui.add(Label::new(mono_readout(&da.stage_label, ACCENT_PHOSPHOR)).truncate())
+                    .on_hover_text(&da.stage_label);
+            }
+            ui.label(mono_readout(
+                format!(
+                    "DA  BG -> ANALYSIS    dBZ RMS {:.2} -> {:.2}    VR RMS {:.2} -> {:.2} m/s",
+                    da.bg_refl_rms_dbz, da.an_refl_rms_dbz, da.bg_vel_rms_mps, da.an_vel_rms_mps
+                ),
+                ACCENT_PHOSPHOR,
+            ));
+            ui.label(mono_readout(
+                format!(
+                    "Stage 1 {:.1} ms    Stage 2 4DEnVar {:.1} ms    Peak VRAM {:.0} MB",
+                    da.stage1_ms, da.stage2_4denvar_ms, da.peak_vram_mb
+                ),
+                ACCENT_PHOSPHOR,
+            ));
+        }
+        if !status.recent_log.is_empty() {
+            let log = Frame::new()
+                .fill(BG_CANVAS)
+                .corner_radius(CornerRadius::same(1))
+                .inner_margin(4)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for line in status.recent_log.iter().rev().take(6).rev() {
+                        ui.add(Label::new(mono_readout(line, TEXT_MUTED).size(11.0)).truncate())
+                            .on_hover_text(line);
+                    }
+                });
+            draw_bevel_rect(ui.painter(), log.response.rect, Color32::TRANSPARENT, true);
+        }
+    });
+}
+
 fn action_row(
     ui: &mut Ui,
     cfg: &ArwenRunConfig,
@@ -966,15 +1245,16 @@ fn action_row(
         } else {
             let label = match cfg.launch_mode {
                 ArwenLaunchMode::Hrrr1kmLive => "Launch Live HRRR",
+                ArwenLaunchMode::FlashDaNowcast => "Launch FlashDA Nowcast",
                 ArwenLaunchMode::HuntStorm => "Launch Hunt",
                 ArwenLaunchMode::ReanalysisHistorical => "Launch Reanalysis",
                 ArwenLaunchMode::RadarDaLetkf => "Launch ArWen Radar DA",
                 ArwenLaunchMode::WatchWrfoutDir => "Watch Directory",
             };
-            (label, ACCENT_WARN_FFW, StartSim)
+            (label, ACCENT_PHOSPHOR, StartSim)
         };
         let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-        let primary = Button::new(RichText::new(label).strong().color(BG_CANVAS))
+        let primary = Button::new(mono_readout(label, BG_CANVAS).strong())
             .min_size(vec2(width, ACTION_HEIGHT))
             .fill(color)
             .wrap();
@@ -1009,18 +1289,29 @@ fn action_row(
         status.files_exported
     );
     ui.horizontal(|ui| {
-        ui.add(Label::new(RichText::new(&telemetry).monospace().color(ACCENT_CYAN)).truncate())
+        let color = if status.da.active {
+            ACCENT_PHOSPHOR
+        } else if status.running {
+            ACCENT_AMBER
+        } else {
+            TEXT_MUTED
+        };
+        ui.add(Label::new(mono_readout(&telemetry, color)).truncate())
             .on_hover_text(telemetry);
         if let Some(message) = error
             .or_else(|| (!status.last_message.is_empty()).then_some(status.last_message.as_str()))
         {
             ui.separator();
             ui.add(
-                Label::new(RichText::new(message).color(if error.is_some() {
-                    ACCENT_WARN_SMW
-                } else {
-                    TEXT_MUTED
-                }))
+                Label::new(
+                    RichText::new(message)
+                        .monospace()
+                        .color(if error.is_some() {
+                            ACCENT_WARN_SMW
+                        } else {
+                            TEXT_MUTED
+                        }),
+                )
                 .truncate(),
             )
             .on_hover_text(message);
@@ -1236,6 +1527,168 @@ mod tests {
     }
 
     #[test]
+    fn flash_da_nowcast_configures_and_launches_without_external_radar_da() {
+        let mut app = Studio::new();
+        app.status.bootstrap.probed = true;
+        app.click("500 m");
+        app.click("FlashDA 7s + 4DEnVar");
+        assert_eq!(app.cfg.launch_mode, ArwenLaunchMode::FlashDaNowcast);
+        assert!(app.cfg.flash_da.enabled);
+        assert_eq!(app.cfg.dx_m, 1000);
+        assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
+        assert_eq!(app.cfg.backend, ArwenSimBackend::ExternalArwenGpuwm);
+        let text = app.text();
+        assert!(text.contains("Standalone nowcast"));
+        for label in [
+            "Ensemble K",
+            "H-Loc",
+            "Max Radars",
+            "VRAM Target",
+            "RTX 3080",
+        ] {
+            assert!(text.contains(label), "missing {label}");
+        }
+        assert!(!text.contains(DA_MISSING));
+        for toggle in [
+            "Stage 2 4DEnVar Refinement",
+            "Diabatic Cloud/Hydrometeor Init",
+            "Clear-Air Suppression",
+            "3D Anelastic Mass-Continuity Damper",
+            "Instant 5-min Nowcast (+60m)",
+        ] {
+            app.click(toggle);
+        }
+        let da = &app.cfg.flash_da;
+        assert!(!da.enable_4denvar && !da.diabatic_cloud_init && !da.clear_air_suppression);
+        assert!(!da.mass_continuity_damping && !da.instant_5min_nowcast);
+        for gb in [10, 16, 24, 8] {
+            app.click(&format!("{gb} GB"));
+            assert_eq!(app.cfg.flash_da.target_vram_gb, gb as f32);
+        }
+        for (k, radius, radars, expected) in
+            [(1, 1.0, 0, (4, 6.0, 1)), (25, 41.0, 5, (24, 40.0, 4))]
+        {
+            app.cfg.flash_da.ensemble_members = k;
+            app.cfg.flash_da.localization_h_km = radius;
+            app.cfg.flash_da.max_radar_sites = radars;
+            app.frame(vec![]);
+            let da = &app.cfg.flash_da;
+            assert_eq!(
+                (
+                    da.ensemble_members,
+                    da.localization_h_km,
+                    da.max_radar_sites
+                ),
+                expected
+            );
+        }
+        assert_eq!(app.click("Launch FlashDA Nowcast"), Some(StartSim));
+        app.click("HRRR 1 km");
+        assert_eq!(app.cfg.dx_m, 500);
+        assert_eq!(app.click("Launch Live HRRR"), None);
+    }
+
+    #[test]
+    fn live_and_reanalysis_opt_in_independently_of_nowcast() {
+        let mut app = Studio::new();
+        assert!(!app.cfg.flash_da.enabled);
+        assert!(!app.cfg.flash_da.instant_5min_nowcast);
+        app.click("Enable FlashDA + 4DEnVar");
+        assert!(app.cfg.flash_da.instant_5min_nowcast);
+        app.click("Instant 5-min Nowcast (+60m)");
+        app.click("10 GB");
+        assert!(app.cfg.flash_da.enabled);
+        assert_eq!(app.click("Launch Live HRRR"), Some(StartSim));
+        app.click("Reanalysis");
+        assert!(!app.cfg.flash_da.enabled);
+        app.click("Greenfield");
+        app.click("Enable FlashDA + 4DEnVar");
+        assert!(app.cfg.flash_da.enabled);
+        assert_eq!(app.cfg.flash_da.target_vram_gb, 10.0);
+        assert_eq!(app.click("Launch Reanalysis"), Some(StartSim));
+        app.click("Enable FlashDA + 4DEnVar");
+        app.click(FLASH_DA);
+        assert!(app.cfg.flash_da.enabled);
+        assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
+        app.click("Reanalysis");
+        assert!(!app.cfg.flash_da.enabled);
+        assert_eq!(app.cfg.reanalysis_cycle_utc, "2024-05-21 18:00Z");
+        app.click("HRRR 1 km");
+        assert!(app.cfg.flash_da.enabled);
+        assert!(!app.cfg.flash_da.instant_5min_nowcast);
+        app.click("Hunt 300m/100m");
+        assert!(!app.cfg.flash_da.enabled);
+        assert!(!app.text().contains("Enable FlashDA"));
+    }
+
+    #[test]
+    fn legacy_radar_da_explains_consumer_gpu_options_and_switches_in_one_click() {
+        let mut app = Studio::new();
+        app.status.bootstrap.probed = true;
+        app.click("Radar DA");
+        let text = app.text();
+        for phrase in [
+            "8–10 GB consumer NVIDIA GPUs",
+            "RTX 3080",
+            "< 7s",
+            "woof-rda CLI",
+            "tiled or compact",
+        ] {
+            assert!(text.contains(phrase), "missing {phrase}");
+        }
+        assert!(!text.contains("96 GB"));
+        assert_eq!(app.click("Switch to FlashDA 7s + 4DEnVar"), None);
+        assert_eq!(app.cfg.launch_mode, ArwenLaunchMode::FlashDaNowcast);
+        assert!(app.cfg.flash_da.enabled);
+        assert_eq!(app.click("Launch FlashDA Nowcast"), Some(StartSim));
+    }
+
+    #[test]
+    fn telemetry_shows_innovations_timing_and_only_the_last_six_run_lines() {
+        let mut app = Studio::new();
+        app.status = ArwenStatus {
+            running: true,
+            phase: "Assimilating observations".into(),
+            elapsed_secs: 5.5,
+            eta_secs: Some(1.2),
+            recent_log: (0..8).map(|n| format!("run {n}")).collect(),
+            da: rs_core::FlashDaTelemetry {
+                active: true,
+                bg_refl_rms_dbz: 12.5,
+                an_refl_rms_dbz: 4.25,
+                bg_vel_rms_mps: 6.0,
+                an_vel_rms_mps: 2.5,
+                stage1_ms: 425.0,
+                stage2_4denvar_ms: 825.5,
+                peak_vram_mb: 7410.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = app.text();
+        for phrase in [
+            "Assimilating observations",
+            "Elapsed 5.5 s",
+            "ETA 1.2 s",
+            "dBZ RMS 12.50 -> 4.25",
+            "VR RMS 6.00 -> 2.50 m/s",
+            "Stage 1 425.0 ms",
+            "Stage 2 4DEnVar 825.5 ms",
+            "Peak VRAM 7410 MB",
+            "run 2\nrun 3\nrun 4\nrun 5\nrun 6\nrun 7",
+        ] {
+            assert!(text.contains(phrase), "missing {phrase}");
+        }
+        assert!(!text.contains("run 1"));
+        assert_eq!(app.click("Stop Simulation"), Some(StopSim));
+        app.status.running = false;
+        app.status.da.active = false;
+        app.status.eta_secs = None;
+        let completed = app.text();
+        assert!(completed.contains("ETA --") && completed.contains("Peak VRAM 7410 MB"));
+    }
+
+    #[test]
     fn regional_presets_use_grid_spacing_and_show_actual_extent() {
         let mut app = Studio::new();
         assert_eq!(
@@ -1392,7 +1845,10 @@ mod tests {
         app.status.bootstrap.installing = false;
         app.status.bootstrap.geog_ok = true;
         assert!(!app.text().contains(FULL_SETUP));
-        assert!(app.text().contains("Ready · HRRR / Reanalysis / Hunt"));
+        assert!(
+            app.text()
+                .contains("READY · HRRR / FlashDA / Reanalysis / Hunt")
+        );
     }
 
     #[test]

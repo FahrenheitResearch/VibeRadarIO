@@ -1,11 +1,10 @@
 //! Authentic RadarScope Pro horizontal and vertical 256-step colorbar legends.
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
-};
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use rs_core::{MesoField, Product, colorbar_range_with_palette, display_ramp_256_with_palette};
 
-use crate::theme::{ACCENT_CYAN, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY};
+use crate::overlays::draw_beveled_rect;
+use crate::theme::{ACCENT_CYAN, BG_PANEL, BG_SURFACE, TEXT_PRIMARY};
 
 struct TickSpec {
     value: f32,
@@ -230,54 +229,31 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     };
     let painter = ui.painter();
 
-    // Translucent obsidian capsule backdrop
-    let bg = Color32::from_rgba_unmultiplied(BG_PANEL.r(), BG_PANEL.g(), BG_PANEL.b(), 230);
-    painter.rect(
-        rect,
-        CornerRadius::same(6),
-        bg,
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
-
-    let pad_x = 6.0;
-    let pad_y = 4.0;
-    let inner = rect.shrink2(vec2(pad_x, pad_y));
+    draw_beveled_rect(painter, rect, BG_PANEL);
+    let inner = rect.shrink2(vec2(5.0, 3.0));
 
     // Allow space for six-character codes such as MLCAPE.
     let badge = painter.layout_no_wrap(code.into(), FontId::monospace(10.5), ACCENT_CYAN);
     let badge_w = (badge.size().x + 8.0).max(34.0);
     let badge_rect = Rect::from_min_size(inner.min, vec2(badge_w, inner.height()));
-    let badge_bg =
-        Color32::from_rgba_unmultiplied(BG_SURFACE.r(), BG_SURFACE.g(), BG_SURFACE.b(), 245);
-    painter.rect(
-        badge_rect,
-        CornerRadius::same(4),
-        badge_bg,
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(ACCENT_CYAN.r(), ACCENT_CYAN.g(), ACCENT_CYAN.b(), 95),
-        ),
-        StrokeKind::Inside,
-    );
+    draw_beveled_rect(painter, badge_rect, BG_SURFACE);
     painter.galley(badge_rect.center() - badge.size() * 0.5, badge, ACCENT_CYAN);
 
     // Always keep model units visible, even in a narrow pane.
     let show_unit = !unit.is_empty() && (matches!(strip, Strip::Meso(_)) || inner.width() >= 190.0);
-    let suffix =
-        show_unit.then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.5), TEXT_MUTED));
+    let suffix = show_unit
+        .then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.5), TEXT_PRIMARY));
     let unit_w = suffix.as_ref().map_or(0.0, |text| text.size().x + 5.0);
     let ramp_left = badge_rect.right() + 6.0;
     let ramp_right = (inner.right() - unit_w).max(ramp_left + 20.0);
 
-    // Split vertical space between color ramp bar and tick labels below
-    let show_ticks = inner.height() >= 20.0;
-    let label_band_h = if show_ticks { 12.0 } else { 0.0 };
-    let bar_h = (inner.height() - label_band_h - if show_ticks { 2.0 } else { 0.0 }).max(6.0);
+    // Leave one line below the ticks even at the minimum strip height.
     let bar_rect = Rect::from_min_max(
-        pos2(ramp_left, inner.top()),
-        pos2(ramp_right, inner.top() + bar_h),
+        pos2(ramp_left, inner.top() + 1.0),
+        pos2(ramp_right, inner.bottom() - 15.0),
     );
+    let px = 1.0 / painter.pixels_per_point();
+    draw_beveled_rect(painter, bar_rect.expand(px), BG_SURFACE);
 
     // Draw smooth 256-step ramp segments
     let ramp = match strip {
@@ -297,43 +273,20 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
         );
     }
 
-    // Crisp hairline border around ramp
-    painter.rect_stroke(
-        bar_rect,
-        CornerRadius::same(2),
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(
-                BORDER_SUBTLE.r(),
-                BORDER_SUBTLE.g(),
-                BORDER_SUBTLE.b(),
-                210,
-            ),
-        ),
-        StrokeKind::Outside,
-    );
-
-    // Tick marks & labels
     let span = (hi - lo).max(1e-6);
-    if show_ticks && let Some(last) = ticks.last() {
+    if let Some(last) = ticks.last() {
         let tick_font = FontId::monospace(9.5);
-        let tick_stroke = Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 150),
-        );
+        let tick_stroke = Stroke::new(px, TEXT_PRIMARY);
         // Reserve the last label first so narrow panes retain both ends of the scale.
         let label = |tick: &TickSpec| {
-            painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_MUTED)
+            painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_PRIMARY)
         };
         let last_left = bar_rect.right() - label(last).size().x;
         let mut next_left = bar_rect.left();
         for (i, tick) in ticks.iter().enumerate() {
             let t = ((tick.value - lo) / span).clamp(0.0, 1.0);
-            let x = bar_rect.left() + t * bar_rect.width();
-            painter.line_segment(
-                [pos2(x, bar_rect.bottom()), pos2(x, bar_rect.bottom() + 2.5)],
-                tick_stroke,
-            );
+            let x = painter.round_to_pixel_center(bar_rect.left() + t * bar_rect.width());
+            painter.vline(x, bar_rect.bottom()..=bar_rect.bottom() + 3.0, tick_stroke);
             let galley = label(tick);
             let width = galley.size().x;
             let left = (x - width * 0.5)
@@ -342,7 +295,7 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             if left < next_left || (i + 1 < ticks.len() && left + width + 3.0 > last_left) {
                 continue;
             }
-            painter.galley(pos2(left, bar_rect.bottom() + 2.5), galley, TEXT_MUTED);
+            painter.galley(pos2(left, bar_rect.bottom() + 3.0), galley, TEXT_PRIMARY);
             next_left = left + width + 3.0;
         }
     }
@@ -351,7 +304,7 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     if let Some(suffix) = suffix {
         let size = suffix.size();
         let pos = pos2(inner.right() - size.x, bar_rect.center().y - size.y * 0.5);
-        painter.galley(pos, suffix, TEXT_MUTED);
+        painter.galley(pos, suffix, TEXT_PRIMARY);
     }
 
     // Interactive hover cursor marker + tooltip readout
@@ -395,27 +348,10 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     }
 
     let painter = ui.painter();
-    let bg = Color32::from_rgba_unmultiplied(BG_PANEL.r(), BG_PANEL.g(), BG_PANEL.b(), 230);
-    painter.rect(
-        rect,
-        CornerRadius::same(6),
-        bg,
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
-
+    draw_beveled_rect(painter, rect, BG_PANEL);
     let inner = rect.shrink2(vec2(5.0, 6.0));
-
-    // Top product short-code pill
-    let header_h = 16.0;
-    let badge_rect = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
-    painter.rect(
-        badge_rect,
-        CornerRadius::same(4),
-        BG_SURFACE,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(ACCENT_CYAN.r(), ACCENT_CYAN.g(), ACCENT_CYAN.b(), 95)),
-        StrokeKind::Inside,
-    );
+    let badge_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 16.0));
+    draw_beveled_rect(painter, badge_rect, BG_SURFACE);
     painter.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
@@ -425,14 +361,17 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     );
 
     let unit = product.unit();
-    let footer_h = if unit.is_empty() { 0.0 } else { 14.0 };
+    let footer_h = if unit.is_empty() { 0.0 } else { 18.0 };
     let bar_top = badge_rect.bottom() + 6.0;
-    let bar_bottom = (inner.bottom() - footer_h - if footer_h > 0.0 { 4.0 } else { 0.0 }).max(bar_top + 20.0);
+    let bar_bottom = inner.bottom() - footer_h;
     let bar_w = 12.0_f32.min(inner.width() * 0.34);
     let bar_rect = Rect::from_min_max(
         pos2(inner.left() + 1.0, bar_top),
         pos2(inner.left() + 1.0 + bar_w, bar_bottom),
     );
+
+    let px = 1.0 / painter.pixels_per_point();
+    draw_beveled_rect(painter, bar_rect.expand(px), BG_SURFACE);
 
     // Paint 256 vertical ramp steps (index 255 at top, index 0 at bottom)
     let ramp = display_ramp_256_with_palette(product, false);
@@ -445,40 +384,26 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
         painter.rect_filled(seg, 0.0, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
     }
 
-    painter.rect_stroke(
-        bar_rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(BORDER_SUBTLE.r(), BORDER_SUBTLE.g(), BORDER_SUBTLE.b(), 210)),
-        StrokeKind::Outside,
-    );
-
-    // Right-side ticks and labels
+    // Reserve space for the bottom label when adjacent ticks are less than a line apart.
     let (lo, hi) = colorbar_range_with_palette(product, false);
     let span = (hi - lo).max(1e-6);
     let tick_font = FontId::monospace(9.5);
-    let tick_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 150));
-
-    for tick in ticks_for(product, false) {
+    let tick_stroke = Stroke::new(px, TEXT_PRIMARY);
+    let mut next_top = bar_rect.top();
+    for (i, tick) in ticks_for(product, false).iter().enumerate().rev() {
         let t = ((tick.value - lo) / span).clamp(0.0, 1.0);
-        let y = bar_rect.bottom() - t * bar_rect.height();
-        painter.line_segment(
-            [Pos2::new(bar_rect.right(), y), Pos2::new(bar_rect.right() + 3.0, y)],
-            tick_stroke,
-        );
-        let align = if t >= 0.96 {
-            Align2::LEFT_TOP
-        } else if t <= 0.04 {
-            Align2::LEFT_BOTTOM
-        } else {
-            Align2::LEFT_CENTER
-        };
-        painter.text(
-            pos2(bar_rect.right() + 4.5, y),
-            align,
-            tick.label,
-            tick_font.clone(),
-            TEXT_MUTED,
-        );
+        let y = painter.round_to_pixel_center(bar_rect.bottom() - t * bar_rect.height());
+        painter.hline(bar_rect.right()..=bar_rect.right() + 4.0, y, tick_stroke);
+
+        let label = painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_PRIMARY);
+        let height = label.size().y;
+        let bottom_top = bar_rect.bottom() - height;
+        let top = (y - height * 0.5).clamp(bar_rect.top(), bottom_top);
+        if top < next_top || (i > 0 && top + height + 1.0 > bottom_top) {
+            continue;
+        }
+        painter.galley(pos2(bar_rect.right() + 6.0, top), label, TEXT_PRIMARY);
+        next_top = top + height + 1.0;
     }
 
     if !unit.is_empty() {
@@ -487,31 +412,69 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
             Align2::CENTER_BOTTOM,
             unit,
             FontId::monospace(9.5),
-            TEXT_MUTED,
+            TEXT_PRIMARY,
         );
     }
 
-    if let Some(hover_pos) = response.hover_pos() {
-        if bar_rect.contains(hover_pos) {
-            let t = ((bar_rect.bottom() - hover_pos.y) / bar_rect.height().max(1.0)).clamp(0.0, 1.0);
-            let val = lo + t * span;
-            painter.line_segment(
-                [pos2(bar_rect.left() - 1.0, hover_pos.y), pos2(bar_rect.right() + 1.0, hover_pos.y)],
-                Stroke::new(1.5, TEXT_PRIMARY),
-            );
-            response.on_hover_text(format!(
-                "{} ({}): {}",
-                product.display_name(),
-                product.short_code(),
-                format_product_value(product, val),
-            ));
-        }
+    if let Some(hover_pos) = response.hover_pos()
+        && bar_rect.contains(hover_pos)
+    {
+        let t = ((bar_rect.bottom() - hover_pos.y) / bar_rect.height().max(1.0)).clamp(0.0, 1.0);
+        let val = lo + t * span;
+        painter.hline(
+            bar_rect.left() - 1.0..=bar_rect.right() + 1.0,
+            hover_pos.y,
+            Stroke::new(1.5, TEXT_PRIMARY),
+        );
+        response.on_hover_text(format!(
+            "{} ({}): {}",
+            product.display_name(),
+            product.short_code(),
+            format_product_value(product, val),
+        ));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_radar_legends_keep_end_labels_and_all_tick_marks() {
+        let ctx = egui::Context::default();
+        for &product in Product::ALL {
+            for (vertical, arwen) in [(true, false), (false, false), (false, true)] {
+                let out = ctx.run_ui(Default::default(), |ui| {
+                    if vertical {
+                        draw_colorbar_vertical(ui, product, 54.0, 140.0);
+                    } else {
+                        draw_colorbar_strip(ui, product, arwen, 140.0, 28.0);
+                    }
+                });
+                let ticks = ticks_for(product, arwen);
+                let mut labels = Vec::new();
+                let mut marks = 0;
+                let mut bounds = Vec::new();
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        egui::Shape::LineSegment { stroke, .. } if stroke.color == TEXT_PRIMARY => {
+                            marks += 1;
+                        }
+                        egui::Shape::Text(text) => {
+                            let rect = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(bounds.iter().all(|&r| !rect.intersects(r)), "{product:?}");
+                            bounds.push(rect);
+                            labels.push(text.galley.text());
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(marks, ticks.len(), "{product:?}");
+                assert!(labels.contains(&ticks[0].label), "{product:?}");
+                assert!(labels.contains(&ticks.last().unwrap().label), "{product:?}");
+            }
+        }
+    }
 
     #[test]
     fn meso_ramps_cover_the_display_range_at_full_opacity() {

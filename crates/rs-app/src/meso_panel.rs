@@ -1,11 +1,11 @@
 //! WOOF / ArWen plot presets, mesoanalysis controls, and domain maxima.
 
-use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
+use egui::{Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Ui, vec2};
 use rs_core::{MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset};
 
 use crate::theme::{
-    ACCENT_CYAN, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_ACTIVE, BG_PANEL, BG_SURFACE, TEXT_MUTED,
-    TEXT_PRIMARY, pill_badge,
+    ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_CANVAS, BG_PANEL,
+    BG_SURFACE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect, mono_readout, pill_badge,
 };
 
 #[derive(Debug, Default)]
@@ -32,11 +32,12 @@ pub fn draw_meso_toolbar(
         .frame(
             Frame::new()
                 .fill(BG_PANEL)
-                .inner_margin(Margin::symmetric(8, 6)),
+                .inner_margin(Margin::symmetric(5, 6)),
         )
         .show_inside(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-            ui.spacing_mut().button_padding = vec2(5.0, 3.0);
+            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+            ui.spacing_mut().button_padding = vec2(3.0, 1.0);
+            ui.spacing_mut().interact_size.y = 21.0;
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_wrapped(|ui| {
                 for &preset in MesoPreset::ALL {
@@ -56,7 +57,7 @@ pub fn draw_meso_toolbar(
                     // Derive the highlight from the same rules as the click, including barbs.
                     let mut candidate = before;
                     preset.apply(&mut candidate);
-                    if pill(ui, label, candidate == before)
+                    if panel_button(ui, label, candidate == before)
                         .on_hover_text(preset.label())
                         .clicked()
                     {
@@ -71,14 +72,14 @@ pub fn draw_meso_toolbar(
                 }
                 // Keep both display switches on the same row when the toolbar wraps.
                 ui.allocate_ui_with_layout(
-                    vec2(142.0, ui.spacing().interact_size.y),
+                    vec2(146.0, ui.spacing().interact_size.y),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        if pill(ui, "Wind Barbs", settings.show_wind_barbs).clicked() {
+                        if panel_button(ui, "Wind Barbs", settings.show_wind_barbs).clicked() {
                             settings.show_wind_barbs = !settings.show_wind_barbs;
                             settings.enabled = true;
                         }
-                        if pill(ui, "Plot Only", settings.plot_only)
+                        if panel_button(ui, "Plot Only", settings.plot_only)
                             .on_hover_text("Show full WOOF model plot without radar echoes")
                             .clicked()
                         {
@@ -89,14 +90,14 @@ pub fn draw_meso_toolbar(
                 );
                 opacity_slider(ui, &mut settings.opacity);
                 ui.separator();
-                if pill(ui, "Sounding", settings.sounding_click_mode)
+                if panel_button(ui, "Sounding", settings.sounding_click_mode)
                     .on_hover_text(SOUNDING_HINT)
                     .clicked()
                 {
                     settings.sounding_click_mode = !settings.sounding_click_mode;
                 }
                 if has_sounding {
-                    action.clear_sounding = pill(ui, "Clear", false)
+                    action.clear_sounding = panel_button(ui, "Clear", false)
                         .on_hover_text("Clear sounding")
                         .clicked();
                 }
@@ -119,13 +120,7 @@ pub fn draw_meso_toolbar(
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
-                    action.open_arwen_studio = ui
-                        .add(
-                            egui::Button::new(RichText::new(LAUNCH).size(11.5).color(ACCENT_CYAN))
-                                .fill(BG_ACTIVE)
-                                .corner_radius(4),
-                        )
-                        .clicked();
+                    action.open_arwen_studio = panel_button(ui, LAUNCH, false).clicked();
                 }
             });
             // The first pass after wrapping is clipped to the previous panel height.
@@ -137,30 +132,36 @@ pub fn draw_meso_toolbar(
     action
 }
 
-fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let text =
-        RichText::new(label)
-            .size(11.5)
-            .color(if active { ACCENT_CYAN } else { TEXT_PRIMARY });
-    let mut button = egui::Button::new(text).selected(active).corner_radius(4);
-    if active {
-        button = button.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
-    }
-    ui.add(button)
+fn panel_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    let color = if active { ACCENT_CYAN } else { TEXT_PRIMARY };
+    let response = ui.add(
+        egui::Button::new(mono_readout(label, color).size(11.0))
+            .selected(active)
+            .corner_radius(CornerRadius::same(1)),
+    );
+    draw_bevel_rect(
+        ui.painter(),
+        response.rect,
+        Color32::TRANSPARENT,
+        active || response.is_pointer_button_down_on(),
+    );
+    response
 }
 
 // Keep the label and its widget together when wrapping to the next row.
 fn field_combo(ui: &mut Ui, label: &str, field: &mut Option<MesoField>) -> bool {
     let before = *field;
     ui.allocate_ui_with_layout(
-        vec2(120.0, ui.spacing().interact_size.y),
+        vec2(108.0, ui.spacing().interact_size.y),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.label(RichText::new(label).small().color(TEXT_MUTED));
             egui::ComboBox::from_id_salt(label)
-                .width(76.0)
+                .width(64.0)
                 .height(380.0)
-                .selected_text(RichText::new(field.map_or("None", MesoField::code)).size(11.5))
+                .selected_text(
+                    mono_readout(field.map_or("None", MesoField::code), TEXT_PRIMARY).size(11.0),
+                )
                 .show_ui(ui, |ui| {
                     ui.spacing_mut().interact_size.y = 19.0;
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -178,11 +179,11 @@ fn field_combo(ui: &mut Ui, label: &str, field: &mut Option<MesoField>) -> bool 
 
 fn opacity_slider(ui: &mut Ui, opacity: &mut f32) {
     ui.allocate_ui_with_layout(
-        vec2(160.0, ui.spacing().interact_size.y),
+        vec2(136.0, ui.spacing().interact_size.y),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.label(RichText::new("Opacity").small().color(TEXT_MUTED));
-            ui.spacing_mut().slider_width = 64.0;
+            ui.spacing_mut().slider_width = 52.0;
             let mut percent = *opacity * 100.0;
             if ui
                 .add(
@@ -220,7 +221,7 @@ fn draw_maxima(ui: &mut Ui, grid: &MesoGrid2D) {
         }
     };
     for ((field, label, [amber, red, magenta]), value) in BADGES.into_iter().zip(maxima) {
-        let color = if !value.is_finite() {
+        let value_color = if !value.is_finite() {
             TEXT_MUTED
         } else if value >= magenta {
             MAGENTA
@@ -229,22 +230,35 @@ fn draw_maxima(ui: &mut Ui, grid: &MesoGrid2D) {
         } else if value >= amber {
             ACCENT_WARN_SVR
         } else {
-            TEXT_PRIMARY
+            ACCENT_PHOSPHOR
         };
-        let text = if !value.is_finite() {
-            format!("MAX {label} —")
+        let reading = if !value.is_finite() {
+            "—".to_owned()
         } else if field == MesoField::Stp {
-            format!("MAX {label} {value:.1}")
+            format!("{value:.1}")
         } else {
-            format!("MAX {label} {value:.0}")
+            format!("{value:.0}")
         };
-        ui.allocate_ui_with_layout(
-            vec2(100.0, ui.spacing().interact_size.y),
-            Layout::left_to_right(Align::Center),
-            |ui| pill_badge(ui, &text, BG_SURFACE, color),
-        )
-        .response
-        .on_hover_text(format!("{} {}", field.label(), field.unit()).trim_end());
+        // Normal readings light only the digits. Escalate the entire label at a break.
+        let label_color = if value_color == ACCENT_PHOSPHOR {
+            TEXT_PRIMARY
+        } else {
+            value_color
+        };
+        let format = |color| egui::TextFormat::simple(FontId::monospace(11.0), color);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&format!("MAX {label} "), 0.0, format(label_color));
+        job.append(&reading, 0.0, format(value_color));
+        let galley = ui.painter().layout_job(job);
+        let size = vec2(galley.size().x + 6.0, ui.spacing().interact_size.y);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
+        });
+        draw_bevel_rect(ui.painter(), rect, BG_CANVAS, true);
+        let pos = rect.center() - galley.size() * 0.5;
+        ui.painter().galley(pos, galley, value_color);
+        response.on_hover_text(format!("{} {}", field.label(), field.unit()).trim_end());
     }
 }
 
@@ -432,6 +446,30 @@ mod tests {
                 if plot_only { ACCENT_CYAN } else { TEXT_PRIMARY }
             );
             assert_eq!(toggle.pos.y, text(&output, "Wind Barbs").pos.y);
+        }
+    }
+
+    #[test]
+    fn workstation_row_keeps_controls_and_severity_readouts_aligned() {
+        let mut bar = Toolbar::new(1280.0);
+        let compact = bar.frame(vec![]).0;
+        assert_eq!(bar.height, 34.0);
+        text(&compact, "MAX UH 43");
+        bar.width = 1366.0;
+        bar.has_sounding = true;
+        let output = bar.frame(vec![]).0;
+        assert_eq!(bar.height, 34.0);
+        for (label, color) in [
+            ("MAX CAPE 2750", ACCENT_WARN_SVR),
+            ("MAX SRH 320", ACCENT_WARN_TOR),
+            ("MAX STP 6.3", MAGENTA),
+            ("MAX UH 43", ACCENT_PHOSPHOR),
+        ] {
+            let badge = text(&output, label);
+            let value = &badge.galley.job.sections.last().unwrap().format;
+            assert_eq!(value.color, color);
+            assert_eq!(value.font_id.family, egui::FontFamily::Monospace);
+            assert!((badge.pos.y - text(&output, "TMP").pos.y).abs() <= 1.0);
         }
     }
 
