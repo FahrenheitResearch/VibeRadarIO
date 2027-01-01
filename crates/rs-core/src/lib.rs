@@ -6,6 +6,7 @@ pub mod frame;
 pub mod geo;
 pub mod meso;
 pub mod product;
+pub mod sharppyrs;
 pub mod vol3d;
 
 pub use colortable::{
@@ -25,6 +26,10 @@ pub use meso::{
     sample_meso_color, spc_lut_256,
 };
 pub use product::Product;
+pub use sharppyrs::{
+    SharpHazardType, SharpHodographMetrics, SharpLevel, SharpParcelKind, SharpParcelTrace,
+    SharpSoundingAnalysis,
+};
 pub use vol3d::{
     ArwenBootstrapStatus, ArwenInitSource, ArwenLaunchMode, ArwenPhysicsSuite, ArwenRunConfig,
     ArwenSimBackend, ArwenStatus, ArwenTileConfig, ArwenTileMode, ArwenTileStore,

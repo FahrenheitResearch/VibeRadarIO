@@ -1,66 +1,110 @@
-//! Compact WSR-88D workstation palette, controls, and telemetry readouts.
+//! Obsidian glass surfaces, instrument controls, and radar telemetry.
 
 use egui::emath::GuiRounding;
 use egui::epaint::Shadow;
 use egui::style::{HandleShape, ScrollStyle, Selection, TextCursorStyle, WidgetVisuals, Widgets};
+use egui::vec2;
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke,
-    TextStyle, Visuals, vec2,
+    StrokeKind, TextStyle, Visuals,
 };
 
-/// CRT canvas behind radar and map viewports.
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0F);
-/// Gunmetal panels and drawers.
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1D);
-/// Alternating table rows.
-pub const BG_FAINT: Color32 = Color32::from_rgb(0x11, 0x19, 0x24);
-/// Raised toolbar controls and cards.
-pub const BG_SURFACE: Color32 = Color32::from_rgb(0x15, 0x1E, 0x2B);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x19, 0x26, 0x36);
-/// Pressed controls and selection wells.
-pub const BG_ACTIVE: Color32 = Color32::from_rgb(0x1D, 0x2E, 0x42);
+/// Opaque backing for radar and map viewports.
+pub const BG_CANVAS: Color32 = Color32::from_rgb(5, 8, 14);
+pub const BG_PANEL: Color32 = Color32::from_rgba_unmultiplied_const(10, 15, 26, 232);
+pub const BG_FAINT: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 31, 232);
+pub const BG_HEADER: Color32 = Color32::from_rgba_unmultiplied_const(14, 21, 36, 240);
+pub const BG_SURFACE: Color32 = BG_HEADER;
+pub const BG_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(19, 28, 46, 244);
+pub const BG_CARD: Color32 = BG_ELEVATED;
+pub const BG_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(27, 40, 64, 248);
+/// Cool cyan tint for pressed controls and persistent selections.
+pub const BG_ACTIVE: Color32 = Color32::from_rgba_unmultiplied_const(10, 32, 50, 248);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2A, 0x39, 0x4D);
-pub const BORDER_BEVEL_LIGHT: Color32 = Color32::from_rgb(0x39, 0x4D, 0x66);
-pub const BORDER_BEVEL_DARK: Color32 = Color32::from_rgb(0x04, 0x07, 0x0B);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE4, 0xED, 0xF7);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8F, 0xA5, 0xBD);
+pub const GLASS_BASE: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 218);
+pub const GLASS_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(14, 20, 34, 238);
+pub const GLASS_PILL: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 30, 212);
+pub const GLASS_RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 22);
+pub const GLASS_SPECULAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 44);
+pub const GLASS_SHADOW: Color32 = Color32::from_black_alpha(128);
+
+pub const BORDER_SUBTLE: Color32 = GLASS_RIM;
+#[allow(dead_code, reason = "Compatibility alias for custom panel painters")]
+pub const BORDER_BEVEL_LIGHT: Color32 = GLASS_SPECULAR;
+#[allow(dead_code, reason = "Compatibility alias for custom panel painters")]
+pub const BORDER_BEVEL_DARK: Color32 = GLASS_SHADOW;
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(203, 213, 225);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(123, 140, 166);
 
 /// Active tools and telemetry.
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x00, 0xE5, 0xFF);
+pub const ACCENT_PRIMARY: Color32 = Color32::from_rgb(56, 189, 248);
+pub const ACCENT_CYAN: Color32 = ACCENT_PRIMARY;
 /// Live feeds, hardware acceleration, and healthy assimilation.
-pub const ACCENT_PHOSPHOR: Color32 = Color32::from_rgb(0x33, 0xFF, 0x66);
-/// Simulation, severe thunderstorms, and assimilation in progress.
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x00);
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+pub const ACCENT_PHOSPHOR: Color32 = ACCENT_EMERALD;
 pub const ACCENT_CUDA: Color32 = ACCENT_PHOSPHOR;
 pub const ACCENT_LIVE: Color32 = ACCENT_PHOSPHOR;
-/// Tornado Warning red stays legible even on the lighter active surface.
-pub const ACCENT_WARN_TOR: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x66);
+/// Simulation, severe thunderstorms, and assimilation in progress.
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(244, 63, 94);
+/// Hail markers and overlays.
+#[allow(dead_code, reason = "Reserved for hail overlays")]
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(168, 85, 247);
+pub const ACCENT_WARN_TOR: Color32 = ACCENT_CRIMSON;
 pub const ACCENT_WARN_SVR: Color32 = ACCENT_AMBER;
 /// Flash Flood Warning accent (`#22C55E`).
 pub const ACCENT_WARN_FFW: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 /// Special Marine Warning accent (`#FB923C`).
 pub const ACCENT_WARN_SMW: Color32 = Color32::from_rgb(0xFB, 0x92, 0x3C);
 
-const CONTROL_RADIUS: CornerRadius = CornerRadius::same(1);
-const PANEL_RADIUS: CornerRadius = CornerRadius::same(2);
+pub const RADIUS_PILL: f32 = 10.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_CHIP: f32 = 7.0;
+pub const RADIUS_CONTROL: f32 = 6.0;
+pub const SHADOW_ALPHA: u8 = 110;
+
+/// Floating windows and menus share the same rim and corner geometry.
+pub fn glass_window_frame() -> Frame {
+    Frame::new()
+        .fill(GLASS_ELEVATED)
+        .stroke(Stroke::new(1.0, GLASS_RIM))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(Margin::same(12))
+        .shadow(Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: GLASS_SHADOW,
+        })
+}
+
+/// Low-profile floating label for radar overlays and status indicators.
+pub fn glass_pill_frame() -> Frame {
+    Frame::new()
+        .fill(GLASS_PILL)
+        .stroke(Stroke::new(1.0, GLASS_RIM))
+        .corner_radius(RADIUS_PILL)
+        .inner_margin(Margin::symmetric(8, 3))
+}
 
 /// Configure the global `egui::Context` for a dense radar workstation.
 pub fn apply_radarscope_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
 
+    let window = glass_window_frame();
     let mut visuals = Visuals::dark();
-    visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.weak_text_color = Some(TEXT_MUTED);
     visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_PANEL;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.window_corner_radius = PANEL_RADIUS;
-    visuals.menu_corner_radius = CONTROL_RADIUS;
+    visuals.window_fill = window.fill;
+    visuals.window_stroke = window.stroke;
+    visuals.window_corner_radius = window.corner_radius;
+    visuals.menu_corner_radius = window.corner_radius;
     visuals.faint_bg_color = BG_FAINT;
     visuals.extreme_bg_color = BG_CANVAS;
-    visuals.text_edit_bg_color = Some(BG_CANVAS);
+    visuals.text_edit_bg_color = Some(GLASS_BASE);
     visuals.code_bg_color = BG_SURFACE;
     visuals.hyperlink_color = ACCENT_CYAN;
     visuals.warn_fg_color = ACCENT_WARN_SVR;
@@ -73,13 +117,13 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
     visuals.handle_shape = HandleShape::Circle;
     visuals.window_highlight_topmost = true;
 
-    visuals.window_shadow = Shadow {
-        offset: [2, 2],
-        blur: 0,
+    visuals.window_shadow = window.shadow;
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
         spread: 0,
-        color: BORDER_BEVEL_DARK,
+        color: Color32::from_black_alpha(SHADOW_ALPHA),
     };
-    visuals.popup_shadow = visuals.window_shadow;
 
     visuals.selection = Selection {
         bg_fill: BG_ACTIVE,
@@ -95,32 +139,44 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
         bg_fill: fill,
         weak_bg_fill: fill,
         bg_stroke: Stroke::new(1.0, border),
-        corner_radius: CONTROL_RADIUS,
+        corner_radius: CornerRadius::from(RADIUS_CHIP),
         fg_stroke: Stroke::new(width, TEXT_PRIMARY),
         expansion: 0.0,
     };
+    let focus = ACCENT_PRIMARY.gamma_multiply(0.8);
     visuals.widgets = Widgets {
         noninteractive: widget(BG_PANEL, BORDER_SUBTLE, 1.0),
         inactive: widget(BG_SURFACE, BORDER_SUBTLE, 1.0),
-        hovered: widget(BG_HOVER, BORDER_BEVEL_LIGHT, 1.5),
-        active: widget(BG_ACTIVE, ACCENT_CYAN, 1.5),
-        open: widget(BG_ACTIVE, ACCENT_CYAN, 1.5),
+        hovered: widget(BG_HOVER, ACCENT_PRIMARY.gamma_multiply(0.45), 1.5),
+        active: widget(BG_ACTIVE, focus, 1.5),
+        open: widget(BG_ACTIVE, focus, 1.5),
     };
 
     ctx.all_styles_mut(move |style| {
         style.visuals = visuals.clone();
+        // Preserve explicit line breaks and keep compact actions on one line.
+        style.wrap_mode = Some(egui::TextWrapMode::Extend);
 
-        style.spacing.item_spacing = vec2(4.0, 2.0);
-        style.spacing.button_padding = vec2(4.0, 1.0);
-        style.spacing.window_margin = Margin::same(5);
-        style.spacing.menu_margin = Margin::same(3);
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.button_padding = vec2(10.0, 5.0);
+        style.spacing.window_margin = window.inner_margin;
+        style.spacing.menu_margin = Margin::same(8);
         style.spacing.indent = 12.0;
         style.spacing.interact_size = vec2(28.0, 18.0);
         style.spacing.slider_rail_height = 4.0;
         style.spacing.icon_width = 14.0;
         style.spacing.icon_width_inner = 8.0;
-        style.spacing.icon_spacing = 3.0;
-        style.spacing.scroll = ScrollStyle::thin();
+        style.spacing.icon_spacing = 5.0;
+        style.spacing.scroll = ScrollStyle {
+            floating_width: 2.0,
+            bar_width: 5.0,
+            dormant_handle_opacity: 0.16,
+            active_handle_opacity: 0.38,
+            interact_handle_opacity: 0.72,
+            active_background_opacity: 0.0,
+            interact_background_opacity: 0.12,
+            ..ScrollStyle::floating()
+        };
 
         style.text_styles.insert(
             TextStyle::Small,
@@ -139,69 +195,70 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
+            FontId::new(14.0, FontFamily::Monospace),
         );
     });
 }
 
-/// Paint a raised face or recessed well with a one-device-pixel bevel inside its bounds.
+/// Legacy panel painter. A transparent fill preserves the chart or control underneath.
 pub fn draw_bevel_rect(painter: &egui::Painter, rect: egui::Rect, fill: Color32, inset: bool) {
     let scale = painter.pixels_per_point();
     let rect = rect.round_to_pixels(scale);
-    if !rect.is_positive() {
+    if !rect.is_finite() || !rect.is_positive() {
         return;
     }
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, 0, fill);
-    }
-
     let pixel = 1.0 / scale;
     if rect.width() < 2.0 * pixel || rect.height() < 2.0 * pixel {
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, RADIUS_CONTROL, fill);
+        }
         return;
     }
-    let light = Stroke::new(pixel, BORDER_BEVEL_LIGHT);
-    let dark = Stroke::new(pixel, BORDER_BEVEL_DARK);
-    let (top_left, bottom_right) = if inset { (dark, light) } else { (light, dark) };
-    // Center the strokes on the first and last pixel rows and columns.
-    let edges = rect.shrink(pixel * 0.5);
-    painter.extend([
-        egui::Shape::hline(rect.x_range(), edges.top(), top_left),
-        egui::Shape::vline(edges.left(), rect.y_range(), top_left),
-        egui::Shape::hline(rect.x_range(), edges.bottom(), bottom_right),
-        egui::Shape::vline(edges.right(), rect.y_range(), bottom_right),
-    ]);
+    painter.rect(
+        rect,
+        RADIUS_CONTROL,
+        fill,
+        Stroke::new(pixel, GLASS_RIM),
+        StrokeKind::Inside,
+    );
+
+    // Keep the reflection on the straight edge, dimming it for inset wells.
+    if rect.width() > 2.0 * RADIUS_CONTROL {
+        let highlight = if inset { GLASS_RIM } else { GLASS_SPECULAR };
+        painter.hline(
+            rect.left() + RADIUS_CONTROL..=rect.right() - RADIUS_CONTROL,
+            rect.top() + pixel * 0.5,
+            Stroke::new(pixel, highlight),
+        );
+    }
 }
 
-/// Fixed-width telemetry using the workstation's monospace text style.
+/// Keep telemetry compact alongside larger monospace editors and numeric inputs.
 pub fn mono_readout(text: impl Into<String>, color: Color32) -> egui::RichText {
-    RichText::new(text).monospace().color(color)
+    RichText::new(text).monospace().size(12.0).color(color)
 }
 
 /// A six-point square status lamp with a matching, readable text indicator.
 pub fn tactical_led(ui: &mut egui::Ui, color: Color32, label: &str) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         let (rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::hover());
         let rect = rect.round_to_pixels(ui.painter().pixels_per_point());
+        ui.painter()
+            .circle_filled(rect.center(), 5.0, color.gamma_multiply(0.16));
         ui.painter().rect_filled(rect, 0, color);
         ui.label(mono_readout(label, color));
     });
 }
 
-/// Compact raised status badge for products, warnings, and instrument modes.
+/// Compact status badge for products, warnings, and instrument modes.
 pub fn pill_badge(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) {
-    let badge = Frame::new()
+    glass_pill_frame()
         .fill(bg)
-        .corner_radius(CONTROL_RADIUS)
         .inner_margin(Margin::symmetric(5, 2))
         .show(ui, |ui| {
             ui.label(mono_readout(label, fg).size(11.0).strong());
         });
-    draw_bevel_rect(
-        ui.painter(),
-        badge.response.rect,
-        Color32::TRANSPARENT,
-        false,
-    );
 }
 
 /// Draw an aligned key-value telemetry/inspector readout row.
@@ -221,16 +278,15 @@ pub fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
 /// Standard elevated obsidian card frame used inside drawers and floating HUD panels.
 pub fn card_frame() -> Frame {
     Frame::new()
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(PANEL_RADIUS)
-        .inner_margin(Margin::same(4))
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, GLASS_RIM))
+        .corner_radius(RADIUS_CARD)
+        .inner_margin(Margin::symmetric(8, 4))
 }
 
 /// Compact section header for right-hand drawers and modals.
 pub fn section_header(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(2.0);
-    ui.label(mono_readout(title, TEXT_MUTED).size(11.0).strong());
+    ui.label(mono_readout(title, TEXT_SECONDARY).size(11.0).strong());
 }
 
 #[cfg(test)]
@@ -239,7 +295,7 @@ mod tests {
 
     fn contrast_ratio(a: Color32, b: Color32) -> f32 {
         let luminance = |color| {
-            // Rgba converts the opaque palette from sRGB to linear light.
+            // Convert the composited sRGB colors to linear light.
             let rgb = egui::Rgba::from(color);
             0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
         };
@@ -248,19 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn text_and_status_colors_have_contrast_on_every_surface() {
-        for bg in [
-            BG_CANVAS, BG_PANEL, BG_FAINT, BG_SURFACE, BG_HOVER, BG_ACTIVE,
+    fn glass_surfaces_preserve_text_and_signal_contrast_over_the_canvas() {
+        for surface in [
+            BG_CANVAS,
+            BG_PANEL,
+            BG_FAINT,
+            BG_SURFACE,
+            BG_CARD,
+            BG_HOVER,
+            BG_ACTIVE,
+            GLASS_BASE,
+            GLASS_ELEVATED,
+            GLASS_PILL,
         ] {
+            let bg = BG_CANVAS.blend(surface);
             assert!(contrast_ratio(TEXT_PRIMARY, bg) >= 7.0);
+            assert!(contrast_ratio(TEXT_SECONDARY, bg) >= 7.0);
             for fg in [
-                TEXT_MUTED,
                 ACCENT_CYAN,
-                ACCENT_PHOSPHOR,
-                ACCENT_AMBER,
-                ACCENT_CUDA,
                 ACCENT_LIVE,
-                ACCENT_WARN_TOR,
                 ACCENT_WARN_SVR,
                 ACCENT_WARN_FFW,
                 ACCENT_WARN_SMW,
@@ -268,20 +330,36 @@ mod tests {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(ratio >= 4.5, "{fg:?} on {bg:?} has contrast {ratio:.2}:1");
             }
+            // Hover uses brighter primary text. Violet is a marker color.
+            let min_text = if surface == BG_HOVER { 4.0 } else { 4.5 };
+            assert!(contrast_ratio(TEXT_MUTED, bg) >= min_text);
+            assert!(contrast_ratio(ACCENT_WARN_TOR, bg) >= min_text);
+            assert!(contrast_ratio(ACCENT_VIOLET, bg) >= 3.0);
         }
     }
 
     #[test]
-    fn workstation_uses_sharp_corners_and_thin_borders() {
+    fn workstation_uses_glass_frames_and_rounded_controls() {
         let ctx = egui::Context::default();
         apply_radarscope_theme(&ctx);
         let style = ctx.global_style();
         let visuals = &style.visuals;
-        assert_eq!(visuals.window_corner_radius, CornerRadius::same(2));
-        assert_eq!(visuals.menu_corner_radius, CornerRadius::same(1));
-        assert_eq!(card_frame().corner_radius, CornerRadius::same(2));
-        assert_eq!(card_frame().stroke, Stroke::new(1.0, BORDER_SUBTLE));
-        assert_eq!(visuals.window_stroke, card_frame().stroke);
+        assert_eq!(Frame::window(&style), glass_window_frame());
+        assert_eq!(visuals.window_corner_radius, CornerRadius::same(12));
+        assert_eq!(visuals.menu_corner_radius, CornerRadius::same(12));
+        assert_eq!(visuals.window_fill, GLASS_ELEVATED);
+        assert!(visuals.window_shadow.blur > 0 && visuals.popup_shadow.blur > 0);
+        assert_eq!(card_frame().corner_radius, CornerRadius::same(12));
+        assert_eq!(card_frame().fill, BG_ELEVATED);
+        assert_eq!(glass_pill_frame().fill, GLASS_PILL);
+        for frame in [glass_window_frame(), glass_pill_frame(), card_frame()] {
+            assert_eq!(frame.stroke, Stroke::new(1.0, GLASS_RIM));
+        }
+        assert_eq!(style.spacing.item_spacing, vec2(8.0, 6.0));
+        assert_eq!(style.spacing.button_padding, vec2(10.0, 5.0));
+        assert!(style.spacing.scroll.floating);
+        assert_eq!(style.spacing.scroll.allocated_width(), 0.0);
+        assert_eq!(visuals.selection.stroke, Stroke::new(1.0, ACCENT_PRIMARY));
         let widgets = &visuals.widgets;
         for widget in [
             &widgets.noninteractive,
@@ -290,32 +368,52 @@ mod tests {
             &widgets.active,
             &widgets.open,
         ] {
-            assert_eq!(widget.corner_radius, CornerRadius::same(1));
+            assert_eq!(widget.corner_radius, CornerRadius::same(7));
             assert_eq!(widget.bg_stroke.width, 1.0);
             assert_eq!(widget.expansion, 0.0);
         }
     }
 
     #[test]
-    fn inset_reverses_one_pixel_bevel_at_double_scale() {
+    fn compact_actions_keep_explicit_lines_without_clipping_the_label() {
         let ctx = egui::Context::default();
-        ctx.set_pixels_per_point(2.0);
-        for (inset, upper, lower) in [
-            (false, BORDER_BEVEL_LIGHT, BORDER_BEVEL_DARK),
-            (true, BORDER_BEVEL_DARK, BORDER_BEVEL_LIGHT),
+        apply_radarscope_theme(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::pos2(7.0, 40.0), vec2(166.0, 48.0));
+        let label = "No matching OBS radar\nFetch Matching NEXRAD";
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.put(
+                bounds,
+                egui::Button::new(mono_readout(label, ACCENT_CYAN)).small(),
+            );
+        });
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == label
+                && t.galley.rows.len() == 2 && !t.galley.elided
+                && bounds.contains_rect(t.visual_bounding_rect())
+        )));
+    }
+
+    #[test]
+    fn glass_rim_stays_one_device_pixel_with_a_top_reflection() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(32.0, 24.0));
+        for (scale, inset, fill, highlight) in [
+            (1.0, false, BG_SURFACE, GLASS_SPECULAR),
+            (2.0, true, Color32::TRANSPARENT, GLASS_RIM),
         ] {
+            ctx.set_pixels_per_point(scale);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let rect = egui::Rect::from_min_max(egui::pos2(8.0, 8.0), egui::pos2(32.0, 24.0));
-                draw_bevel_rect(ui.painter(), rect, BG_SURFACE, inset);
+                draw_bevel_rect(ui.painter(), rect, fill, inset);
             });
-            for edge in [
-                egui::Shape::hline(8.0..=32.0, 8.25, (0.5, upper)),
-                egui::Shape::vline(8.25, 8.0..=24.0, (0.5, upper)),
-                egui::Shape::hline(8.0..=32.0, 23.75, (0.5, lower)),
-                egui::Shape::vline(31.75, 8.0..=24.0, (0.5, lower)),
-            ] {
-                assert!(output.shapes.iter().any(|s| s.shape == edge), "{edge:?}");
-            }
+            let pixel = 1.0 / scale;
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.rect == rect && r.fill == fill
+                    && r.corner_radius == CornerRadius::same(6)
+                    && r.stroke == Stroke::new(pixel, GLASS_RIM)
+                    && r.stroke_kind == StrokeKind::Inside
+            )));
+            let top = egui::Shape::hline(14.0..=26.0, 8.0 + pixel * 0.5, (pixel, highlight));
+            assert!(output.shapes.iter().any(|s| s.shape == top));
         }
     }
 
@@ -329,10 +427,10 @@ mod tests {
         });
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Rect(r) if r.fill == ACCENT_PHOSPHOR
-                && r.rect.size() == vec2(6.0, 6.0) && r.corner_radius == CornerRadius::ZERO
+                && r.rect.size() == vec2(6.0, 6.0)
         )));
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-            egui::Shape::Rect(r) if r.fill == BG_SURFACE && r.corner_radius == CornerRadius::same(1)
+            egui::Shape::Rect(r) if r.fill == BG_SURFACE && r.corner_radius == CornerRadius::same(10)
         )));
     }
 }

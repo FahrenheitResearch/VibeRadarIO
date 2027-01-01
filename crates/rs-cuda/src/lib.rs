@@ -21,6 +21,7 @@ pub mod flash_da;
 pub mod meso;
 pub mod sota_meso;
 pub mod volume3d;
+pub mod vorticity_ptx;
 pub mod vram_ring;
 
 use std::ffi::c_void;
@@ -39,6 +40,7 @@ use rs_core::lut_for_product;
 pub use driver::CudaError;
 pub use flash_da::{FlashDaGpu, FlashDaGpuIncrements, GpuSuperOb};
 pub use sota_meso::{BarnesGrid, BarnesStation, SotaMesoGpu};
+pub use vorticity_ptx::VorticityGpu;
 pub use vram_ring::{ResidentSweepView, SweepKey, VramRing};
 
 use driver::{
@@ -68,6 +70,7 @@ const _: () = assert!(std::mem::size_of::<GpuCandidate>() == 28);
 pub struct CudaEngine {
     inner: Mutex<CudaEngineInner>,
     sota_meso: Mutex<Option<SotaMesoGpu>>,
+    vorticity: Mutex<Option<vorticity_ptx::VorticityGpu>>,
 }
 
 // Driver operations hold the engine lock and bind the context before using
@@ -80,6 +83,9 @@ impl Drop for CudaEngine {
         // destroy binds the owning context. On failure the workspace's Drop
         // retries before CudaEngineInner tears down the driver and context.
         if let Some(mut gpu) = self.sota_meso.get_mut().take() {
+            let _ = gpu.destroy(&self.inner.get_mut().driver);
+        }
+        if let Some(mut gpu) = self.vorticity.get_mut().take() {
             let _ = gpu.destroy(&self.inner.get_mut().driver);
         }
     }
@@ -544,6 +550,7 @@ impl CudaEngine {
 
         Ok(Self {
             sota_meso: Mutex::new(None),
+            vorticity: Mutex::new(None),
             inner: Mutex::new(CudaEngineInner {
                 driver,
                 ctx,
@@ -1374,6 +1381,68 @@ impl CudaEngine {
             .map_or(0.0, SotaMesoGpu::peak_vram_mb)
     }
 
+    fn with_vorticity<T>(
+        &self,
+        launches: u64,
+        run: impl FnOnce(&mut VorticityGpu, &CudaDriver) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        self.with_analysis(launches, |inner| {
+            let mut workspace = self.vorticity.lock();
+            let gpu = match &mut *workspace {
+                Some(gpu) => gpu,
+                None => workspace.insert(VorticityGpu::new(&inner.driver)?),
+            };
+            run(gpu, &inner.driver)
+        })
+    }
+
+    /// Compute 0–2 km AGL column maxima from collocated `[z][y][x]` winds
+    /// in m/s and heights in metres. Returns tilting and stretching (in
+    /// 1e-5 s^-2), relative vertical vorticity (s^-1), and elapsed microseconds.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn compute_vort_tilt_stretch(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        u: &[f32],
+        v: &[f32],
+        w: &[f32],
+        z_agl: &[f32],
+        dx_m: f32,
+        f_coriolis: f32,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>, f64), CudaError> {
+        self.with_vorticity(1, |gpu, driver| {
+            gpu.compute_vort_tilt_stretch(driver, nx, ny, nz, u, v, w, z_agl, dx_m, f_coriolis)
+        })
+    }
+
+    /// Dilate a `[y][x]` percentage field over a disk, then apply Gaussian
+    /// smoothing. Radius and sigma are in grid cells. Zero disables the
+    /// respective operation. Returns percentages and elapsed microseconds.
+    pub fn smooth_probability_2d(
+        &self,
+        nx: usize,
+        ny: usize,
+        probability: &[f32],
+        radius: u32,
+        sigma: f32,
+    ) -> Result<(Vec<f32>, f64), CudaError> {
+        // The disk kernel also clips inputs at radius zero. Gaussian uses two passes.
+        let launches = if sigma > 0.0 { 3 } else { 1 };
+        self.with_vorticity(launches, |gpu, driver| {
+            gpu.smooth_probability_2d(driver, nx, ny, probability, radius, sigma)
+        })
+    }
+
+    /// Peak shared vorticity and probability buffer in decimal MB, zero before first use.
+    pub fn vorticity_peak_vram_mb(&self) -> f32 {
+        self.vorticity
+            .lock()
+            .as_ref()
+            .map_or(0.0, VorticityGpu::peak_vram_mb)
+    }
+
     fn with_flash_da<T>(
         &self,
         launches: u64,
@@ -1502,6 +1571,8 @@ mod tests {
         assert_eq!(engine.flash_da_peak_vram_mb(), 0.0);
         assert_eq!(engine.sota_meso_peak_vram_mb(), 0.0);
         assert!(engine.sota_meso.lock().is_none());
+        assert_eq!(engine.vorticity_peak_vram_mb(), 0.0);
+        assert!(engine.vorticity.lock().is_none());
         {
             let inner = engine.inner.lock();
             assert!(inner.flash_da.is_none());
@@ -1571,6 +1642,39 @@ mod tests {
         assert_eq!(engine.sota_meso_peak_vram_mb(), peak);
         let telemetry = engine.telemetry();
         assert_eq!(telemetry.ptx_kernel_launches, 8);
+        assert_eq!(telemetry.last_error, None);
+        Ok(())
+    }
+
+    #[test]
+    fn vorticity_engine_shares_workspace_across_threads() -> Result<(), CudaError> {
+        let engine = CudaEngine::try_init()?;
+        let (tilt, stretch, vort, _) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let v = [0., 1., 0., 1., 0., 1., 0., 1.];
+                    let z = [0., 0., 0., 0., 500., 500., 500., 500.];
+                    engine.compute_vort_tilt_stretch(2, 2, 2, &[0.; 8], &v, &[0.; 8], &z, 100., 0.)
+                })
+                .join()
+                .unwrap()
+        })?;
+        assert_eq!(tilt, [0.; 4]);
+        assert_eq!(stretch, [0.; 4]);
+        assert!(vort.iter().all(|&value| (value - 0.01).abs() < 1e-6));
+        let peak = engine.vorticity_peak_vram_mb();
+        assert!(peak > 0.0);
+
+        let p = [100., 0., 0., 0.];
+        assert!(engine.smooth_probability_2d(2, 2, &p[..3], 1, 0.).is_err());
+        assert!(engine.telemetry().last_error.is_some());
+        let (disk, _) = engine.smooth_probability_2d(2, 2, &p, 1, 0.)?;
+        assert_eq!(disk, [100., 100., 100., 0.]);
+        let (blur, _) = engine.smooth_probability_2d(2, 2, &p, 1, 1.)?;
+        assert!(blur[3] > 0. && blur[3] < 100.);
+        assert_eq!(engine.vorticity_peak_vram_mb(), peak);
+        let telemetry = engine.telemetry();
+        assert_eq!(telemetry.ptx_kernel_launches, 5);
         assert_eq!(telemetry.last_error, None);
         Ok(())
     }

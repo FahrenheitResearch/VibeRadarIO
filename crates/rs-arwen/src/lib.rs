@@ -4,8 +4,10 @@
 
 pub mod barnes_oi;
 pub mod bootstrap;
+pub mod boundary_detect;
 pub mod bridge;
 pub mod cleanup;
+pub mod ens_probs;
 pub mod export;
 pub mod flash_da_4denvar;
 pub mod flash_da_cloud;
@@ -19,8 +21,11 @@ pub mod meso_sota;
 pub mod nowcast_flow;
 pub mod progress;
 pub mod radar_da;
+pub mod sharppyrs_engine;
+pub mod storm_tracker;
 pub mod storm_verify;
 pub mod tile_plan;
+pub mod vorticity_budget;
 pub mod wrf_patcher;
 pub mod wrfout_reader;
 pub mod wrfout_thermo;
@@ -30,6 +35,9 @@ pub use barnes_oi::{
     barnes_surface_increments_for_wrf, estimate_station_spacing_km, run_barnes_surface_analysis,
 };
 pub use bootstrap::*;
+pub use boundary_detect::{
+    BoundaryDetectConfig, BoundaryKind, MesoscaleBoundary, detect_mesoscale_boundaries,
+};
 pub use bridge::{
     ArwenEnvironment, ArwenSupervisedRun, detect_arwen_environment, generate_arwen_launch_script,
     managed_arwen_venv_dir, spawn_arwen_run,
@@ -37,6 +45,10 @@ pub use bridge::{
 pub use cleanup::{
     CleanupPolicy, CleanupReport, disk_usage_bytes, prune_ingested_wrfout, purge_run_dir,
     sweep_stale_arwen_runs,
+};
+pub use ens_probs::{
+    EnsProbConfig, EnsembleMember2D, EnsembleProbabilityGrid, compute_neighborhood_probabilities,
+    member_from_perturbation, member_from_wrf_and_meso, synthesize_perturbed_members,
 };
 pub use export::{read_vrio_file, write_cfradial_nc, write_vrio_file};
 pub use flash_da_4denvar::{
@@ -63,10 +75,18 @@ pub use nowcast_flow::{
 };
 pub use progress::{ParsedProgress, SimPhase, SimProgressTracker};
 pub use radar_da::*;
+pub use sharppyrs_engine::{
+    analyze_sounding_from_levels, analyze_sounding_from_profile, analyze_sounding_from_wrf,
+};
+pub use storm_tracker::{
+    CellTrend, ForecastConeRing, StormCellDetection, StormTrackerConfig, TrackedStormCell,
+    extract_storm_cells_from_frame, track_storm_cells,
+};
 pub use storm_verify::{
     ContingencyScores, FssScore, PairVerificationReport, verify_obs_vs_sim_frames,
 };
 pub use tile_plan::{TilePlanReport, plan_arwen_tiles, render_arwen_tiles_toml};
+pub use vorticity_budget::{VorticityBudget2D, compute_vorticity_budget_2d};
 pub use wrf_patcher::{
     ConsumerGpuPreset, ConsumerGpuTier, NowcastDomainRecommendation, auto_tier_for_vram,
     discover_overlapping_radars, patch_classic_netcdf_var_f32, read_flashda_snapshot,

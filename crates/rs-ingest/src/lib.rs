@@ -5,6 +5,7 @@ pub mod convert;
 pub mod fetch;
 pub mod presets;
 pub mod sites;
+pub mod sounding_obs;
 pub mod surface_obs;
 
 pub use convert::volume_to_compact_frame;
@@ -14,6 +15,10 @@ pub use fetch::{
 };
 pub use presets::{HISTORIC_STORM_PRESETS, StormPreset, historic_storm_presets};
 pub use sites::{SiteInfo, SiteNetwork, all_radar_sites, find_site, nearest_site, search_sites};
+pub use sounding_obs::{
+    ObservedRaobSounding, RAOB_STATIONS, RaobStation, fetch_latest_observed_raob,
+    find_raob_station, nearest_raob_station, parse_iem_raob_json, parse_uwyo_text_raob,
+};
 pub use surface_obs::{
     MetarFields, RawSurfaceOb, fetch_live_surface_obs, parse_awc_metar_json,
     parse_raw_metar_temp_dewp_wind,
@@ -87,7 +92,10 @@ mod tests {
 
         let (nearest, dist_km) = nearest_site(35.3331, -97.2778).expect("nearest site");
         assert_eq!(nearest.code, "KTLX");
-        assert!(dist_km < 1.0, "expected < 1 km to KTLX, got {dist_km:.2} km");
+        assert!(
+            dist_km < 1.0,
+            "expected < 1 km to KTLX, got {dist_km:.2} km"
+        );
 
         assert!(nearest_site(f64::NAN, 0.0).is_none());
         assert!(!default_cache_dir().as_os_str().is_empty());
@@ -115,8 +123,7 @@ mod tests {
 
     #[test]
     fn load_local_file_moore_ef5_decodes_dual_pol_sweeps_and_coords() {
-        let dir = std::env::var("VIBERADARIO_TESTDATA_DIR")
-            .unwrap_or_else(|_| String::new());
+        let dir = std::env::var("VIBERADARIO_TESTDATA_DIR").unwrap_or_else(|_| String::new());
         let path = Path::new(&dir).join("KTLX20130520_201643.trim.V06");
         if !path.is_file() {
             return;
@@ -173,8 +180,7 @@ mod tests {
 
     #[test]
     fn benchmark_load_local_dir_parallel_16_level2_storms() {
-        let dir_str = std::env::var("VIBERADARIO_TESTDATA_DIR")
-            .unwrap_or_else(|_| String::new());
+        let dir_str = std::env::var("VIBERADARIO_TESTDATA_DIR").unwrap_or_else(|_| String::new());
         let dir = Path::new(&dir_str);
         if !dir.is_dir() {
             return;

@@ -1,0 +1,403 @@
+// Contiguous [level][row][column] fields, x fastest. All three entries
+// use a one-dimensional launch with adjacent threads on adjacent cells.
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry vort_tilt_stretch_0_2km(
+    .param .u64 in_u, .param .u64 in_v, .param .u64 in_w, .param .u64 in_z,
+    .param .u64 out_tilt, .param .u64 out_stretch, .param .u64 out_vort,
+    .param .u32 nx, .param .u32 ny, .param .u32 nz,
+    .param .f32 inv_dx, .param .f32 coriolis, .param .u64 terrain,
+    .param .u32 profile
+)
+{
+    .reg .u32 tid, block, nt, i, x, y, width, height, levels, plane, k, last;
+    .reg .u64 u, v, w, z, tilt, stretch, vort, offset, row, layer;
+    .reg .u64 left, right, south, north, da, db, a, b, c, d, lo, hi, ground;
+    .reg .pred p, q, edge, found, first, top, pair, uniform_z;
+    .reg .u64 z_layer;
+    .reg .f32 idx, half_idx, ix, iy, f, z0, dz, iz, zx, zy;
+    .reg .f32 west_val, east_val, south_val, north_val, lower, upper, center;
+    .reg .f32 tx, ty, za, zb, wa, wb;
+    .reg .f32 ux, uy, uz, vx, vy, vz, wx, wy, wz;
+    .reg .f32 curl, div_h, t, s, tmax, smax, vmax;
+
+    ld.param.u32 width, [nx];
+    ld.param.u32 height, [ny];
+    ld.param.u32 levels, [nz];
+    mov.u32 tid, %tid.x;
+    mov.u32 block, %ctaid.x;
+    mov.u32 nt, %ntid.x;
+    mad.lo.u32 i, block, nt, tid;
+    mul.lo.u32 plane, width, height;
+    setp.ge.u32 p, i, plane;
+    @p ret;
+    div.u32 y, i, width;
+    rem.u32 x, i, width;
+    mul.wide.u32 offset, i, 4;
+    mul.wide.u32 row, width, 4;
+    mul.wide.u32 layer, plane, 4;
+    ld.param.u64 u, [in_u];
+    ld.param.u64 v, [in_v];
+    ld.param.u64 w, [in_w];
+    ld.param.u64 z, [in_z];
+    ld.param.u64 tilt, [out_tilt];
+    ld.param.u64 stretch, [out_stretch];
+    ld.param.u64 vort, [out_vort];
+    add.u64 u, u, offset;
+    add.u64 v, v, offset;
+    add.u64 w, w, offset;
+    ld.param.u32 last, [profile];
+    setp.ne.u32 uniform_z, last, 0;
+    @!uniform_z add.u64 z, z, offset;
+    selp.u64 z_layer, 4, layer, uniform_z;
+    add.u64 tilt, tilt, offset;
+    add.u64 stretch, stretch, offset;
+    add.u64 vort, vort, offset;
+    ld.param.f32 idx, [inv_dx];
+    ld.param.f32 f, [coriolis];
+    mul.f32 half_idx, idx, 0.5;
+
+    // Clamp each horizontal stencil at the boundary, halving its span.
+    sub.u32 last, width, 1;
+    setp.eq.u32 p, x, 0;
+    setp.eq.u32 q, x, last;
+    or.pred edge, p, q;
+    selp.u64 left, 0, 4, p;
+    selp.u64 right, 0, 4, q;
+    selp.f32 ix, idx, half_idx, edge;
+    sub.u32 last, height, 1;
+    setp.eq.u32 p, y, 0;
+    setp.eq.u32 q, y, last;
+    or.pred edge, p, q;
+    selp.u64 south, 0, row, p;
+    selp.u64 north, 0, row, q;
+    selp.f32 iy, idx, half_idx, edge;
+    // Optional ground elevation adds the terrain contribution to the
+    // horizontal height differences without changing layer membership.
+    mov.f32 tx, 0.0;
+    mov.f32 ty, 0.0;
+    ld.param.u64 ground, [terrain];
+    setp.eq.u64 p, ground, 0;
+    @p bra NO_GROUND;
+    add.u64 ground, ground, offset;
+    sub.u64 a, ground, left;
+    add.u64 b, ground, right;
+    sub.u64 c, ground, south;
+    add.u64 d, ground, north;
+    ld.global.f32 west_val, [a];
+    ld.global.f32 east_val, [b];
+    ld.global.f32 south_val, [c];
+    ld.global.f32 north_val, [d];
+    sub.f32 tx, west_val, east_val;
+    sub.f32 ty, south_val, north_val;
+NO_GROUND:
+    setp.eq.u32 pair, levels, 2;
+    sub.u32 last, levels, 1;
+    mov.u32 k, 0;
+    mov.f32 tmax, 0fFF800000;
+    mov.f32 smax, 0fFF800000;
+    mov.f32 vmax, 0fFF800000;
+
+LEVEL:
+    ld.global.f32 z0, [z];
+    setp.ge.f32 p, z0, 0.0;
+    setp.le.and.f32 p, z0, 0f44FA0000, p; // 2000 m inclusive
+    @!p bra NEXT;
+    // Three-point derivative on uneven levels. Use the first/last
+    // three points at the ends; for two levels use the same secant twice.
+    setp.eq.u32 first, k, 0;
+    setp.eq.u32 top, k, last;
+    neg.s64 da, layer;
+    mov.u64 db, layer;
+    @first mov.u64 da, layer;
+    @first add.u64 db, layer, layer;
+    @top add.u64 db, da, da;
+    @pair mov.u64 db, 0;
+    add.u64 lo, z, da;
+    add.u64 hi, z, db;
+    @!uniform_z bra LOAD_Z;
+    sub.u64 lo, z, 4;
+    add.u64 hi, z, 4;
+    @first add.u64 lo, z, 4;
+    @first add.u64 hi, z, 8;
+    @top sub.u64 hi, z, 8;
+    @pair mov.u64 hi, z;
+LOAD_Z:
+    ld.global.f32 lower, [lo];
+    ld.global.f32 upper, [hi];
+    sub.f32 za, lower, z0;
+    sub.f32 zb, upper, z0;
+    setp.lt.f32 p, za, 0.0;
+    @first setp.gt.f32 p, za, 0.0;
+    @!p bra NEXT;
+    @pair bra SECANT;
+    setp.gt.f32 p, zb, 0.0;
+    @first setp.gt.f32 p, zb, za;
+    @top setp.lt.f32 p, zb, za;
+    @!p bra NEXT;
+    sub.f32 dz, zb, za;
+    div.rn.f32 iz, 1.0, dz;
+    mul.f32 wa, zb, iz;
+    div.rn.f32 wa, wa, za;
+    neg.f32 wb, za;
+    mul.f32 wb, wb, iz;
+    div.rn.f32 wb, wb, zb;
+    bra SLOPES;
+SECANT:
+    div.rn.f32 wa, 1.0, za;
+    mov.f32 wb, 0.0;
+SLOPES:
+    mov.f32 zx, tx;
+    mov.f32 zy, ty;
+    @uniform_z bra WINDS;
+    sub.u64 a, z, left;
+    add.u64 b, z, right;
+    sub.u64 c, z, south;
+    add.u64 d, z, north;
+    ld.global.f32 west_val, [a];
+    ld.global.f32 east_val, [b];
+    ld.global.f32 south_val, [c];
+    ld.global.f32 north_val, [d];
+    // Keep the height differences unscaled until after the chain rule.
+    sub.f32 zx, west_val, east_val;
+    sub.f32 zy, south_val, north_val;
+    add.f32 zx, zx, tx;
+    add.f32 zy, zy, ty;
+
+WINDS:
+    // At constant height, D_x u = (delta_x u - u_z * delta_x z) / span_x.
+    add.u64 lo, u, da;
+    add.u64 hi, u, db;
+    sub.u64 a, u, left;
+    add.u64 b, u, right;
+    sub.u64 c, u, south;
+    add.u64 d, u, north;
+    ld.global.f32 lower, [lo];
+    ld.global.f32 upper, [hi];
+    ld.global.f32 west_val, [a];
+    ld.global.f32 east_val, [b];
+    ld.global.f32 south_val, [c];
+    ld.global.f32 north_val, [d];
+    ld.global.f32 center, [u];
+    sub.f32 lower, lower, center;
+    sub.f32 upper, upper, center;
+    mul.f32 uz, lower, wa;
+    fma.rn.f32 uz, upper, wb, uz;
+    sub.f32 ux, east_val, west_val;
+    sub.f32 uy, north_val, south_val;
+    fma.rn.f32 ux, uz, zx, ux;
+    fma.rn.f32 uy, uz, zy, uy;
+    mul.f32 ux, ux, ix;
+    mul.f32 uy, uy, iy;
+
+    add.u64 lo, v, da;
+    add.u64 hi, v, db;
+    sub.u64 a, v, left;
+    add.u64 b, v, right;
+    sub.u64 c, v, south;
+    add.u64 d, v, north;
+    ld.global.f32 lower, [lo];
+    ld.global.f32 upper, [hi];
+    ld.global.f32 west_val, [a];
+    ld.global.f32 east_val, [b];
+    ld.global.f32 south_val, [c];
+    ld.global.f32 north_val, [d];
+    ld.global.f32 center, [v];
+    sub.f32 lower, lower, center;
+    sub.f32 upper, upper, center;
+    mul.f32 vz, lower, wa;
+    fma.rn.f32 vz, upper, wb, vz;
+    sub.f32 vx, east_val, west_val;
+    sub.f32 vy, north_val, south_val;
+    fma.rn.f32 vx, vz, zx, vx;
+    fma.rn.f32 vy, vz, zy, vy;
+    mul.f32 vx, vx, ix;
+    mul.f32 vy, vy, iy;
+
+    add.u64 lo, w, da;
+    add.u64 hi, w, db;
+    sub.u64 a, w, left;
+    add.u64 b, w, right;
+    sub.u64 c, w, south;
+    add.u64 d, w, north;
+    ld.global.f32 lower, [lo];
+    ld.global.f32 upper, [hi];
+    ld.global.f32 west_val, [a];
+    ld.global.f32 east_val, [b];
+    ld.global.f32 south_val, [c];
+    ld.global.f32 north_val, [d];
+    ld.global.f32 center, [w];
+    sub.f32 lower, lower, center;
+    sub.f32 upper, upper, center;
+    mul.f32 wz, lower, wa;
+    fma.rn.f32 wz, upper, wb, wz;
+    sub.f32 wx, east_val, west_val;
+    sub.f32 wy, north_val, south_val;
+    fma.rn.f32 wx, wz, zx, wx;
+    fma.rn.f32 wy, wz, zy, wy;
+    mul.f32 wx, wx, ix;
+    mul.f32 wy, wy, iy;
+
+    sub.f32 curl, vx, uy;
+    add.f32 div_h, ux, vy;
+    add.f32 s, curl, f;
+    mul.f32 s, s, div_h;
+    mul.f32 s, s, 0fC7C35000; // -1e5
+    mul.f32 t, wy, uz;
+    neg.f32 t, t;
+    fma.rn.f32 t, wx, vz, t;
+    mul.f32 t, t, 0fC7C35000;
+    max.f32 tmax, tmax, t;
+    max.f32 smax, smax, s;
+    max.f32 vmax, vmax, curl;
+NEXT:
+    add.u64 u, u, layer;
+    add.u64 v, v, layer;
+    add.u64 w, w, layer;
+    add.u64 z, z, z_layer;
+    add.u32 k, k, 1;
+    setp.lt.u32 p, k, levels;
+    @p bra LEVEL;
+    // Zero only empty reductions. Negative maxima carry the dipole sign.
+    setp.gt.f32 found, tmax, 0fFF800000;
+    selp.f32 tmax, tmax, 0.0, found;
+    setp.gt.f32 found, smax, 0fFF800000;
+    selp.f32 smax, smax, 0.0, found;
+    setp.gt.f32 found, vmax, 0fFF800000;
+    selp.f32 vmax, vmax, 0.0, found;
+    st.global.f32 [tilt], tmax;
+    st.global.f32 [stretch], smax;
+    st.global.f32 [vort], vmax;
+    ret;
+}
+
+// Maximum of an exceedance percentage field over a clipped disk.
+.visible .entry prob_nmep_dilate_2d(
+    .param .u64 src, .param .u64 dst,
+    .param .u32 nx, .param .u32 ny, .param .u32 radius
+)
+{
+    .reg .u32 i, nt, tid, block, n, width, height, x, y, j;
+    .reg .s32 r, r2, dx, dy, xmin, xmax, ymin, ymax, rr, limit;
+    .reg .u64 input, output, addr;
+    .reg .f32 best, val;
+    .reg .pred p;
+    ld.param.u32 width, [nx];
+    ld.param.u32 height, [ny];
+    ld.param.s32 r, [radius];
+    ld.param.u64 input, [src];
+    ld.param.u64 output, [dst];
+    mov.u32 tid, %tid.x;
+    mov.u32 nt, %ntid.x;
+    mov.u32 block, %ctaid.x;
+    mad.lo.u32 i, block, nt, tid;
+    mul.lo.u32 n, width, height;
+    setp.ge.u32 p, i, n;
+    @p ret;
+    div.u32 y, i, width;
+    rem.u32 x, i, width;
+    mul.lo.s32 r2, r, r;
+    neg.s32 limit, r;
+    neg.s32 xmin, x;
+    max.s32 xmin, xmin, limit;
+    neg.s32 ymin, y;
+    max.s32 ymin, ymin, limit;
+    sub.s32 xmax, width, x;
+    sub.s32 xmax, xmax, 1;
+    min.s32 xmax, xmax, r;
+    sub.s32 ymax, height, y;
+    sub.s32 ymax, ymax, 1;
+    min.s32 ymax, ymax, r;
+    mov.f32 best, 0.0;
+    mov.s32 dy, ymin;
+DISK_ROW:
+    mul.lo.s32 rr, dy, dy;
+    sub.s32 rr, r2, rr;
+    mad.lo.s32 j, dy, width, i;
+    add.s32 j, j, xmin;
+    mad.wide.u32 addr, j, 4, input;
+    mov.s32 dx, xmin;
+DISK_COL:
+    mul.lo.s32 limit, dx, dx;
+    setp.le.s32 p, limit, rr;
+    @p ld.global.f32 val, [addr];
+    @p max.f32 best, best, val;
+    add.u64 addr, addr, 4;
+    add.s32 dx, dx, 1;
+    setp.le.s32 p, dx, xmax;
+    @p bra DISK_COL;
+    add.s32 dy, dy, 1;
+    setp.le.s32 p, dy, ymax;
+    @p bra DISK_ROW;
+    min.f32 best, best, 0f42C80000;
+    mad.wide.u32 addr, i, 4, output;
+    st.global.f32 [addr], best;
+    ret;
+}
+
+// One pass along lines of length len, with stride in floats. Reflect
+// about the outer cell faces: ... b a | a b c | c b ... . This symmetric
+// extension conserves mass even if a line is shorter than the filter.
+.visible .entry prob_gauss_sep_1d(
+    .param .u64 src, .param .u64 dst, .param .u32 cells,
+    .param .u32 len, .param .u32 stride, .param .u32 radius,
+    .param .f32 log2_scale
+)
+{
+    .reg .u32 i, nt, tid, block, n, size, step, pos, base, j;
+    .reg .s32 r, tap, phase, period, mirror;
+    .reg .u64 input, output, addr;
+    .reg .f32 sum, norm, val, weight, scale;
+    .reg .pred p;
+    ld.param.u32 n, [cells];
+    mov.u32 tid, %tid.x;
+    mov.u32 nt, %ntid.x;
+    mov.u32 block, %ctaid.x;
+    mad.lo.u32 i, block, nt, tid;
+    setp.ge.u32 p, i, n;
+    @p ret;
+    ld.param.u64 input, [src];
+    ld.param.u64 output, [dst];
+    ld.param.u32 size, [len];
+    ld.param.u32 step, [stride];
+    ld.param.s32 r, [radius];
+    ld.param.f32 scale, [log2_scale];
+    div.u32 pos, i, step;
+    rem.u32 pos, pos, size;
+    mul.lo.u32 base, pos, step;
+    sub.u32 base, i, base;
+    add.s32 period, size, size;
+    sub.s32 phase, pos, r;
+    rem.s32 phase, phase, period;
+    setp.lt.s32 p, phase, 0;
+    @p add.s32 phase, phase, period;
+    neg.s32 tap, r;
+    mov.f32 sum, 0.0;
+    mov.f32 norm, 0.0;
+GAUSS_TAP:
+    sub.s32 mirror, period, 1;
+    sub.s32 mirror, mirror, phase;
+    min.s32 j, phase, mirror;
+    mad.lo.u32 j, j, step, base;
+    mad.wide.u32 addr, j, 4, input;
+    ld.global.f32 val, [addr];
+    cvt.rn.f32.s32 weight, tap;
+    mul.f32 weight, weight, weight;
+    mul.f32 weight, weight, scale;
+    ex2.approx.f32 weight, weight;
+    add.f32 norm, norm, weight;
+    fma.rn.f32 sum, val, weight, sum;
+    add.s32 phase, phase, 1;
+    setp.eq.s32 p, phase, period;
+    @p mov.s32 phase, 0;
+    add.s32 tap, tap, 1;
+    setp.le.s32 p, tap, r;
+    @p bra GAUSS_TAP;
+    div.rn.f32 sum, sum, norm;
+    min.f32 sum, sum, 0f42C80000;
+    mad.wide.u32 addr, i, 4, output;
+    st.global.f32 [addr], sum;
+    ret;
+}

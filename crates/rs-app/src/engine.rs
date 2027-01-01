@@ -3,6 +3,7 @@
 //! async background data ingest, RTX VRAM preloading, and signature detection.
 
 use std::collections::{HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rayon::prelude::*;
 use rs_arwen::barnes_oi::{BarnesConfig, SurfaceStationOb, run_barnes_surface_analysis};
 use rs_arwen::cleanup::{
     CleanupPolicy, prune_ingested_wrfout, purge_run_dir, sweep_stale_arwen_runs,
@@ -29,7 +31,9 @@ use rs_cuda::CudaEngine;
 use rs_ingest::{IngestError, SiteNetwork};
 use rs_map::{AlertManager, BasemapStyle, TileManager, VectorTileManager};
 
+use crate::crash_guard::guard_ui_pass;
 use crate::state::{DataFeedMode, UiAction, UiCommand, UiState};
+use crate::toasts::ToastKind;
 
 /// Maximum number of compact radar volumes held simultaneously in system RAM.
 pub const FRAME_RING_CAPACITY: usize = 6000;
@@ -135,7 +139,7 @@ pub struct PaneTextureSlot {
 /// Asynchronous events sent from background ingest / VRAM preload workers back to the UI thread.
 enum EngineEvent {
     ObsCompareFrame(Arc<CompactFrame>),
-    ObsCompareDone(String),
+    ObsCompareDone(Result<String, String>),
     ReplaceFrames {
         frames: Vec<Arc<CompactFrame>>,
         status: String,
@@ -152,6 +156,7 @@ enum EngineEvent {
     Finished {
         status: String,
     },
+    Warning(String),
     Error(String),
     ArwenScan {
         frame: Arc<CompactFrame>,
@@ -187,14 +192,43 @@ struct TrackKey {
 
 // These jobs are independent of feed changes and have their own event channel.
 enum BackgroundResult {
+    Warning(String),
+    SharpAnalysis(u64, Result<Box<rs_core::SharpSoundingAnalysis>, String>),
     Reclaimed(u64),
     Barnes(u64, Result<(Arc<MesoGrid2D>, String), String>),
     CudaReady(Result<Arc<CudaEngine>, String>),
-    Tracks(TrackKey, Vec<RotationTrackPoint>),
-    Probe(u64, Box<ArwenBootstrapStatus>),
+    Tracks(TrackKey, Result<Vec<RotationTrackPoint>, String>),
+    Probe(u64, Result<Box<ArwenBootstrapStatus>, String>),
     InstallProgress(String, f32),
     Installed(Result<String, String>),
     Export(Result<PathBuf, String>),
+}
+
+// Route both OS thread creation failures and unwinds through each job's
+// normal completion channel so pending flags and progress indicators recover.
+fn spawn_worker<E: Send + 'static>(
+    name: &'static str,
+    ctx: &egui::Context,
+    tx: &Sender<E>,
+    failure: impl Fn(String) -> E + Copy + Send + 'static,
+    work: impl FnOnce() + Send + 'static,
+) -> Option<thread::JoinHandle<()>> {
+    let errors = tx.clone();
+    let repaint = ctx.clone();
+    let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+        if catch_unwind(AssertUnwindSafe(work)).is_err() {
+            let _ = errors.send(failure(format!("{name} stopped unexpectedly")));
+            repaint.request_repaint();
+        }
+    });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            let _ = tx.send(failure(format!("Could not start {name}: {err}")));
+            ctx.request_repaint();
+            None
+        }
+    }
 }
 
 fn update_texture(
@@ -205,6 +239,16 @@ fn update_texture(
     height: u32,
     rgba: &[u8],
 ) {
+    if width == 0
+        || height == 0
+        || (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            != Some(rgba.len())
+    {
+        *texture = None;
+        return;
+    }
     let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
     if let Some(handle) = texture {
         handle.set(image, egui::TextureOptions::LINEAR);
@@ -251,7 +295,15 @@ impl ObsWindow {
         let cycle = cfg.reanalysis_cycle_utc.trim();
         let window = if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
             let pad = chrono::Duration::minutes(15);
-            Self::Archive(first.timestamp_utc - pad, last.timestamp_utc + pad)
+            Self::Archive(
+                first
+                    .timestamp_utc
+                    .checked_sub_signed(pad)
+                    .ok_or("Invalid first scan time")?,
+                last.timestamp_utc
+                    .checked_add_signed(pad)
+                    .ok_or("Invalid last scan time")?,
+            )
         } else if cycle.eq_ignore_ascii_case("latest") {
             Self::Live
         } else {
@@ -285,6 +337,60 @@ struct MesoCacheKey {
     barbs: bool,
 }
 
+// Move completed overlays between the active UI and a bounded replay cache.
+// Only the small analysis results survive scrubbing, never the source volumes.
+struct OverlayCache<K, T> {
+    active: Option<K>,
+    recent: VecDeque<(K, Vec<T>)>,
+}
+
+impl<K: Eq, T> OverlayCache<K, T> {
+    fn new() -> Self {
+        Self {
+            active: None,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// Return true only when the new selection needs to be computed.
+    fn select(&mut self, key: Option<K>, displayed: &mut Vec<T>) -> bool {
+        if self.active == key {
+            if key.is_none() {
+                displayed.clear();
+            }
+            return false;
+        }
+        let Some(key) = key else {
+            self.active = None;
+            self.recent.clear();
+            displayed.clear();
+            return false;
+        };
+        let cached = self
+            .recent
+            .iter()
+            .position(|(k, _)| *k == key)
+            .and_then(|i| self.recent.remove(i));
+        if let Some(old) = self.active.replace(key) {
+            self.recent.push_front((old, std::mem::take(displayed)));
+            self.recent.truncate(32);
+        }
+        if let Some((_, values)) = cached {
+            *displayed = values;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct StormWindow {
+    count: usize,
+    // Include each source ID so a replaced or evicted scan cannot leave stale tracks.
+    ids: [Option<u64>; 6],
+}
+
 struct AtomicFlagGuard(Arc<AtomicBool>);
 
 impl Drop for AtomicFlagGuard {
@@ -309,6 +415,10 @@ pub struct RadarEngine {
     pub alert_manager: Arc<AlertManager>,
     pub mping_manager: Arc<rs_map::MpingManager>,
     pub rotation_tracks: Vec<RotationTrackPoint>,
+    toast_queue: Vec<(ToastKind, String, Option<String>)>,
+    sharp_generation: u64,
+    storms: OverlayCache<StormWindow, rs_arwen::TrackedStormCell>,
+    boundaries: OverlayCache<u64, rs_arwen::MesoscaleBoundary>,
     track_key: Option<TrackKey>,
     tracks_pending: bool,
     pub arwen_status: ArwenStatus,
@@ -375,7 +485,10 @@ impl ShowcaseCache {
                 .map(|entry| entry.path())
                 .filter(|p| {
                     p.file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with("KTLX20130520_"))
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_prefix("KTLX20130520_"))
+                        .and_then(|suffix| suffix.get(..6))
+                        .is_some_and(|time| ("192000"..="210000").contains(&time))
                 })
                 .collect();
             paths.sort();
@@ -385,36 +498,51 @@ impl ShowcaseCache {
         })
     }
 
-    fn window() -> (DateTime<Utc>, DateTime<Utc>) {
-        parse_archive_window_utc("2013-05-20", "14:00", "23:59")
-            .expect("fixed Moore archive window")
+    fn window() -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
+        // Ingest keeps the latest N scans. Include the Moore preset plus
+        // 25 minutes of development, even with a full day of scans on disk.
+        parse_archive_window_utc("2013-05-20", "19:20", "21:00")
     }
 
     fn load(path: &Path) -> Option<Arc<CompactFrame>> {
-        let frame = rs_ingest::load_local_file(path).ok()?;
-        let (start, end) = Self::window();
+        // Skip a damaged cached volume without aborting the remaining loop.
+        let frame = catch_unwind(|| rs_ingest::load_local_file(path))
+            .ok()?
+            .ok()?;
+        let (start, end) = Self::window().ok()?;
         (frame.site_id == "KTLX" && (start..=end).contains(&frame.timestamp_utc)).then_some(frame)
     }
 }
 
 impl RadarEngine {
+    pub fn take_toast_events(&mut self) -> Vec<(ToastKind, String, Option<String>)> {
+        std::mem::take(&mut self.toast_queue)
+    }
+
+    fn toast(&mut self, kind: ToastKind, title: &str, detail: impl Into<String>) {
+        self.toast_queue
+            .push((kind, title.into(), Some(detail.into())));
+    }
+
     /// Start with a real local volume if configured, otherwise wait for archive ingest.
     pub fn new(state: &mut UiState, repaint_ctx: egui::Context) -> Self {
         state.render_mode = RenderMode::CpuRayon;
         let (background_tx, background_rx) = mpsc::channel();
         let tx = background_tx.clone();
         let ctx = repaint_ctx.clone();
-        let cuda_init_error = thread::Builder::new()
-            .name("rs-cuda-init".into())
-            .spawn(move || {
+        spawn_worker(
+            "rs-cuda-init",
+            &repaint_ctx,
+            &background_tx,
+            |err| BackgroundResult::CudaReady(Err(err)),
+            move || {
                 let result = CudaEngine::try_init()
                     .map(Arc::new)
                     .map_err(|e| e.to_string());
                 let _ = tx.send(BackgroundResult::CudaReady(result));
                 ctx.request_repaint();
-            })
-            .err()
-            .map(|e| e.to_string());
+            },
+        );
 
         let tiles_cache_dir = rs_ingest::default_cache_dir().join("tiles");
         let tile_manager = Arc::new(TileManager::new(tiles_cache_dir.clone()));
@@ -446,7 +574,7 @@ impl RadarEngine {
         let env_seed = std::env::var(SEED_ENV_VAR).ok();
         if let Some(ref p) = env_seed
             && Path::new(p).is_file()
-            && let Ok(frame) = rs_ingest::load_local_file(Path::new(p))
+            && let Ok(Ok(frame)) = catch_unwind(|| rs_ingest::load_local_file(Path::new(p)))
         {
             state.current_site_id = frame.site_id.clone();
             state.feed_mode = DataFeedMode::Local;
@@ -474,6 +602,10 @@ impl RadarEngine {
         let mut engine = Self {
             mping_manager: Arc::new(rs_map::MpingManager::new()),
             rotation_tracks: Vec::new(),
+            toast_queue: Vec::new(),
+            sharp_generation: 0,
+            storms: OverlayCache::new(),
+            boundaries: OverlayCache::new(),
             track_key: None,
             tracks_pending: false,
             arwen_status: ArwenStatus {
@@ -507,7 +639,7 @@ impl RadarEngine {
             obs_request: None,
             sim_grids: VecDeque::new(),
             cuda: None,
-            cuda_init_error,
+            cuda_init_error: None,
             tile_manager,
             vector_tile_manager,
             alert_manager,
@@ -550,7 +682,13 @@ impl RadarEngine {
         ctx: &egui::Context,
         cache: thread::JoinHandle<ShowcaseCache>,
     ) {
-        let (start_utc, end_utc) = ShowcaseCache::window();
+        let (start_utc, end_utc) = match ShowcaseCache::window() {
+            Ok(window) => window,
+            Err(err) => {
+                state.status_banner = err;
+                return;
+            }
+        };
         self.cancel_active_job();
         state.current_site_id = "KTLX".to_owned();
         state.feed_mode = DataFeedMode::Archive;
@@ -559,93 +697,119 @@ impl RadarEngine {
         state.camera.focus_site(35.3331, -97.2778, 7.8);
         self.auto_play_armed = true;
 
-        let max_frames = 180usize.min(self.ring.capacity_limit());
+        let max_frames = 24usize.min(self.ring.capacity_limit());
         state.loading_progress = Some((
             0,
             max_frames,
             "KTLX · Listing archived Level II volumes…".to_owned(),
         ));
-        state.status_banner = "Moore EF5 · KTLX · 2013-05-20 14:00–23:59 UTC".to_owned();
+        state.status_banner = "Moore EF5 · KTLX · 2013-05-20 19:20–21:00 UTC".to_owned();
 
         let cancel = self.begin_job();
         let tx = self.tx_events.clone();
         let ctx_bg = ctx.clone();
 
-        let _ = thread::Builder::new()
-            .name("rs-startup-showcase".to_owned())
-            .spawn(move || {
-                let first_pushed = AtomicBool::new(false);
+        spawn_worker(
+            "rs-startup-showcase",
+            &self.repaint_ctx,
+            &self.tx_events,
+            EngineEvent::Error,
+            move || {
                 let t0 = Instant::now();
-                let publish = |frame: Arc<CompactFrame>, done, total, status| {
-                    if cancel.load(Ordering::Relaxed) { return; }
-                    let first = !first_pushed.swap(true, Ordering::AcqRel);
+                // Count disk and network scans together. Serialize the first send
+                // so an out-of-order callback cannot clear a previously sent scan.
+                let published = parking_lot::Mutex::new(HashSet::new());
+                let publish = |frame: Arc<CompactFrame>, status: String| {
+                    let mut times = published.lock();
+                    if cancel.load(Ordering::Relaxed)
+                        || times.len() >= max_frames
+                        || !times.insert(frame.timestamp_utc)
+                    {
+                        return;
+                    }
+                    let done = times.len();
                     let _ = tx.send(EngineEvent::PushFrame {
                         frame,
-                        progress: Some((done, total, status)),
-                        jump_to_new: first,
-                        clear_ring_first: first,
+                        progress: Some((done, max_frames, status)),
+                        jump_to_new: done == 1,
+                        clear_ring_first: done == 1,
                     });
+                    drop(times);
                     ctx_bg.request_repaint();
                 };
-                // Publish from disk before S3 listing. Keep this frame's id
-                // stable if the archive returns the same scan again.
-                let cached = cache.join().unwrap_or_default();
-                let first_time = cached.first.map(|frame| {
-                    let timestamp = frame.timestamp_utc;
-                    publish(frame, 1, max_frames, "KTLX · Disk cache".into());
-                    timestamp
+                let cached = cache.join().unwrap_or_else(|_| {
+                    let _ = tx.send(EngineEvent::Warning(
+                        "Local preview failed, trying the archive".into(),
+                    ));
+                    ShowcaseCache::default()
                 });
-                if cancel.load(Ordering::Relaxed) { return; }
-                let res = rs_ingest::fetch_archive_window_parallel(
-                    "KTLX",
-                    start_utc,
-                    end_utc,
-                    max_frames,
-                    None,
-                    &cancel,
-                    |frame, prog| {
-                        if Some(frame.timestamp_utc) != first_time {
-                            publish(frame, prog.completed, prog.total, prog.status);
-                        }
-                    },
-                );
-
-                if !cancel.load(Ordering::Relaxed) {
-                    match res {
-                        Ok(frames) => {
-                            let secs = t0.elapsed().as_secs_f64();
-                            let total_sweeps: usize = frames.iter().map(|f| f.sweeps.len()).sum();
-                            let _ = tx.send(EngineEvent::Finished {
-                                status: format!(
-                                    "Moore EF5 Outbreak: {} real NEXRAD volumes ({total_sweeps} sweeps) loaded in {secs:.1}s",
-                                    frames.len(),
-                                ),
-                            });
-                        }
-                        Err(IngestError::Cancelled) => {}
-                        Err(err) => {
-                            // The S3 listing can fail even with a complete local cache.
-                            let mut loaded = usize::from(first_time.is_some());
-                            let total = (loaded + cached.remaining.len()).min(max_frames);
-                            for path in cached.remaining {
-                                if cancel.load(Ordering::Relaxed) { return; }
-                                if let Some(frame) = ShowcaseCache::load(&path) {
-                                    loaded += 1;
-                                    publish(frame, loaded, total, "KTLX · Disk cache".into());
-                                    if loaded == max_frames { break; }
-                                }
-                            }
-                            let event = if loaded > 0 {
-                                EngineEvent::Finished { status: format!("Moore EF5 · {loaded} cached KTLX volumes") }
-                            } else {
-                                EngineEvent::Error(format!("KTLX archive unavailable: {err}"))
-                            };
-                            let _ = tx.send(event);
-                        }
+                if let Some(frame) = cached.first {
+                    publish(frame, "KTLX · Disk cache".into());
+                }
+                // Limit simultaneous full-resolution decoder scratch buffers.
+                // A complete cache can play without waiting for an S3 listing.
+                let load = |path: &PathBuf| {
+                    if !cancel.load(Ordering::Relaxed)
+                        && published.lock().len() < max_frames
+                        && let Some(frame) = ShowcaseCache::load(path)
+                    {
+                        publish(frame, "KTLX · Disk cache".into());
+                    }
+                };
+                let paths = cached.remaining.as_slice();
+                if !paths.is_empty() {
+                    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+                        pool.install(|| paths.par_iter().for_each(load));
+                    } else {
+                        paths.iter().for_each(load);
                     }
                 }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                // The archive loader creates one decoder per selected object.
+                // Limit cold-cache scratch space too, without restricting manual loads.
+                let mut start = start_utc;
+                while start < end_utc && published.lock().len() < max_frames {
+                    let end = start
+                        .checked_add_signed(chrono::Duration::minutes(20))
+                        .unwrap_or(end_utc)
+                        .min(end_utc);
+                    let res = rs_ingest::fetch_archive_window_parallel(
+                        "KTLX",
+                        start,
+                        end,
+                        5.min(max_frames),
+                        None,
+                        &cancel,
+                        |frame, prog| publish(frame, prog.status),
+                    );
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Err(err) = res {
+                        if published.lock().is_empty() {
+                            let _ = tx.send(EngineEvent::Error(format!(
+                                "KTLX archive unavailable: {err}"
+                            )));
+                            ctx_bg.request_repaint();
+                            return;
+                        }
+                        let _ = tx.send(EngineEvent::Warning(format!(
+                            "Using available KTLX scans: {err}"
+                        )));
+                        break;
+                    }
+                    start = end;
+                }
+                let count = published.lock().len();
+                let secs = t0.elapsed().as_secs_f64();
+                let _ = tx.send(EngineEvent::Finished {
+                    status: format!("Moore EF5 · {count} KTLX volumes loaded in {secs:.1}s"),
+                });
                 ctx_bg.request_repaint();
-            });
+            },
+        );
     }
 
     /// In comparison the simulation is the playback clock, even after a feed switch.
@@ -678,8 +842,9 @@ impl RadarEngine {
         // observation when the two distances are exactly equal.
         let frames = self.obs_ring.frames();
         let i = frames.partition_point(|f| f.timestamp_utc < sim.timestamp_utc);
-        let obs = frames[..i]
-            .last()
+        let obs = i
+            .checked_sub(1)
+            .and_then(|prev| frames.get(prev))
             .into_iter()
             .chain(frames.get(i))
             .min_by_key(|f| (sim.timestamp_utc - f.timestamp_utc).abs())
@@ -698,9 +863,9 @@ impl RadarEngine {
                 (report.obs_frame_id, report.sim_frame_id) == (obs.id, sim.id)
             }) {
                 // Shared 384 km square at 2 km resolution.
-                state.verify_report = Some(rs_arwen::storm_verify::verify_obs_vs_sim_frames(
-                    &obs, &sim, 192, 192.0,
-                ));
+                state.verify_report = guard_ui_pass("compare verification", || {
+                    rs_arwen::storm_verify::verify_obs_vs_sim_frames(&obs, &sim, 192, 192.0)
+                });
             }
         } else {
             state.verify_report = None;
@@ -721,6 +886,7 @@ impl RadarEngine {
         let (site, window) = match ObsWindow::for_sim(&self.sim_ring, &state.arwen_config) {
             Ok(request) => request,
             Err(message) => {
+                self.toast(ToastKind::Warn, "NEXRAD Matching", &message);
                 state.status_banner = message;
                 return;
             }
@@ -734,9 +900,12 @@ impl RadarEngine {
         });
         state.status_banner = format!("Matching {site} NEXRAD scans to ArWen…");
         let ctx = self.repaint_ctx.clone();
-        let worker = thread::Builder::new()
-            .name("rs-compare-nexrad".into())
-            .spawn(move || {
+        spawn_worker(
+            "rs-compare-nexrad",
+            &self.repaint_ctx,
+            &tx.clone(),
+            |err| EngineEvent::ObsCompareDone(Err(err)),
+            move || {
                 let publish = |frame| {
                     if !cancel.load(Ordering::Acquire) {
                         let _ = tx.send(EngineEvent::ObsCompareFrame(frame));
@@ -766,16 +935,13 @@ impl RadarEngine {
                     }
                 };
                 let status = match result {
-                    Ok(n) => format!("{site} · {n} matching NEXRAD scans"),
-                    Err(err) => format!("Could not match {site} NEXRAD scans: {err}"),
+                    Ok(n) => Ok(format!("{site} · {n} matching NEXRAD scans")),
+                    Err(err) => Err(format!("Could not match {site} NEXRAD scans: {err}")),
                 };
                 let _ = tx.send(EngineEvent::ObsCompareDone(status));
                 ctx.request_repaint();
-            });
-        if let Err(err) = worker {
-            self.obs_request = None;
-            state.status_banner = format!("Could not start NEXRAD matching: {err}");
-        }
+            },
+        );
     }
 
     /// Currently displayed radar frame, if the ring is non-empty.
@@ -879,6 +1045,11 @@ impl RadarEngine {
             self.arwen_cancel = None;
         }
         let Some(first) = frames.first() else {
+            self.toast(
+                ToastKind::Warn,
+                "FlashDA",
+                "Nowcast needs radar reflectivity",
+            );
             self.arwen_progress(
                 state,
                 if standalone { "error" } else { "" },
@@ -948,7 +1119,10 @@ impl RadarEngine {
                 }
                 EngineEvent::ObsCompareDone(status) => {
                     self.obs_request = None;
-                    state.status_banner = status;
+                    state.status_banner = status.unwrap_or_else(|err| {
+                        self.toast(ToastKind::Warn, "NEXRAD Matching", &err);
+                        err
+                    });
                 }
                 EngineEvent::ArwenScan {
                     frame,
@@ -1012,6 +1186,14 @@ impl RadarEngine {
                         telemetry,
                         nowcast_frames,
                     } = *output;
+                    self.toast(
+                        ToastKind::Success,
+                        "FlashDA + 4DEnVar Complete",
+                        format!(
+                            "Cycle {} · {} superobs · {:.1} ms",
+                            telemetry.cycle_index, telemetry.superobs_count, telemetry.total_da_ms
+                        ),
+                    );
                     self.arwen_status.da = telemetry;
                     self.arwen_status.da.active = false;
                     state.last_da_increments = Some(increments_2d);
@@ -1033,8 +1215,14 @@ impl RadarEngine {
                         }
                     }
                 }
-                EngineEvent::ArwenExported(count) => self.arwen_status.files_exported += count,
+                EngineEvent::ArwenExported(count) => {
+                    self.arwen_status.files_exported =
+                        self.arwen_status.files_exported.saturating_add(count)
+                }
                 EngineEvent::ArwenProgress(stage, message) => {
+                    if matches!(stage.as_str(), "error" | "warn" | "warning") {
+                        self.toast(ToastKind::Warn, "ArWen", &message);
+                    }
                     self.arwen_progress(state, &stage, message);
                 }
                 EngineEvent::RadarDaProgress(progress) => {
@@ -1043,9 +1231,13 @@ impl RadarEngine {
                     self.arwen_progress(state, &progress.stage, progress.message);
                 }
                 EngineEvent::ArwenMessage(message) => {
+                    self.toast(ToastKind::Warn, "ArWen", &message);
                     self.arwen_progress(state, "", message);
                 }
                 EngineEvent::ArwenStopped(result) => {
+                    if let Err(err) = &result {
+                        self.toast(ToastKind::Error, "ArWen Run Failed", err);
+                    }
                     let stage = if result.is_ok() { "done" } else { "error" };
                     let message = result.err().unwrap_or_else(|| "ArWen run completed".into());
                     self.arwen_status.running = false;
@@ -1066,8 +1258,11 @@ impl RadarEngine {
                         state.current_frame_idx = 0;
                         self.invalidate_render_caches();
                     } else {
-                        state.current_frame_idx =
-                            if jump_to_last { self.ring.len() - 1 } else { 0 };
+                        state.current_frame_idx = if jump_to_last {
+                            self.ring.len().saturating_sub(1)
+                        } else {
+                            0
+                        };
                         if focus_site && let Some(frame) = self.ring.get(state.current_frame_idx) {
                             if !frame.site_id.is_empty() {
                                 state.current_site_id = frame.site_id.clone();
@@ -1098,8 +1293,8 @@ impl RadarEngine {
                         if jump_to_new || was_empty {
                             state.current_frame_idx = idx;
                         } else if idx <= state.current_frame_idx {
-                            state.current_frame_idx =
-                                (state.current_frame_idx + 1).min(self.ring.len() - 1);
+                            state.current_frame_idx = (state.current_frame_idx.saturating_add(1))
+                                .min(self.ring.len().saturating_sub(1));
                         }
                     }
                     if self.auto_play_armed && self.ring.len() >= 8 {
@@ -1117,7 +1312,9 @@ impl RadarEngine {
                     state.loading_progress = None;
                     state.status_banner = status;
                 }
+                EngineEvent::Warning(err) => self.toast(ToastKind::Warn, "Radar Ingest", err),
                 EngineEvent::Error(err) => {
+                    self.toast(ToastKind::Warn, "Radar Ingest", &err);
                     state.loading_progress = None;
                     state.status_banner = format!("Error: {err}");
                 }
@@ -1134,8 +1331,39 @@ impl RadarEngine {
 
         while let Ok(result) = self.background_rx.try_recv() {
             match result {
+                BackgroundResult::Warning(err) => {
+                    self.toast(ToastKind::Warn, "Background Task", err)
+                }
+                BackgroundResult::SharpAnalysis(generation, result) => {
+                    if generation != self.sharp_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(analysis) => {
+                            let detail =
+                                format!("{} · {}", analysis.station_label, analysis.valid_utc);
+                            self.toast(ToastKind::Success, "SHARPpyRS RAOB Loaded", &detail);
+                            state.status_banner = detail;
+                            state.active_sharp_analysis = Some(*analysis);
+                            state.sharppyrs_open = true;
+                            state.sounding_open = false;
+                        }
+                        Err(err) => {
+                            self.toast(ToastKind::Warn, "RAOB Sounding", &err);
+                            state.status_banner = err;
+                        }
+                    }
+                }
                 BackgroundResult::Reclaimed(bytes) => {
-                    state.disk_reclaimed_mb += bytes as f32 / (1024.0 * 1024.0);
+                    let mb = bytes as f32 / (1024.0 * 1024.0);
+                    state.disk_reclaimed_mb += mb;
+                    if mb > 1.0 {
+                        self.toast(
+                            ToastKind::Success,
+                            "C: Cache Auto-Pruned",
+                            format!("{mb:.1} MB reclaimed"),
+                        );
+                    }
                 }
                 BackgroundResult::Barnes(generation, result) => {
                     if generation != self.barnes_generation {
@@ -1143,6 +1371,7 @@ impl RadarEngine {
                     }
                     state.barnes_status = Some(match result {
                         Ok((grid, status)) => {
+                            self.toast(ToastKind::Success, "Barnes Surface OI", &status);
                             self.barnes_active = true;
                             self.current_meso_grid = Some(grid);
                             self.meso_cache_key = None;
@@ -1169,7 +1398,10 @@ impl RadarEngine {
                             state.meso.contour_field = state.meso.contour_field.filter(surface);
                             status
                         }
-                        Err(err) => format!("BARNES SFC: {err}"),
+                        Err(err) => {
+                            self.toast(ToastKind::Warn, "Barnes Surface OI", &err);
+                            format!("BARNES SFC: {err}")
+                        }
                     });
                 }
                 BackgroundResult::CudaReady(Err(err)) => self.cuda_init_error = Some(err),
@@ -1185,23 +1417,42 @@ impl RadarEngine {
                             && let Some(i) =
                                 frame.sweep_index_for(state.active_product(), state.target_tilt_deg)
                         {
-                            thread::spawn(move || {
-                                let _ = cuda.preload_sweep(frame.id, i, &frame.sweeps[i]);
-                            });
+                            spawn_worker(
+                                "rs-preload-sweep",
+                                &self.repaint_ctx,
+                                &self.background_tx,
+                                BackgroundResult::Warning,
+                                move || {
+                                    if let Some(sweep) = frame.sweeps.get(i) {
+                                        let _ = cuda.preload_sweep(frame.id, i, sweep);
+                                    }
+                                },
+                            );
                         }
                     }
                 }
                 BackgroundResult::Tracks(key, points) => {
                     self.tracks_pending = false;
                     if self.track_key == Some(key) {
-                        self.rotation_tracks = points;
+                        self.rotation_tracks = points.unwrap_or_else(|err| {
+                            self.toast(ToastKind::Warn, "Rotation Tracks", err);
+                            Vec::new()
+                        });
                     }
                 }
                 BackgroundResult::Probe(generation, health) => {
                     if generation != self.probe_generation {
                         continue;
                     }
-                    let mut health = *health;
+                    let mut health = match health {
+                        Ok(health) => *health,
+                        Err(err) => {
+                            self.arwen_status.bootstrap.probing = false;
+                            self.arwen_status.bootstrap.last_error = Some(err.clone());
+                            self.toast(ToastKind::Warn, "ArWen Probe", err);
+                            continue;
+                        }
+                    };
                     let prev = &mut self.arwen_status.bootstrap;
                     health.install_log = std::mem::take(&mut prev.install_log);
                     health.install_stage = std::mem::take(&mut prev.install_stage);
@@ -1227,6 +1478,9 @@ impl RadarEngine {
                     health.install_log.push(line);
                 }
                 BackgroundResult::Installed(result) => {
+                    if let Err(err) = &result {
+                        self.toast(ToastKind::Error, "ArWen Setup", err);
+                    }
                     self.bootstrap_cancel = None;
                     let health = &mut self.arwen_status.bootstrap;
                     health.installing = false;
@@ -1237,7 +1491,10 @@ impl RadarEngine {
                 BackgroundResult::Export(result) => {
                     state.status_banner = match result {
                         Ok(path) => format!("Saved scan to {}", path.display()),
-                        Err(err) => format!("Scan export failed: {err}"),
+                        Err(err) => {
+                            self.toast(ToastKind::Warn, "Scan Export", &err);
+                            format!("Scan export failed: {err}")
+                        }
                     };
                 }
             }
@@ -1246,6 +1503,7 @@ impl RadarEngine {
             self.probe_arwen(&state.arwen_config);
         }
         self.refresh_tracks(state);
+        self.refresh_science_overlays(state);
 
         // Quietly poll LIVE chunks every 20 seconds when in Live mode and idle.
         if state.feed_mode == DataFeedMode::Live
@@ -1263,6 +1521,12 @@ impl RadarEngine {
 
     /// Execute a UI command without ever blocking the main render loop.
     pub fn execute_command(&mut self, cmd: UiCommand, state: &mut UiState, ctx: &egui::Context) {
+        if guard_ui_pass("radar command", || self.dispatch_command(cmd, state, ctx)).is_none() {
+            state.status_banner = "Radar command failed".into();
+        }
+    }
+
+    fn dispatch_command(&mut self, cmd: UiCommand, state: &mut UiState, ctx: &egui::Context) {
         match cmd {
             UiCommand::FetchMatchingObsForSim => self.fetch_matching_obs_for_sim(state),
             UiCommand::StartArwenSim => self.start_arwen(state),
@@ -1317,6 +1581,20 @@ impl RadarEngine {
                     self.arwen_status.bootstrap.install_stage = "Cancelling…".into();
                 }
             }
+            UiCommand::FetchNearestRaob => self.fetch_raob(state, None),
+            UiCommand::FetchRaobStation(code) => self.fetch_raob(state, Some(&code)),
+            UiCommand::OpenSharpPyRs => {
+                if state.active_sharp_analysis.is_none() {
+                    let Some(profile) = state.active_sounding.as_ref() else {
+                        self.fetch_raob(state, None);
+                        return;
+                    };
+                    state.active_sharp_analysis =
+                        Some(rs_arwen::analyze_sounding_from_profile(profile, "WRF-1km"));
+                }
+                state.sharppyrs_open = true;
+            }
+            UiCommand::ComputeMeteogramAt(lat, lon) => self.compute_meteogram(state, lat, lon),
             UiCommand::ProbeSoundingAt(lat, lon) => {
                 let Some(wrf) = self
                     .current_wrf_state
@@ -1326,19 +1604,20 @@ impl RadarEngine {
                     state.status_banner = "No WRF sounding for this scan".into();
                     return;
                 };
-                if let Some(profile) =
-                    rs_arwen::extract_sounding_at(&wrf.as_thermo_view(), lat, lon)
+                if let Some(profile) = rs_arwen::extract_sounding_at_latlon(wrf.as_ref(), lat, lon)
                 {
+                    self.sharp_generation = self.sharp_generation.wrapping_add(1);
+                    state.active_sharp_analysis =
+                        Some(rs_arwen::analyze_sounding_from_profile(&profile, "WRF-1km"));
+                    state.sharppyrs_open = true;
+                    // Keep the profile available, but only open one sounding window.
                     state.active_sounding = Some(profile);
-                    state.sounding_open = true;
+                    state.sounding_open = false;
                 } else {
                     state.status_banner = "Select a point inside the WRF domain".into();
                 }
             }
-            UiCommand::ClearSounding => {
-                state.active_sounding = None;
-                state.sounding_open = false;
-            }
+            UiCommand::ClearSounding => self.clear_sounding(state),
             UiCommand::ExportCurrentFrameNc => {
                 let Some(frame) = self.focused_frame(state) else {
                     state.status_banner = "No scan loaded to export".into();
@@ -1348,11 +1627,17 @@ impl RadarEngine {
                 let tx = self.background_tx.clone();
                 let ctx = ctx.clone();
                 state.status_banner = "Exporting CfRadial scan…".into();
-                thread::spawn(move || {
-                    let result = rs_arwen::write_cfradial_nc(&frame, &dir);
-                    let _ = tx.send(BackgroundResult::Export(result));
-                    ctx.request_repaint();
-                });
+                spawn_worker(
+                    "rs-export",
+                    &self.repaint_ctx,
+                    &self.background_tx,
+                    move |err| BackgroundResult::Export(Err(err)),
+                    move || {
+                        let result = rs_arwen::write_cfradial_nc(&frame, &dir);
+                        let _ = tx.send(BackgroundResult::Export(result));
+                        ctx.request_repaint();
+                    },
+                );
             }
             UiCommand::RefreshMping => self.refresh_mping(),
             UiCommand::CopyText(text) => ctx.copy_text(text),
@@ -1423,9 +1708,12 @@ impl RadarEngine {
                 let cuda = self.cuda.clone();
                 let ctx_bg = ctx.clone();
 
-                let _ = thread::Builder::new()
-                    .name("rs-fetch-recent".to_owned())
-                    .spawn(move || {
+                spawn_worker(
+                    "rs-fetch-recent",
+                    &self.repaint_ctx,
+                    &self.tx_events,
+                    EngineEvent::Error,
+                    move || {
                         let first_pushed = AtomicBool::new(false);
                         let res = rs_ingest::fetch_recent_us_loop(
                             &us_code,
@@ -1469,7 +1757,8 @@ impl RadarEngine {
                             }
                         }
                         ctx_bg.request_repaint();
-                    });
+                    },
+                );
             }
 
             UiCommand::FetchArchiveWindow {
@@ -1484,6 +1773,7 @@ impl RadarEngine {
                         Ok(window) => window,
                         Err(msg) => {
                             state.status_banner = format!("Archive window error: {msg}");
+                            self.toast(ToastKind::Warn, "Radar Archive", &state.status_banner);
                             return;
                         }
                     };
@@ -1493,6 +1783,7 @@ impl RadarEngine {
                     .unwrap_or_else(|| site_id.trim().to_ascii_uppercase());
                 if site_code.is_empty() {
                     state.status_banner = "Archive window error: radar site ID is empty".to_owned();
+                    self.toast(ToastKind::Warn, "Radar Archive", &state.status_banner);
                     return;
                 }
 
@@ -1530,9 +1821,12 @@ impl RadarEngine {
                 let cuda = self.cuda.clone();
                 let ctx_bg = ctx.clone();
 
-                let _ = thread::Builder::new()
-                    .name("rs-fetch-archive".to_owned())
-                    .spawn(move || {
+                spawn_worker(
+                    "rs-fetch-archive",
+                    &self.repaint_ctx,
+                    &self.tx_events,
+                    EngineEvent::Error,
+                    move || {
                         let first_pushed = AtomicBool::new(false);
                         let t0 = Instant::now();
                         let res = rs_ingest::fetch_archive_window_parallel(
@@ -1582,13 +1876,15 @@ impl RadarEngine {
                             }
                         }
                         ctx_bg.request_repaint();
-                    });
+                    },
+                );
             }
 
             UiCommand::LoadLocalDir(dir) => {
                 let trimmed = dir.trim().to_owned();
                 if trimmed.is_empty() {
                     state.status_banner = "Local path is empty".to_owned();
+                    self.toast(ToastKind::Warn, "Radar Ingest", &state.status_banner);
                     return;
                 }
 
@@ -1603,9 +1899,12 @@ impl RadarEngine {
                 let cuda = self.cuda.clone();
                 let ctx_bg = ctx.clone();
 
-                let _ = thread::Builder::new()
-                    .name("rs-load-local".to_owned())
-                    .spawn(move || {
+                spawn_worker(
+                    "rs-load-local",
+                    &self.repaint_ctx,
+                    &self.tx_events,
+                    EngineEvent::Error,
+                    move || {
                         let path = Path::new(&trimmed);
                         let t0 = Instant::now();
 
@@ -1664,7 +1963,8 @@ impl RadarEngine {
                                 ctx_bg.request_repaint();
                             }
                         }
-                    });
+                    },
+                );
             }
 
             UiCommand::CancelLoading => {
@@ -1709,9 +2009,12 @@ impl RadarEngine {
                 let tx = self.tx_events.clone();
                 let ctx_bg = ctx.clone();
 
-                let _ = thread::Builder::new()
-                    .name("rs-vram-preload".to_owned())
-                    .spawn(move || {
+                spawn_worker(
+                    "rs-vram-preload",
+                    &self.repaint_ctx,
+                    &self.tx_events,
+                    EngineEvent::Error,
+                    move || {
                         let t0 = Instant::now();
                         let mut sweeps_loaded = 0usize;
                         let step = if total > 64 { 25 } else { 1 };
@@ -1720,7 +2023,7 @@ impl RadarEngine {
                                 return;
                             }
                             match cuda_arc.preload_frame(frame) {
-                                Ok(n) => sweeps_loaded += n,
+                                Ok(n) => sweeps_loaded = sweeps_loaded.saturating_add(n),
                                 Err(err) => {
                                     let _ = tx.send(EngineEvent::Error(format!(
                                         "VRAM preload failed: {err}"
@@ -1751,7 +2054,8 @@ impl RadarEngine {
                             });
                             ctx_bg.request_repaint();
                         }
-                    });
+                    },
+                );
             }
 
             UiCommand::ClearVramCache => {
@@ -1780,52 +2084,184 @@ impl RadarEngine {
             UiCommand::JumpToFrame(idx) => {
                 state.current_frame_idx = idx.min(self.timeline(state).len().saturating_sub(1));
                 self.update_verification(state);
+                self.refresh_science_overlays(state);
             }
         }
     }
 
+    fn clear_sounding(&mut self, state: &mut UiState) {
+        self.sharp_generation = self.sharp_generation.wrapping_add(1);
+        state.active_sounding = None;
+        state.sounding_open = false;
+        state.active_sharp_analysis = None;
+        state.sharppyrs_open = false;
+    }
+
+    fn fetch_raob(&mut self, state: &mut UiState, code: Option<&str>) {
+        use rs_ingest::sounding_obs::{fetch_latest_observed_raob, find_raob_station};
+        self.sharp_generation = self.sharp_generation.wrapping_add(1);
+        let generation = self.sharp_generation;
+        let (lat, lon) = match code {
+            Some(code) => {
+                let Some(station) = find_raob_station(code.trim()) else {
+                    state.status_banner = format!("Unknown RAOB station: {code}");
+                    self.toast(ToastKind::Warn, "RAOB Sounding", &state.status_banner);
+                    return;
+                };
+                (station.lat, station.lon)
+            }
+            None => (state.camera.center_lat, state.camera.center_lon),
+        };
+        state.status_banner = "Fetching observed RAOB sounding".into();
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        spawn_worker(
+            "rs-raob",
+            &self.repaint_ctx,
+            &self.background_tx,
+            move |err| BackgroundResult::SharpAnalysis(generation, Err(err)),
+            move || {
+                // The ingest API selects the nearest station to these coordinates.
+                let result = fetch_latest_observed_raob(lat, lon).map(|raob| {
+                    Box::new(rs_arwen::analyze_sounding_from_levels(
+                        &raob.levels,
+                        raob.station.id,
+                        "NWS RAOB",
+                        &raob.valid_utc,
+                        raob.station.lat,
+                        raob.station.lon,
+                        raob.station.elev_m,
+                    ))
+                });
+                let _ = tx.send(BackgroundResult::SharpAnalysis(generation, result));
+                ctx.request_repaint();
+            },
+        );
+    }
+
+    fn compute_meteogram(&self, state: &mut UiState, lat: f64, lon: f64) {
+        // Barnes is a single observation time, independent of a retained SIM run.
+        let mut grids: Vec<_> = if self.barnes_active || self.sim_grids.is_empty() {
+            self.current_meso_grid.as_deref().into_iter().collect()
+        } else {
+            self.sim_grids
+                .iter()
+                .map(|(_, grid)| grid.as_ref())
+                .collect()
+        };
+        grids.sort_by_key(|grid| grid.timestamp_utc);
+        let mut slices = Vec::with_capacity(grids.len());
+        if let Some(first) = grids.first() {
+            for grid in &grids {
+                let lead = (grid.timestamp_utc - first.timestamp_utc).num_seconds() as f32 / 60.0;
+                slices.push((grid.timestamp_utc.format("%H:%MZ").to_string(), lead, *grid));
+            }
+        }
+        state.active_meteogram = crate::meteogram::build_meteogram_from_grids(lat, lon, &slices);
+        state.meteogram_open = state.active_meteogram.is_some();
+        if !state.meteogram_open {
+            state.status_banner = "No analysis grid covers this point".into();
+        }
+    }
+
+    fn refresh_science_overlays(&mut self, state: &mut UiState) {
+        let frames = self.timeline(state).frames();
+        let index = state.current_frame_idx.min(frames.len().saturating_sub(1));
+        let range = index.saturating_sub(5)..=index;
+        let key = (state.show_storm_cones && !frames.is_empty()).then(|| StormWindow {
+            count: frames.len(),
+            ids: std::array::from_fn(|offset| {
+                index
+                    .checked_sub(offset)
+                    .and_then(|i| frames.get(i))
+                    .map(|frame| frame.id)
+            }),
+        });
+        if self.storms.select(key, &mut state.tracked_cells) {
+            let recent: Vec<_> = self
+                .timeline(state)
+                .frames()
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .map(AsRef::as_ref)
+                .collect();
+            state.tracked_cells = guard_ui_pass("storm cell tracking", || {
+                rs_arwen::track_storm_cells(&recent, rs_arwen::StormTrackerConfig::default())
+            })
+            .unwrap_or_default();
+        }
+
+        let grid = state
+            .show_boundaries
+            .then(|| self.grid_for_frame(state))
+            .flatten()
+            .cloned();
+        if self
+            .boundaries
+            .select(grid.as_ref().map(|g| g.id), &mut state.detected_boundaries)
+            && let Some(grid) = grid
+        {
+            state.detected_boundaries = guard_ui_pass("mesoscale boundaries", || {
+                rs_arwen::detect_mesoscale_boundaries(
+                    &grid,
+                    rs_arwen::BoundaryDetectConfig::default(),
+                )
+            })
+            .unwrap_or_default();
+        }
+    }
+
     fn refresh_barnes_surface(&mut self, state: &mut UiState) {
-        self.barnes_generation += 1;
+        self.barnes_generation = self.barnes_generation.wrapping_add(1);
         let generation = self.barnes_generation;
         let (lat, lon) = (state.camera.center_lat, state.camera.center_lon);
         let tx = self.background_tx.clone();
         let ctx = self.repaint_ctx.clone();
         state.barnes_status = Some("BARNES SFC: Fetching ASOS observations".into());
-        thread::spawn(move || {
-            let result = fetch_barnes_grid(lat, lon);
-            let _ = tx.send(BackgroundResult::Barnes(generation, result));
-            ctx.request_repaint();
-        });
+        spawn_worker(
+            "rs-barnes",
+            &self.repaint_ctx,
+            &self.background_tx,
+            move |err| BackgroundResult::Barnes(generation, Err(err)),
+            move || {
+                let result = fetch_barnes_grid(lat, lon);
+                let _ = tx.send(BackgroundResult::Barnes(generation, result));
+                ctx.request_repaint();
+            },
+        );
     }
 
     fn clear_analysis(&mut self, state: &mut UiState) {
-        self.barnes_generation += 1;
+        self.barnes_generation = self.barnes_generation.wrapping_add(1);
         self.barnes_active = false;
         state.barnes_status = None;
         state.last_da_increments = None;
         self.current_meso_grid = None;
         self.current_wrf_state = None;
         self.arwen_status.meso_ready = false;
-        self.meso_cache_key = None;
-        self.meso_texture = None;
-        self.meso_contours.clear();
-        self.meso_barbs.clear();
-        self.last_meso_us = 0.0;
+        self.clear_meso_layers();
         state.meso.enabled = false;
         state.set_sounding_mode(false);
-        state.active_sounding = None;
-        state.sounding_open = false;
+        self.clear_sounding(state);
+        state.active_meteogram = None;
+        state.meteogram_open = false;
+        self.storms.select(None, &mut state.tracked_cells);
+        self.boundaries.select(None, &mut state.detected_boundaries);
     }
 
     fn remember_grid(&mut self, frame_id: u64, grid: Arc<MesoGrid2D>) {
-        // Each snapshot has 16 scalar fields and 7 coordinate / wind / radar arrays.
+        // Include all scalar fields plus the coordinate, wind and radar arrays.
         // Bound history by memory, allowing at least the newest grid at any resolution.
-        const MAX_CELLS: usize = (512 * 1024 * 1024) / (23 * size_of::<f32>());
+        const MAX_CELLS: usize =
+            (512 * 1024 * 1024) / ((MesoField::ALL.len() + 7) * size_of::<f32>());
         self.sim_grids.push_back((frame_id, grid));
-        let mut cells: usize = self.sim_grids.iter().map(|(_, g)| g.nx * g.ny).sum();
+        let mut cells = self.sim_grids.iter().fold(0usize, |n, (_, g)| {
+            n.saturating_add(g.nx.saturating_mul(g.ny))
+        });
         while self.sim_grids.len() > 1 && cells > MAX_CELLS {
             if let Some((_, old)) = self.sim_grids.pop_front() {
-                cells -= old.nx * old.ny;
+                cells = cells.saturating_sub(old.nx.saturating_mul(old.ny));
             }
         }
     }
@@ -1863,12 +2299,28 @@ impl RadarEngine {
     }
 
     pub fn ensure_meso_layers(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
-        let Some(grid) = self.grid_for_frame(state).cloned() else {
+        if guard_ui_pass("meso layers", || self.render_meso_layers(ctx, state, size)).is_none() {
+            self.clear_meso_layers();
+        }
+    }
+
+    fn clear_meso_layers(&mut self) {
+        self.meso_cache_key = None;
+        self.meso_texture = None;
+        self.meso_contours.clear();
+        self.meso_barbs.clear();
+        self.last_meso_us = 0.0;
+    }
+
+    fn render_meso_layers(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
+        let Some(grid) = self
+            .grid_for_frame(state)
+            .filter(|_| state.meso.enabled)
+            .cloned()
+        else {
+            self.clear_meso_layers();
             return;
         };
-        if !state.meso.enabled {
-            return;
-        }
         let (max_w, max_h) = Self::map_texture_limits(ctx, state);
         let (width, height) = (size.0.clamp(1, max_w), size.1.clamp(1, max_h));
         let key = MesoCacheKey {
@@ -1959,16 +2411,18 @@ impl RadarEngine {
                 );
             }
         }
-        self.meso_cache_key = Some(key);
+        self.meso_cache_key = (key.fill.is_none() || self.meso_texture.is_some()).then_some(key);
     }
 
     fn map_texture_limits(ctx: &egui::Context, state: &UiState) -> (u32, u32) {
+        let max = ctx
+            .input(|input| input.max_texture_side.min(u32::MAX as usize) as u32)
+            .max(1);
         if state.comparing() {
-            // Both sides must cover the same geographic extent on wide monitors.
-            let max = ctx.input(|input| input.max_texture_side as u32).max(64);
-            (max, max)
+            // Keep both sides aligned without allocating unbounded textures on bad input.
+            (max.min(8192), max.min(4320))
         } else {
-            (2560, 1600)
+            (max.min(2560), max.min(1600))
         }
     }
 
@@ -1976,6 +2430,21 @@ impl RadarEngine {
     /// camera, product, tilt, opacity, smoothing, dealiasing, and backend mode, and keep severe
     /// weather detections synchronized when enabled.
     pub fn ensure_pane_textures(
+        &mut self,
+        ctx: &egui::Context,
+        state: &UiState,
+        pane_sizes: &[(usize, (u32, u32))],
+    ) {
+        if guard_ui_pass("radar panes", || {
+            self.render_pane_textures(ctx, state, pane_sizes)
+        })
+        .is_none()
+        {
+            self.invalidate_render_caches();
+        }
+    }
+
+    fn render_pane_textures(
         &mut self,
         ctx: &egui::Context,
         state: &UiState,
@@ -1999,12 +2468,12 @@ impl RadarEngine {
         let cam_zoom_q = (state.camera.zoom * 100_000.0).round() as i64;
 
         for &(pane_idx, (raw_w, raw_h)) in pane_sizes {
-            if pane_idx >= self.pane_slots.len() {
+            let Some(pane) = self.pane_slots.get_mut(pane_idx) else {
                 continue;
-            }
+            };
             // Avoid rendering a hidden radar volume beneath a WOOF field.
             if plot_only && (!state.comparing() || pane_idx == 1) {
-                self.pane_slots[pane_idx] = None;
+                *pane = None;
                 continue;
             }
 
@@ -2013,19 +2482,19 @@ impl RadarEngine {
                 (Some((Some(obs), _, _)), 0) => obs,
                 (Some((_, Some(sim), _)), 1) => sim,
                 _ => {
-                    self.pane_slots[pane_idx] = None;
+                    *pane = None;
                     continue;
                 }
             };
-            let width = raw_w.clamp(64, max_w);
-            let height = raw_h.clamp(64, max_h);
+            let width = raw_w.clamp(64.min(max_w), max_w);
+            let height = raw_h.clamp(64.min(max_h), max_h);
             let product = state.pane_product(pane_idx);
 
             // A column product uses every REF tilt. Keep its cache independent of tilt selection.
             let derived = product.is_multi_tilt_derived();
             let tilt = if derived { 0.0 } else { state.target_tilt_deg };
             let Some(sweep_idx) = frame.sweep_index_for(product, tilt) else {
-                self.pane_slots[pane_idx] = None;
+                *pane = None;
                 continue;
             };
 
@@ -2056,7 +2525,7 @@ impl RadarEngine {
                 cam_zoom_q,
             };
 
-            if let Some(slot) = &self.pane_slots[pane_idx]
+            if let Some(slot) = pane.as_ref()
                 && slot.cache_key == cache_key
             {
                 continue;
@@ -2072,7 +2541,10 @@ impl RadarEngine {
                 storm_motion: state.storm_motion,
             };
 
-            let sweep = &frame.sweeps[sweep_idx];
+            let Some(sweep) = frame.sweeps.get(sweep_idx) else {
+                *pane = None;
+                continue;
+            };
             let rendered_with_cuda = if effective_mode == RenderMode::CudaPtx
                 && let Some(ref cuda) = self.cuda
             {
@@ -2120,7 +2592,8 @@ impl RadarEngine {
                 .saturating_mul(height as usize)
                 .saturating_mul(4);
             if self.reusable_rgba.len() != expected_bytes {
-                self.reusable_rgba.resize(expected_bytes, 0);
+                *pane = None;
+                continue;
             }
 
             let color_image = egui::ColorImage::from_rgba_unmultiplied(
@@ -2141,7 +2614,7 @@ impl RadarEngine {
                 None
             };
 
-            if let Some(slot) = &mut self.pane_slots[pane_idx] {
+            if let Some(slot) = pane.as_mut() {
                 slot.texture.set(color_image, tex_options);
                 slot.bounds = bounds;
                 slot.sweep_tilt_deg = sweep_tilt_deg;
@@ -2153,7 +2626,7 @@ impl RadarEngine {
                     color_image,
                     tex_options,
                 );
-                self.pane_slots[pane_idx] = Some(PaneTextureSlot {
+                *pane = Some(PaneTextureSlot {
                     texture,
                     bounds,
                     sweep_tilt_deg,
@@ -2172,14 +2645,27 @@ impl RadarEngine {
         state: &UiState,
         size: (u32, u32),
     ) {
+        if guard_ui_pass("3D volume", || {
+            self.render_volume_3d_texture(ctx, state, size)
+        })
+        .is_none()
+        {
+            self.vol3d_cache_key = None;
+            self.vol3d_texture = None;
+            self.cpu_vol3d_cache = rs_cpu::CpuVolume3dCache::new();
+        }
+    }
+
+    fn render_volume_3d_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
         let Some(frame) = self.current_frame(state).cloned() else {
             self.vol3d_texture = None;
             self.vol3d_cache_key = None;
             return;
         };
+        let (max_w, max_h) = Self::map_texture_limits(ctx, state);
         let params = Volume3DParams {
-            width: size.0.clamp(1, 2560),
-            height: size.1.clamp(1, 1600),
+            width: size.0.clamp(1, max_w.min(2560)),
+            height: size.1.clamp(1, max_h.min(1600)),
             ..state.volume_3d_params
         };
         let mode = self.effective_render_mode(state);
@@ -2213,7 +2699,7 @@ impl RadarEngine {
             params.height,
             &self.reusable_rgba,
         );
-        self.vol3d_cache_key = Some(key);
+        self.vol3d_cache_key = self.vol3d_texture.as_ref().map(|_| key);
     }
 
     pub fn vol3d_texture_id(&self) -> Option<egui::TextureId> {
@@ -2221,14 +2707,22 @@ impl RadarEngine {
     }
 
     pub fn ensure_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
+        if guard_ui_pass("RHI slice", || self.render_rhi_texture(ctx, state, size)).is_none() {
+            self.rhi_cache_key = None;
+            self.rhi_texture = None;
+        }
+    }
+
+    fn render_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
         let (Some(frame), Some(line)) = (self.focused_frame(state), state.rhi_line) else {
             self.rhi_texture = None;
             self.rhi_cache_key = None;
             return;
         };
+        let (max_w, max_h) = Self::map_texture_limits(ctx, state);
         let params = CrossSectionParams {
-            width: size.0.clamp(1, 2560),
-            height: size.1.clamp(1, 1600),
+            width: size.0.clamp(1, max_w.min(2560)),
+            height: size.1.clamp(1, max_h.min(1600)),
             ..state.rhi_params
         };
         let mode = self.effective_render_mode(state);
@@ -2256,7 +2750,7 @@ impl RadarEngine {
             params.height,
             &self.reusable_rgba,
         );
-        self.rhi_cache_key = Some(key);
+        self.rhi_cache_key = self.rhi_texture.as_ref().map(|_| key);
     }
 
     pub fn rhi_texture_id(&self) -> Option<egui::TextureId> {
@@ -2373,28 +2867,41 @@ impl RadarEngine {
         self.track_key = Some(key);
         let ctx = self.repaint_ctx.clone();
         let tx = self.background_tx.clone();
-        thread::spawn(move || {
-            let points = rs_cpu::compute_rotation_tracks(&frames, key.tilt);
-            let _ = tx.send(BackgroundResult::Tracks(key, points));
-            ctx.request_repaint();
-        });
+        spawn_worker(
+            "rs-tracks",
+            &self.repaint_ctx,
+            &self.background_tx,
+            move |err| BackgroundResult::Tracks(key, Err(err)),
+            move || {
+                let points = rs_cpu::compute_rotation_tracks(&frames, key.tilt);
+                let _ = tx.send(BackgroundResult::Tracks(key, Ok(points)));
+                ctx.request_repaint();
+            },
+        );
     }
 
     fn probe_arwen(&mut self, cfg: &ArwenRunConfig) {
         if self.bootstrap_cancel.is_some() {
             return;
         }
-        self.probe_generation += 1;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         self.arwen_status.bootstrap.probing = true;
         let generation = self.probe_generation;
         let cfg = cfg.clone();
         let tx = self.background_tx.clone();
         let ctx = self.repaint_ctx.clone();
-        thread::spawn(move || {
-            let status = rs_arwen::probe_arwen_bootstrap(&cfg.arwen_python_or_dir, &cfg.geog_root);
-            let _ = tx.send(BackgroundResult::Probe(generation, Box::new(status)));
-            ctx.request_repaint();
-        });
+        spawn_worker(
+            "rs-probe",
+            &self.repaint_ctx,
+            &self.background_tx,
+            move |err| BackgroundResult::Probe(generation, Err(err)),
+            move || {
+                let status =
+                    rs_arwen::probe_arwen_bootstrap(&cfg.arwen_python_or_dir, &cfg.geog_root);
+                let _ = tx.send(BackgroundResult::Probe(generation, Ok(Box::new(status))));
+                ctx.request_repaint();
+            },
+        );
     }
 
     fn install_arwen(&mut self, cfg: &ArwenRunConfig, task: ArwenInstallTask) {
@@ -2402,7 +2909,7 @@ impl RadarEngine {
             return;
         }
         // Discard a slower runtime probe if installation has already begun.
-        self.probe_generation += 1;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         let health = &mut self.arwen_status.bootstrap;
         health.probing = false;
         health.installing = true;
@@ -2415,17 +2922,24 @@ impl RadarEngine {
         let hint = cfg.arwen_python_or_dir.clone();
         let tx = self.background_tx.clone();
         let ctx = self.repaint_ctx.clone();
-        self.bootstrap_worker = Some(thread::spawn(move || {
-            let env = rs_arwen::install_environment(&hint);
-            let major = rs_arwen::detect_cuda_major();
-            let result =
-                rs_arwen::run_install_task(task, &env, major, &cancel, |line, fraction| {
-                    let _ = tx.send(BackgroundResult::InstallProgress(line.to_owned(), fraction));
-                    ctx.request_repaint();
-                });
-            let _ = tx.send(BackgroundResult::Installed(result));
-            ctx.request_repaint();
-        }));
+        self.bootstrap_worker = spawn_worker(
+            "rs-install",
+            &self.repaint_ctx,
+            &self.background_tx,
+            |err| BackgroundResult::Installed(Err(err)),
+            move || {
+                let env = rs_arwen::install_environment(&hint);
+                let major = rs_arwen::detect_cuda_major();
+                let result =
+                    rs_arwen::run_install_task(task, &env, major, &cancel, |line, fraction| {
+                        let _ =
+                            tx.send(BackgroundResult::InstallProgress(line.to_owned(), fraction));
+                        ctx.request_repaint();
+                    });
+                let _ = tx.send(BackgroundResult::Installed(result));
+                ctx.request_repaint();
+            },
+        );
     }
 
     fn switch_feed(&mut self, state: &mut UiState) {
@@ -2444,18 +2958,24 @@ impl RadarEngine {
         let previous = self.arwen_worker.take();
         let tx = self.background_tx.clone();
         let ctx = self.repaint_ctx.clone();
-        self.arwen_worker = Some(thread::spawn(move || {
-            if let Some(previous) = previous {
-                let _ = previous.join();
-            }
-            let cache_root = rs_ingest::default_cache_dir();
-            let report = sweep_stale_arwen_runs(&cache_root, None, &policy);
-            if report.bytes_reclaimed > 0 {
-                eprintln!("ArWen cache reclaimed {:.2} MB", report.reclaimed_mb());
-                let _ = tx.send(BackgroundResult::Reclaimed(report.bytes_reclaimed));
-                ctx.request_repaint();
-            }
-        }));
+        self.arwen_worker = spawn_worker(
+            "rs-cleanup",
+            &self.repaint_ctx,
+            &self.background_tx,
+            BackgroundResult::Warning,
+            move || {
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
+                let cache_root = rs_ingest::default_cache_dir();
+                let report = sweep_stale_arwen_runs(&cache_root, None, &policy);
+                if report.bytes_reclaimed > 0 {
+                    eprintln!("ArWen cache reclaimed {:.2} MB", report.reclaimed_mb());
+                    let _ = tx.send(BackgroundResult::Reclaimed(report.bytes_reclaimed));
+                    ctx.request_repaint();
+                }
+            },
+        );
     }
 
     fn start_arwen(&mut self, state: &mut UiState) {
@@ -2483,6 +3003,7 @@ impl RadarEngine {
         };
         if standalone && nowcast.is_none() {
             state.status_banner = "Load a radar reflectivity scan to start a nowcast".into();
+            self.toast(ToastKind::Warn, "FlashDA", &state.status_banner);
             if !self.arwen_status.running {
                 self.progress_tracker
                     .start(cfg.duration_hours, cfg.scan_interval_min);
@@ -2568,65 +3089,78 @@ impl RadarEngine {
                 .filter(|_| state.render_mode == RenderMode::CudaPtx),
             export_dir: cfg.export_radar_files.then(|| export_directory(&cfg)),
         };
-        self.arwen_worker = Some(thread::spawn(move || {
-            // Publish the entire preview in one repaint, ahead of process cleanup,
-            // runtime probing, VRAM uploads and disk I/O.
-            if let Some((prior, latest)) = nowcast
-                && !worker.cancelled()
-            {
-                let started = Instant::now();
-                let frames = rs_arwen::nowcast_flow::generate_5min_nowcast_frames(
-                    prior.as_deref(),
-                    &latest,
-                    motion,
-                    &rs_arwen::NowcastFlowConfig {
-                        total_lead_minutes: cfg.flash_da.nowcast_lead_minutes,
-                        ..Default::default()
-                    },
-                );
-                if !worker.cancelled() {
-                    worker.send(EngineEvent::ArwenNowcast {
-                        frames,
-                        base: latest.timestamp_utc,
-                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                        standalone: standalone && background.is_none(),
-                    });
-                }
-            }
-            // Reap the previous gpuwm process before launching another, off the UI thread.
-            if let Some(previous) = previous {
-                let _ = previous.join();
-            }
-            if worker.cancelled() {
-                return;
-            }
-            let result = thread::scope(|scope| {
-                // Never block the output poller on a CPU analysis. On cold
-                // starts it hands off just the first WRF Arc, then drops the
-                // sender. A failed/cancelled launch also closes the channel.
-                let mut first_wrf = None;
-                if let Some(cycle) = job
-                    && (background.is_some() || !standalone)
+        self.arwen_worker = spawn_worker(
+            "rs-arwen",
+            &self.repaint_ctx,
+            &self.tx_events,
+            |err| EngineEvent::ArwenStopped(Err(err)),
+            move || {
+                // Publish the entire preview in one repaint, ahead of process cleanup,
+                // runtime probing, VRAM uploads and disk I/O.
+                if let Some((prior, latest)) = nowcast
+                    && !worker.cancelled()
                 {
-                    let (tx, rx) = mpsc::channel();
-                    if background.is_none() {
-                        first_wrf = Some(tx);
+                    let started = Instant::now();
+                    let frames = rs_arwen::nowcast_flow::generate_5min_nowcast_frames(
+                        prior.as_deref(),
+                        &latest,
+                        motion,
+                        &rs_arwen::NowcastFlowConfig {
+                            total_lead_minutes: cfg.flash_da.nowcast_lead_minutes,
+                            ..Default::default()
+                        },
+                    );
+                    if !worker.cancelled() {
+                        worker.send(EngineEvent::ArwenNowcast {
+                            frames,
+                            base: latest.timestamp_utc,
+                            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                            standalone: standalone && background.is_none(),
+                        });
                     }
-                    let (worker, config) = (&worker, &cfg.flash_da);
-                    scope.spawn(move || {
-                        if let Some(wrf) = background.or_else(|| rx.recv().ok()) {
-                            worker.assimilate(cycle, &wrf, config, standalone);
-                        }
-                    });
                 }
-                (!standalone).then(|| worker.run(&cfg, first_wrf))
-            });
-            if let Some(result) = result
-                && !worker.cancelled()
-            {
-                worker.send(EngineEvent::ArwenStopped(result));
-            }
-        }));
+                // Reap the previous gpuwm process before launching another, off the UI thread.
+                if let Some(previous) = previous {
+                    let _ = previous.join();
+                }
+                if worker.cancelled() {
+                    return;
+                }
+                let result = thread::scope(|scope| {
+                    // Never block the output poller on a CPU analysis. On cold
+                    // starts it hands off just the first WRF Arc, then drops the
+                    // sender. A failed/cancelled launch also closes the channel.
+                    let mut first_wrf = None;
+                    if let Some(cycle) = job
+                        && (background.is_some() || !standalone)
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        if background.is_none() {
+                            first_wrf = Some(tx);
+                        }
+                        let (worker, config) = (&worker, &cfg.flash_da);
+                        thread::Builder::new()
+                            .name("rs-flash-da".into())
+                            .spawn_scoped(scope, move || {
+                                if let Some(wrf) = background.or_else(|| rx.recv().ok()) {
+                                    worker.assimilate(cycle, &wrf, config, standalone);
+                                }
+                            })
+                            .map_err(|err| format!("Could not start FlashDA: {err}"))?;
+                    }
+                    if standalone {
+                        Ok(None)
+                    } else {
+                        worker.run(&cfg, first_wrf).map(Some)
+                    }
+                });
+                if let Some(result) = result.transpose()
+                    && !worker.cancelled()
+                {
+                    worker.send(EngineEvent::ArwenStopped(result));
+                }
+            },
+        );
     }
 
     fn cancel_active_job(&mut self) {
@@ -2694,9 +3228,12 @@ impl RadarEngine {
         let cuda = self.cuda.clone();
         let ctx_bg = ctx.clone();
 
-        let _ = thread::Builder::new()
-            .name("rs-fetch-live".to_owned())
-            .spawn(move || {
+        spawn_worker(
+            "rs-fetch-live",
+            &self.repaint_ctx,
+            &self.tx_events,
+            EngineEvent::Error,
+            move || {
                 let res = if let Some(site) = rs_ingest::find_site(&site_query) {
                     rs_ingest::fetch_live_site(site, None)
                 } else {
@@ -2740,45 +3277,52 @@ impl RadarEngine {
                     }
                 }
                 ctx_bg.request_repaint();
-            });
+            },
+        );
     }
 
     fn spawn_quiet_live_poll(&self, state: &UiState) {
         let site_query = state.current_site_id.clone();
         let jump_to_new = !state.playing
-            && (self.ring.is_empty() || state.current_frame_idx + 1 >= self.ring.len());
+            && (self.ring.is_empty()
+                || state.current_frame_idx.saturating_add(1) >= self.ring.len());
         let tx = self.tx_events.clone();
         let cuda = self.cuda.clone();
         let ctx_bg = self.repaint_ctx.clone();
-        let guard_flag = Arc::clone(&self.live_poll_in_flight);
-
-        let spawned = thread::Builder::new()
-            .name("rs-live-poll".to_owned())
-            .spawn(move || {
-                let _guard = AtomicFlagGuard(guard_flag);
+        let guard = AtomicFlagGuard(self.live_poll_in_flight.clone());
+        spawn_worker(
+            "rs-live-poll",
+            &self.repaint_ctx,
+            &self.tx_events,
+            EngineEvent::Warning,
+            move || {
+                let _guard = guard;
                 let res = if let Some(site) = rs_ingest::find_site(&site_query) {
                     rs_ingest::fetch_live_site(site, None)
                 } else {
                     rs_ingest::fetch_live_us_latest(&site_query, None)
                 };
 
-                if let Ok(frame) = res {
-                    if let Some(ref cuda_arc) = cuda {
-                        let _ = cuda_arc.preload_frame(&frame);
+                let frame = match res {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let _ = tx.send(EngineEvent::Warning(format!("LIVE {site_query}: {err}")));
+                        ctx_bg.request_repaint();
+                        return;
                     }
-                    let _ = tx.send(EngineEvent::PushFrame {
-                        frame,
-                        progress: None,
-                        jump_to_new,
-                        clear_ring_first: false,
-                    });
-                    ctx_bg.request_repaint();
+                };
+                if let Some(ref cuda_arc) = cuda {
+                    let _ = cuda_arc.preload_frame(&frame);
                 }
-            });
-
-        if spawned.is_err() {
-            self.live_poll_in_flight.store(false, Ordering::Release);
-        }
+                let _ = tx.send(EngineEvent::PushFrame {
+                    frame,
+                    progress: None,
+                    jump_to_new,
+                    clear_ring_first: false,
+                });
+                ctx_bg.request_repaint();
+            },
+        );
     }
 }
 
@@ -2901,7 +3445,7 @@ impl FlashDaJob {
             if !sites.contains(site) && sites.len() >= cfg.max_radar_sites as usize {
                 continue;
             }
-            let slot = 3 - ((age.num_seconds() + 150) / 300) as u32;
+            let slot = 3u32.saturating_sub(((age.num_seconds() + 150) / 300) as u32);
             if slots.insert((site, slot)) {
                 sites.insert(site);
                 scans.push((slot, frame.clone()));
@@ -3088,7 +3632,7 @@ impl ArwenWorker {
             Hrrr1kmLive | HuntStorm | ReanalysisHistorical => {
                 rs_arwen::spawn_hrrr_or_reanalysis_run(&env, cfg, &dir)?
             }
-            WatchWrfoutDir => unreachable!("directory watch returned above"),
+            WatchWrfoutDir => return Err("Invalid model launch mode".into()),
         };
         self.watch(cfg, &dir, Some(run), first_wrf)
     }
@@ -3113,7 +3657,8 @@ impl ArwenWorker {
                     .is_ok_and(|p| dir.canonicalize().is_ok_and(|d| d == p))
             });
         let mut last_progress = None;
-        let cadence = Duration::from_secs_f32(cfg.wall_cadence_sec.clamp(0.2, 5.0));
+        let cadence = Duration::try_from_secs_f32(cfg.wall_cadence_sec.clamp(0.2, 5.0))
+            .map_err(|_| "Invalid ArWen polling cadence")?;
         let mut seen = HashSet::new();
         let mut first_time = None;
         let mut last_event_msg: Option<String> = None;
@@ -3126,14 +3671,14 @@ impl ArwenWorker {
                     let event = serde_json::from_str::<serde_json::Value>(&line).ok();
                     let stage = event
                         .as_ref()
-                        .and_then(|v| v["stage"].as_str())
+                        .and_then(|v| v.get("stage")?.as_str())
                         .unwrap_or("");
                     if matches!(stage, "done" | "completed") {
                         hunt_pending = false;
                     }
                     let message = event
                         .as_ref()
-                        .and_then(|v| v["message"].as_str())
+                        .and_then(|v| v.get("message")?.as_str())
                         .unwrap_or(&line);
                     let clipped: String = message.chars().take(500).collect();
                     last_event_msg = Some(clipped.clone());
@@ -3292,7 +3837,9 @@ pub fn parse_archive_window_utc(
     let start_utc = date.and_time(start_t).and_utc();
     let mut end_utc = date.and_time(end_t).and_utc();
     if end_utc <= start_utc {
-        end_utc += chrono::Duration::days(1);
+        end_utc = end_utc
+            .checked_add_signed(chrono::Duration::days(1))
+            .ok_or("Invalid archive end date")?;
     }
     Ok((start_utc, end_utc))
 }
@@ -3353,6 +3900,50 @@ pub fn seed_test_scan(engine: &mut RadarEngine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the complete KTLX Moore Level II disk cache"]
+    fn cached_startup_showcase_budget() {
+        let started = Instant::now();
+        let cache = ShowcaseCache::prefetch();
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        state.show_storm_cones = true;
+        engine.start_startup_showcase(&mut state, &ctx, cache);
+        assert_eq!(state.loading_progress.as_ref().map(|p| p.1), Some(24));
+        let mut playback = None;
+        while state.loading_progress.is_some() && started.elapsed() < Duration::from_secs(60) {
+            engine.poll_events(&mut state);
+            if state.playing && playback.is_none() {
+                playback = Some(started.elapsed());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "Playback {playback:?}, complete {:?}, {:.1} MiB in ring, {}",
+            started.elapsed(),
+            engine.ring.total_ram_bytes() as f64 / 1048576.,
+            state.status_banner
+        );
+        assert!(state.playing && state.loading_progress.is_none());
+        assert_eq!(engine.ring.len(), 24);
+        assert_eq!(engine.ring.capacity_limit(), FRAME_RING_CAPACITY);
+        for pass in ["initial", "replay"] {
+            let mut durations = Vec::new();
+            for index in 5..engine.ring.len() {
+                state.current_frame_idx = index;
+                let start = Instant::now();
+                engine.refresh_science_overlays(&mut state);
+                durations.push(start.elapsed());
+            }
+            durations.sort();
+            eprintln!(
+                "Six-frame tracker {pass} median {:?}",
+                durations.get(durations.len() / 2)
+            );
+        }
+    }
 
     #[test]
     fn flash_nowcast_runs_without_gpuwm_and_keeps_observations() {
@@ -3518,6 +4109,13 @@ mod tests {
             da.superobs_count > 0 && da.stage2_4denvar_ms > 0.0,
             "{da:?}"
         );
+        assert!(
+            engine
+                .take_toast_events()
+                .iter()
+                .any(|(kind, title, _)| *kind == ToastKind::Success
+                    && title == "FlashDA + 4DEnVar Complete")
+        );
         let inc = state.last_da_increments.as_ref().unwrap();
         assert_eq!((inc.nx, inc.ny), (3, 2));
         assert_eq!(engine.sim_ring.len(), 2);
@@ -3562,6 +4160,7 @@ mod tests {
     fn barnes_surface_installs_without_a_radar_volume() {
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        state.show_boundaries = true;
         engine.ring.clear();
         let reports = rs_ingest::surface_obs::parse_awc_metar_json(
             br#"[{"icaoId":"KOUN","lat":35,"lon":-97,"obsTime":1704067200,"temp":22,"dewp":14}]"#,
@@ -3587,6 +4186,142 @@ mod tests {
         assert!(state.meso.enabled && state.meso_bar_open);
         assert_eq!(state.meso.fill_field, Some(MesoField::Dewpoint2m));
         assert!(!engine.analysis_matches_frame(&state));
+        assert_eq!(engine.boundaries.active, Some(grid.id));
+        let grid = grid.clone();
+        assert!(engine.take_toast_events().iter().any(|(kind, title, _)|
+            *kind == ToastKind::Success && title == "Barnes Surface OI"));
+        let ctx = egui::Context::default();
+        engine.execute_command(UiCommand::ComputeMeteogramAt(35.0, -97.0), &mut state, &ctx);
+        assert!(state.meteogram_open);
+        assert_eq!(state.active_meteogram.as_ref().unwrap().points.len(), 1);
+        state.show_boundaries = false;
+        engine.poll_events(&mut state);
+        assert!(engine.boundaries.active.is_none() && state.detected_boundaries.is_empty());
+        let mut earlier = (*grid).clone();
+        earlier.timestamp_utc -= chrono::Duration::minutes(10);
+        engine.barnes_active = false;
+        engine.remember_grid(2, grid);
+        engine.remember_grid(1, Arc::new(earlier));
+        engine.execute_command(UiCommand::ComputeMeteogramAt(35.0, -97.0), &mut state, &ctx);
+        let points = &state.active_meteogram.as_ref().unwrap().points;
+        assert_eq!(
+            points.iter().map(|p| p.lead_minutes).collect::<Vec<_>>(),
+            [0.0, 10.0]
+        );
+        engine.execute_command(
+            UiCommand::ComputeMeteogramAt(f64::NAN, 0.0),
+            &mut state,
+            &ctx,
+        );
+        assert!(!state.meteogram_open && state.active_meteogram.is_none());
+    }
+
+    #[test]
+    fn background_toasts_and_sounding_generation() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        let tx = engine.background_tx.clone();
+        let analysis = rs_core::SharpSoundingAnalysis {
+            station_label: "OUN".into(),
+            valid_utc: "12:00Z".into(),
+            ..Default::default()
+        };
+        tx.send(BackgroundResult::SharpAnalysis(
+            engine.sharp_generation,
+            Ok(Box::new(analysis.clone())),
+        ))
+        .unwrap();
+        engine.execute_command(UiCommand::ClearSounding, &mut state, &ctx);
+        tx.send(BackgroundResult::Reclaimed(1048576)).unwrap();
+        tx.send(BackgroundResult::Reclaimed(1572864)).unwrap();
+        tx.send(BackgroundResult::Barnes(
+            engine.barnes_generation,
+            Err("offline".into()),
+        ))
+        .unwrap();
+        engine.poll_events(&mut state);
+        assert!(!state.sharppyrs_open && state.active_sharp_analysis.is_none());
+        assert_eq!(
+            engine.take_toast_events(),
+            vec![
+                (
+                    ToastKind::Success,
+                    "C: Cache Auto-Pruned".into(),
+                    Some("1.5 MB reclaimed".into())
+                ),
+                (
+                    ToastKind::Warn,
+                    "Barnes Surface OI".into(),
+                    Some("offline".into())
+                ),
+            ]
+        );
+        assert!(engine.take_toast_events().is_empty());
+        tx.send(BackgroundResult::SharpAnalysis(
+            engine.sharp_generation,
+            Ok(Box::new(analysis)),
+        ))
+        .unwrap();
+        engine.poll_events(&mut state);
+        assert!(state.sharppyrs_open && state.active_sharp_analysis.is_some());
+        assert!(
+            engine
+                .take_toast_events()
+                .iter()
+                .any(|(kind, title, _)| *kind == ToastKind::Success
+                    && title == "SHARPpyRS RAOB Loaded")
+        );
+        state.sharppyrs_open = false;
+        engine.execute_command(UiCommand::OpenSharpPyRs, &mut state, &ctx);
+        assert!(state.sharppyrs_open);
+        engine.execute_command(
+            UiCommand::FetchRaobStation("invalid-station".into()),
+            &mut state,
+            &ctx,
+        );
+        assert!(state.status_banner.contains("Unknown RAOB"));
+    }
+
+    #[test]
+    fn overlay_keys_follow_selection_toggles_and_empty_rings() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        seed_test_scan(&mut engine);
+        state.show_storm_cones = true;
+        let selection = |engine: &RadarEngine| {
+            let window = engine.storms.active.as_ref()?;
+            Some((window.count, window.ids.first().copied().flatten()?))
+        };
+        let first = engine.current_frame(&state).cloned().unwrap();
+        let mut last = (*first).clone();
+        last.timestamp_utc += chrono::Duration::minutes(5);
+        last.id = rs_core::frame::next_frame_id();
+        let last_id = last.id;
+        engine.ring.push_chronological(Arc::new(last));
+        engine.poll_events(&mut state);
+        assert_eq!(selection(&engine), Some((2, first.id)));
+        engine.execute_command(UiCommand::JumpToFrame(usize::MAX), &mut state, &ctx);
+        assert_eq!(selection(&engine), Some((2, last_id)));
+        assert_eq!(engine.storms.recent.len(), 1);
+        engine.execute_command(UiCommand::JumpToFrame(0), &mut state, &ctx);
+        assert_eq!(selection(&engine), Some((2, first.id)));
+        engine.execute_command(UiCommand::JumpToFrame(1), &mut state, &ctx);
+        engine.ensure_pane_textures(&ctx, &state, &[(usize::MAX, (0, 0))]);
+        state.show_storm_cones = false;
+        engine.poll_events(&mut state);
+        assert!(engine.storms.active.is_none() && state.tracked_cells.is_empty());
+        state.show_storm_cones = true;
+        engine.poll_events(&mut state);
+        assert_eq!(selection(&engine), Some((2, last_id)));
+        engine.ring.clear();
+        engine.poll_events(&mut state);
+        assert!(engine.storms.active.is_none() && state.tracked_cells.is_empty());
+        engine.ensure_pane_textures(&ctx, &state, &[(usize::MAX, (0, 0))]);
+        engine.ensure_volume_3d_texture(&ctx, &state, (0, 0));
+        engine.ensure_rhi_texture(&ctx, &state, (0, 0));
+        assert!(engine.rhi_texture_id().is_none() && engine.vol3d_texture_id().is_none());
     }
 
     #[test]
@@ -3617,6 +4352,9 @@ mod tests {
             .unwrap();
         engine.poll_events(&mut state);
         assert_eq!(engine.arwen_status.stage, "error");
+        assert!(engine.take_toast_events().iter().any(|(kind, _, detail)| {
+            *kind == ToastKind::Error && detail.as_deref() == Some("offline")
+        }));
         assert_eq!(engine.arwen_status.phase_step, 2);
         assert!(!engine.arwen_status.running);
     }
@@ -3723,7 +4461,7 @@ mod tests {
         for frame in [after.clone(), before.clone()] {
             tx.send(EngineEvent::ObsCompareFrame(frame)).unwrap();
         }
-        tx.send(EngineEvent::ObsCompareDone("Matched".into()))
+        tx.send(EngineEvent::ObsCompareDone(Ok("Matched".into())))
             .unwrap();
         engine.poll_events(&mut state);
         assert!(!run_cancel.load(Ordering::Acquire) && engine.arwen_status.running);
@@ -4030,10 +4768,16 @@ mod tests {
             assert!(engine.last_meso_us >= 0.0);
         }
         engine.execute_command(UiCommand::ProbeSoundingAt(36.5, -100.0), &mut state, &ctx);
-        assert!(state.sounding_open);
+        assert!(!state.sounding_open, "avoid a duplicate legacy window");
         assert_eq!(state.active_sounding.as_ref().unwrap().levels.len(), 2);
+        assert!(state.sharppyrs_open && state.active_sharp_analysis.is_some());
+        state.active_sharp_analysis = None;
+        state.sharppyrs_open = false;
+        engine.execute_command(UiCommand::OpenSharpPyRs, &mut state, &ctx);
+        assert!(state.sharppyrs_open && state.active_sharp_analysis.is_some());
         engine.execute_command(UiCommand::ClearSounding, &mut state, &ctx);
         assert!(!state.sounding_open && state.active_sounding.is_none());
+        assert!(!state.sharppyrs_open && state.active_sharp_analysis.is_none());
         engine.execute_command(UiCommand::ProbeSoundingAt(0.0, 0.0), &mut state, &ctx);
         assert!(!state.sounding_open);
 
@@ -4202,6 +4946,12 @@ mod tests {
             engine.poll_events(&mut state);
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            engine
+                .take_toast_events()
+                .iter()
+                .any(|(kind, title, _)| *kind == ToastKind::Warn && title == "Radar Ingest")
+        );
         assert!(
             state.status_banner.starts_with("Error:"),
             "expected error status banner, got: {}",

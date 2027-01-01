@@ -3,19 +3,20 @@
 use std::sync::Arc;
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2,
+    Align, Align2, Color32, FontId, Layout, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
 };
 use rs_core::{
     CrossSectionLine, CrossSectionParams, Product, haversine_bearing_km, sample_stops_with_palette,
 };
 
 use crate::theme::{
-    ACCENT_CUDA, ACCENT_CYAN, ACCENT_WARN_SVR, BG_ACTIVE, BG_CANVAS, BG_PANEL, BG_SURFACE,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect, mono_readout, pill_badge,
+    ACCENT_CUDA, ACCENT_CYAN, ACCENT_WARN_SVR, BG_CANVAS, GLASS_PILL, GLASS_RIM, GLASS_SPECULAR,
+    RADIUS_CARD, RADIUS_CHIP, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, mono_readout,
 };
+use crate::ui_kit::{badge_pill, glass_frame, paint_glass_panel, pill_button, segmented_control};
 
 const FEET_PER_KM: f32 = 1000.0 / 0.3048;
-const PROMPT: &str = "Press X or click 'Redraw Line' and drag across any storm on the map to slice it vertically in 3D.";
+const PROMPT: &str = "Press X or select Redraw line, then drag across the storm on the map.";
 
 #[derive(Debug, Default)]
 pub struct RhiPanelAction {
@@ -47,13 +48,7 @@ pub fn draw_rhi_dock(
         line.map(|l| haversine_bearing_km(l.start_lat, l.start_lon, l.end_lat, l.end_lon));
     let mut action = RhiPanelAction::default();
     egui::Panel::bottom("viberadar_rhi_dock")
-        .frame(
-            egui::Frame::new()
-                .fill(BG_PANEL)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(egui::Margin::symmetric(5, 3)),
-        )
+        .frame(glass_frame(RADIUS_CARD, true).inner_margin(egui::Margin::symmetric(9, 6)))
         .show_separator_line(false)
         .resizable(true)
         .default_size(250.0)
@@ -62,80 +57,71 @@ pub fn draw_rhi_dock(
         .show_inside(ui, |ui| {
             let before = *params;
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
-                ui.spacing_mut().button_padding = vec2(6.0, 3.0);
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                pill_badge(ui, "RHI · CROSS-SECTION", BG_ACTIVE, ACCENT_CYAN);
-                if let Some((km, bearing)) = baseline {
+            ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
+            let wide = ui.available_width() >= 1200.0;
+            ui.horizontal(|ui| {
+                let (title, _) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::hover());
+                badge_pill(ui.painter(), title.left_center(), "RHI", ACCENT_CYAN);
+                if ui.available_width() >= 615.0 {
                     ui.label(
-                        RichText::new(format!(
-                            "A→B  {km:.1} km / {:.1} mi  ·  {bearing:.1}°",
-                            km / 1.609_344
-                        ))
-                        .font(FontId::monospace(11.0))
-                        .color(TEXT_PRIMARY),
+                        egui::RichText::new("Vertical cross-section")
+                            .strong()
+                            .size(14.0)
+                            .color(TEXT_PRIMARY),
                     );
                 }
-                ui.separator();
-                for product in [
-                    Product::Reflectivity,
-                    Product::Velocity,
-                    Product::CorrelationCoefficient,
-                    Product::DifferentialReflectivity,
-                ] {
-                    let selected = params.product == product;
-                    let label = mono_readout(
-                        product.short_code(),
-                        if selected { ACCENT_CYAN } else { TEXT_PRIMARY },
-                    );
-                    let pill = egui::Button::new(label)
-                        .selected(selected)
-                        .corner_radius(CornerRadius::same(1));
-                    if ui.add(pill).on_hover_text(product.display_name()).clicked() {
-                        params.product = product;
-                    }
+                if let Some((km, bearing)) = baseline
+                    && ui.available_width() >= 500.0
+                {
+                    ui.label(mono_readout(
+                        format!("A–B  {km:.1} km  ·  {bearing:.1}°"),
+                        TEXT_SECONDARY,
+                    ))
+                    .on_hover_text(format!("{:.1} mi", km / 1.609_344));
                 }
-                ui.separator();
-                let row_height = ui.spacing().interact_size.y;
-                ui.allocate_ui(vec2(175.0, row_height), |ui| {
-                    ui.label(RichText::new("Max Height").small().color(TEXT_MUTED));
-                    for (height, label) in [(15.0, "15 km"), (20.0, "20 km")] {
-                        ui.selectable_value(
-                            &mut params.max_height_km,
-                            height,
-                            mono_readout(label, TEXT_PRIMARY),
-                        );
+                if wide {
+                    slice_controls(ui, params);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    action.close_requested = pill_button(ui, "Close", false, ACCENT_CYAN).clicked();
+                    action.redraw_line_requested =
+                        pill_button(ui, "Redraw line", line.is_none(), ACCENT_CYAN)
+                            .on_hover_text("Draw a new section (X)")
+                            .clicked()
+                            || (!ui.ctx().egui_wants_keyboard_input()
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::X)
+                                }));
+                    if ui.available_width() >= 120.0 {
+                        render_timing(ui, render_us, using_cuda);
                     }
-                });
-                ui.checkbox(&mut params.smooth_bilinear, "Smooth");
-                ui.checkbox(&mut params.dealias, "Dealias");
-                ui.separator();
-                // Wrap these together so the timing badge cannot expand the dock.
-                ui.allocate_ui(vec2(300.0, row_height), |ui| {
-                    action.redraw_line_requested = ui.button("Redraw Line (X)").clicked()
-                        || (!ui.ctx().egui_wants_keyboard_input()
-                            && ui
-                                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::X)));
-                    let (backend, color) = if using_cuda {
-                        ("CUDA", ACCENT_CUDA)
-                    } else {
-                        ("CPU", TEXT_MUTED)
-                    };
-                    let timing = format!("{backend} · {:.2} ms", render_us / 1000.0);
-                    pill_badge(ui, &timing, BG_SURFACE, color);
-                    action.close_requested = ui.button("Close").clicked();
                 });
             });
+            if !wide {
+                egui::ScrollArea::horizontal()
+                    .id_salt("rhi_controls")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_width(525.0);
+                            slice_controls(ui, params);
+                        });
+                    });
+            }
             action.params_changed = *params != before;
 
             let (canvas, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
             let painter = ui.painter_at(canvas);
-            painter.rect_filled(canvas, CornerRadius::same(2), BG_CANVAS);
-            draw_bevel_rect(&painter, canvas, Color32::TRANSPARENT, true);
+            painter.rect(
+                canvas,
+                RADIUS_CHIP,
+                BG_CANVAS,
+                Stroke::new(1.0, GLASS_RIM),
+                egui::StrokeKind::Inside,
+            );
             let plot = canvas
                 - egui::Margin {
-                    left: 118,
+                    left: if canvas.width() >= 520.0 { 122 } else { 52 },
                     right: 10,
                     top: 10,
                     bottom: 24,
@@ -168,7 +154,12 @@ pub fn draw_rhi_dock(
                 );
             }
             let pixel = 1.0 / painter.pixels_per_point();
-            draw_bevel_rect(&painter, plot.expand(pixel), Color32::TRANSPARENT, true);
+            painter.rect_stroke(
+                plot,
+                0,
+                Stroke::new(pixel, GLASS_SPECULAR),
+                egui::StrokeKind::Inside,
+            );
             let ceiling = params.max_height_km.max(1.0);
             draw_altitudes(&painter, plot, ceiling);
             draw_distances(&painter, plot, km);
@@ -186,10 +177,62 @@ pub fn draw_rhi_dock(
     action
 }
 
+fn slice_controls(ui: &mut Ui, params: &mut CrossSectionParams) {
+    let products = Product::QUAD_DEFAULTS.map(|p| (p, p.short_code()));
+    segmented_control(
+        ui,
+        "rhi_product",
+        &products,
+        &mut params.product,
+        ACCENT_CYAN,
+    );
+    ui.label(mono_readout("Top", TEXT_MUTED).size(11.0));
+    segmented_control(
+        ui,
+        "rhi_ceiling",
+        &[(15.0, "15 km"), (20.0, "20 km")],
+        &mut params.max_height_km,
+        ACCENT_CYAN,
+    );
+    for (name, flag, hint) in [
+        (
+            "Smooth",
+            &mut params.smooth_bilinear,
+            "Bilinear interpolation",
+        ),
+        ("Dealias", &mut params.dealias, "Unfold radial velocity"),
+    ] {
+        if pill_button(ui, name, *flag, ACCENT_CYAN)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            *flag = !*flag;
+        }
+    }
+}
+
+/// Keep the width stable as timings change so the other controls stay still.
+pub(crate) fn render_timing(ui: &mut Ui, render_us: f64, using_cuda: bool) {
+    let backend = if using_cuda { "CUDA" } else { "CPU" };
+    let timing = if render_us >= 1_000_000.0 {
+        format!("{backend} · {:.2} s", render_us / 1_000_000.0)
+    } else {
+        format!("{backend} · {:.2} ms", render_us / 1000.0)
+    };
+    let (slot, response) = ui.allocate_exact_size(vec2(120.0, 22.0), Sense::hover());
+    let blend = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("cuda"), using_cuda, 0.14);
+    let color = ACCENT_CYAN.lerp_to_gamma(ACCENT_CUDA, blend);
+    badge_pill(ui.painter(), slot.left_center(), &timing, color);
+}
+
 fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
     let y_at = |km: f32| plot.bottom() - plot.height() * (km / ceiling);
     let pixel = 1.0 / painter.pixels_per_point();
-    let axis = Stroke::new(pixel, BORDER_SUBTLE);
+    let axis = Stroke::new(pixel, GLASS_SPECULAR);
+    let compact = plot.left() - painter.clip_rect().left() < 110.0;
+    let tight = plot.height() * 5.0 / ceiling < 15.0;
     for km in [0.0, 5.0, 10.0, 15.0, 20.0] {
         if km > ceiling {
             break;
@@ -200,13 +243,20 @@ fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
             y,
             Stroke::new(pixel, TEXT_MUTED.gamma_multiply(0.25)),
         );
+        if tight && km != 0.0 && km != ceiling {
+            continue;
+        }
         painter.hline(plot.left() - 5.0..=plot.left(), y, axis);
         painter.text(
             pos2(plot.left() - 9.0, y),
             Align2::RIGHT_CENTER,
-            format!("{km:.0} km  {:>4.1} kft", km * FEET_PER_KM / 1000.0),
-            FontId::monospace(11.0),
-            TEXT_PRIMARY,
+            if compact {
+                format!("{km:.0} km")
+            } else {
+                format!("{km:.0} km  {:>4.1} kft", km * FEET_PER_KM / 1000.0)
+            },
+            FontId::monospace(11.5),
+            TEXT_SECONDARY,
         );
     }
 
@@ -226,16 +276,19 @@ fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
             5.0,
         ));
         let text = painter.layout_no_wrap(label.into(), FontId::monospace(10.5), color);
+        if plot.width() < text.size().x + 14.0 || plot.height() < 52.0 {
+            continue;
+        }
         // Separate the labels on short docks while keeping the lines at their true heights.
         let gap = (16.0 - 3.0 * plot.height() / ceiling).max(0.0) * 0.5;
-        let center_y = if km < 5.0 { y + gap } else { y - gap };
+        let center_y = (if km < 5.0 { y + gap } else { y - gap }).min(plot.bottom() - 8.0);
         let rect =
             Align2::RIGHT_CENTER.anchor_size(pos2(plot.right() - 5.0, center_y), text.size());
         painter.rect(
             rect.expand2(vec2(4.0, 1.0)),
-            CornerRadius::same(1),
-            BG_PANEL,
-            Stroke::new(pixel, BORDER_SUBTLE),
+            RADIUS_CHIP,
+            GLASS_PILL,
+            Stroke::new(pixel, color.gamma_multiply(0.4)),
             egui::StrokeKind::Inside,
         );
         painter.galley(rect.min, text, color);
@@ -257,6 +310,14 @@ fn draw_distances(painter: &Painter, plot: Rect, km: f64) {
             TEXT_PRIMARY,
         );
     };
+    if plot.width() < 140.0 {
+        tick(
+            plot.center().x,
+            Align2::CENTER_TOP,
+            format!("A–B  {km:.1} km"),
+        );
+        return;
+    }
     tick(plot.left(), Align2::LEFT_TOP, "A (0 km)".into());
     tick(plot.right(), Align2::RIGHT_TOP, format!("B ({km:.1} km)"));
     if km <= 0.0 {
@@ -275,6 +336,14 @@ fn draw_distances(painter: &Painter, plot: Rect, km: f64) {
         let at = i as f64 * step;
         let x = plot.left() + plot.width() * (at / km) as f32;
         if x > plot.left() + 76.0 && x < plot.right() - 105.0 {
+            painter.vline(
+                x,
+                plot.y_range(),
+                Stroke::new(
+                    1.0 / painter.pixels_per_point(),
+                    TEXT_MUTED.gamma_multiply(0.18),
+                ),
+            );
             tick(x, Align2::CENTER_TOP, format!("{at:.decimals$} km"));
         }
     }
@@ -407,8 +476,7 @@ fn draw_probe(
         .max(clip.top());
     let rect = Rect::from_min_size(pos2(x, y), size);
     let card = rect.expand2(vec2(6.0, 4.0));
-    painter.rect_filled(card, CornerRadius::same(2), BG_PANEL);
-    draw_bevel_rect(painter, card, Color32::TRANSPARENT, false);
+    paint_glass_panel(painter, card, RADIUS_CHIP, true);
     painter.galley(rect.min + vec2(0.0, text.size().y), readout, ACCENT_CYAN);
     painter.galley(rect.min, text, TEXT_PRIMARY);
 }

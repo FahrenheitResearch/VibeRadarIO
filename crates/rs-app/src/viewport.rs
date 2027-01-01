@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use egui::emath::GuiRounding;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Button, Color32, ColorImage, ComboBox, CursorIcon, FontId, Frame, Margin, PointerButton, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2,
-    pos2, vec2,
+    Button, Color32, ColorImage, ComboBox, CursorIcon, FontId, Margin, PointerButton, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2, pos2,
+    vec2,
 };
 use rs_core::{
     CompactFrame, CrossSectionLine, DetectionMarker, MercatorCamera, MpingReport, Product,
@@ -19,6 +19,7 @@ use rs_map::{
 };
 
 use crate::colorbar::draw_colorbar_strip;
+use crate::cursor_probe::{draw_cursor_probe, sample_cursor_probe};
 use crate::overlays::{
     draw_cities, draw_crosshair, draw_cursor_inspector, draw_detections, draw_mping_reports,
     draw_nws_warnings, draw_radar_sites, draw_range_rings, draw_rhi_baseline, draw_rotation_tracks,
@@ -26,22 +27,28 @@ use crate::overlays::{
     merc_to_screen, rect_bounds,
 };
 use crate::state::{CompareMode, PaneLayout, UiCommand, UiState};
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_PANEL,
-    BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect,
+use crate::tactical_overlays::{
+    BoundaryOverlayItem, BoundaryStyle, StormConeOverlayItem, StormConeRing, StormTrendArrow,
+    draw_mesoscale_boundaries, draw_storm_forecast_cones,
 };
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_TOR, BG_CANVAS, BG_PANEL,
+    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+};
+use crate::ui_kit::{badge_pill, glass_frame, paint_glass_panel, paint_pulse_dot};
 
 const MAX_GPU_TILE_TEXTURES: usize = 320;
 const PANE_DIVIDER_PX: f32 = 2.0;
-const SWIPE_GRIP_SIZE: Vec2 = vec2(108.0, 26.0);
-const COMPARE_HEADER_BOTTOM: f32 = 38.0;
+const SWIPE_GRIP_SIZE: Vec2 = vec2(124.0, 34.0);
+const COMMAND_CLEARANCE: f32 = 62.0;
+const TIMELINE_CLEARANCE: f32 = 88.0;
+const HEADER_HEIGHT: f32 = 30.0;
 const UV_FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 /// Per-pane render payload supplied by the main application engine each frame.
 #[derive(Clone, Copy, Debug)]
 pub struct PaneViewData {
     pub pane_index: usize,
-    #[allow(dead_code)]
     pub product: Product,
     pub radar_texture: Option<egui::TextureId>,
     /// Exact `ViewportBounds` used when `radar_texture` was rendered so panning/zooming
@@ -72,6 +79,24 @@ pub struct PaneRenderInput<'a> {
     pub obs_count: usize,
     pub sim_count: usize,
     pub site_lat_lon: (f64, f64),
+}
+
+impl PaneRenderInput<'_> {
+    fn pane(&self, idx: usize, state: &UiState) -> PaneViewData {
+        // Texture uploads can lag a layout switch. Never borrow a different pane's product.
+        self.panes
+            .iter()
+            .find(|p| p.pane_index == idx)
+            .copied()
+            .unwrap_or(PaneViewData {
+                pane_index: idx,
+                product: state.pane_product(idx),
+                radar_texture: None,
+                radar_rect_bounds: None,
+                sweep_tilt_deg: None,
+                sweep_nyquist_mps: None,
+            })
+    }
 }
 
 /// GPU-side LRU cache of uploaded `egui::TextureHandle` slippy-map basemap tiles (capped at 320).
@@ -219,8 +244,18 @@ impl TileTextureCache {
 /// Compute non-overlapping screen rects for `Single`, `Dual`, or `Quad` pane layouts
 /// separated by crisp `PANE_DIVIDER_PX` obsidian dividers.
 pub fn compute_pane_rects(total_rect: Rect, layout: PaneLayout) -> Vec<Rect> {
-    let w = total_rect.width().max(1.0);
-    let h = total_rect.height().max(1.0);
+    let w = total_rect.width();
+    let h = total_rect.height();
+    let split_min = PANE_DIVIDER_PX + 2.0;
+    if !total_rect.is_finite()
+        || !total_rect.size().is_finite()
+        || w < 1.0
+        || h < 1.0
+        || (layout != PaneLayout::Single && w < split_min)
+        || (layout == PaneLayout::Quad && h < split_min)
+    {
+        return Vec::new();
+    }
 
     match layout {
         PaneLayout::Single => vec![total_rect],
@@ -263,18 +298,70 @@ fn map_rects(rect: Rect, state: &UiState) -> Vec<Rect> {
 
 pub fn pane_sizes(rect: Rect, state: &UiState) -> Vec<(usize, (u32, u32))> {
     let maps = map_rects(rect, state);
+    texture_sizes(&maps, state)
+}
+
+fn texture_sizes(maps: &[Rect], state: &UiState) -> Vec<(usize, (u32, u32))> {
+    // The engine needs a slot for each source even while minimized. Swipe renders
+    // both textures against the same full map, independent of curtain position.
     (0..state.pane_count())
         .map(|idx| {
-            let r = maps.get(idx).unwrap_or(&maps[0]);
-            (
-                idx,
+            let map_idx = if state.compare_mode == CompareMode::Swipe {
+                0
+            } else {
+                idx
+            };
+            let size = maps.get(map_idx).map_or((1, 1), |r| {
                 (
                     r.width().round().max(1.0) as u32,
                     r.height().round().max(1.0) as u32,
-                ),
-            )
+                )
+            });
+            (idx, size)
         })
         .collect()
+}
+
+fn boundary_item(boundary: &rs_arwen::MesoscaleBoundary) -> BoundaryOverlayItem<'_> {
+    use rs_arwen::BoundaryKind;
+    BoundaryOverlayItem {
+        style: match boundary.kind {
+            BoundaryKind::Dryline => BoundaryStyle::Dryline,
+            BoundaryKind::OutflowBoundary => BoundaryStyle::OutflowBoundary,
+            BoundaryKind::ColdFront => BoundaryStyle::ColdFront,
+            BoundaryKind::ConvergenceLine => BoundaryStyle::ConvergenceLine,
+        },
+        points_lat_lon: &boundary.points_lat_lon,
+    }
+}
+
+fn storm_item(cell: &rs_arwen::TrackedStormCell) -> StormConeOverlayItem<'_> {
+    use rs_arwen::CellTrend;
+    StormConeOverlayItem {
+        id: &cell.id,
+        lat: cell.lat,
+        lon: cell.lon,
+        max_dbz: cell.max_dbz,
+        motion_dir_deg: cell.motion_dir_deg,
+        motion_speed_kt: cell.motion_speed_kt,
+        trend: match cell.trend {
+            CellTrend::Intensifying => StormTrendArrow::Intensifying,
+            CellTrend::Steady => StormTrendArrow::Steady,
+            CellTrend::Weakening => StormTrendArrow::Weakening,
+        },
+        history_lat_lon: &cell.history_lat_lon,
+        cone_polygon_lat_lon: &cell.cone_polygon_lat_lon,
+        forecast_rings: cell
+            .forecast_rings
+            .iter()
+            .map(|ring| StormConeRing {
+                lead_minutes: ring.lead_minutes,
+                lat: ring.lat,
+                lon: ring.lon,
+                radius_km: ring.radius_km,
+            })
+            .collect(),
+    }
 }
 
 /// Render the synchronized 1 / 2 / 4-pane RadarScope Pro slippy-map viewport.
@@ -288,20 +375,25 @@ pub fn draw_multi_pane_viewport(
     input: &PaneRenderInput<'_>,
     commands: &mut Vec<UiCommand>,
 ) -> Vec<(usize, (u32, u32))> {
-    let available = ui.available_rect_before_wrap();
-    let total_rect = Rect::from_min_size(
-        available.min,
-        vec2(available.width().max(1.0), available.height().max(1.0)),
-    );
+    let total_rect = ui.available_rect_before_wrap();
+    let pane_rects = map_rects(total_rect, state);
+    let sizes = texture_sizes(&pane_rects, state);
+    state.hover_lat_lon = None;
+    let Some(&top_left) = pane_rects.first() else {
+        return sizes;
+    };
     ui.allocate_rect(total_rect, Sense::hover());
 
     // Paint obsidian divider/canvas backdrop across entire viewport area
     ui.painter().rect_filled(total_rect, 0.0, BG_CANVAS);
 
     let swipe = state.compare_mode == CompareMode::Swipe;
-    state.compare_swipe_pos = state.compare_swipe_pos.clamp(0.05, 0.95);
+    state.compare_swipe_pos = if state.compare_swipe_pos.is_finite() {
+        state.compare_swipe_pos.clamp(0.05, 0.95)
+    } else {
+        0.5
+    };
     let mut split_x = total_rect.left() + total_rect.width() * state.compare_swipe_pos;
-    let pane_rects = map_rects(total_rect, state);
     let visible_count = pane_rects.len();
     if state.active_pane >= state.pane_count() {
         state.active_pane = 0;
@@ -310,7 +402,6 @@ pub fn draw_multi_pane_viewport(
     // Draw crisp 2px obsidian divider lines between panes in Dual / Quad layouts
     if visible_count > 1 {
         let div_color = Color32::from_rgb(0x16, 0x20, 0x33);
-        let top_left = pane_rects[0];
         let v_div = Rect::from_min_max(
             pos2(top_left.right(), total_rect.top()),
             pos2(top_left.right() + PANE_DIVIDER_PX, total_rect.bottom()),
@@ -329,8 +420,11 @@ pub fn draw_multi_pane_viewport(
     // Pass 1: Process canvas pointer interactions across panes so shared camera & hover_lat_lon
     // are 100% synchronized across ALL panes on this exact frame!
     let mut pane_responses = Vec::with_capacity(visible_count);
-    let mut any_pane_hovered = false;
-    let mut pane_hover_pos: [Option<Pos2>; 4] = [None; 4];
+    let mut hover = None;
+    let probe_enabled = state.cursor_probe_enabled
+        && !state.rhi_drawing
+        && !state.ruler.active
+        && !ui.input(|i| i.pointer.any_down());
 
     for (pane_idx, &pane_rect) in pane_rects.iter().enumerate() {
         let pane_id = ui.id().with(("rs_viewport_pane", pane_idx));
@@ -359,6 +453,10 @@ pub fn draw_multi_pane_viewport(
                 pane_responses.push(resp);
                 continue;
             }
+            if handle.hovered() {
+                pane_responses.push(resp);
+                continue;
+            }
         }
         let target = if swipe {
             usize::from(resp.interact_pointer_pos().is_some_and(|p| p.x >= split_x))
@@ -375,11 +473,9 @@ pub fn draw_multi_pane_viewport(
                 .or_else(|| ui.ctx().pointer_interact_pos())
                 .filter(|p| pane_rect.contains(*p))
         {
-            any_pane_hovered = true;
-            pane_hover_pos[pane_idx] = Some(pos);
+            hover = Some((pane_idx, pos));
             let sx = f64::from(pos.x - pane_rect.left());
             let sy = f64::from(pos.y - pane_rect.top());
-            state.hover_lat_lon = Some(state.camera.screen_to_lat_lon(sx, sy, w, h));
 
             // Smooth cursor-anchored scroll-wheel & trackpad pinch zoom
             if resp.hovered() {
@@ -490,31 +586,30 @@ pub fn draw_multi_pane_viewport(
         pane_responses.push(resp);
     }
 
-    if !any_pane_hovered {
-        state.hover_lat_lon = None;
+    // Unproject once, after this frame's pan and zoom, in full map coordinates.
+    let hovered_side = hover.map_or(state.active_pane, |(idx, pos)| {
+        if swipe {
+            usize::from(pos.x >= split_x)
+        } else {
+            idx
+        }
+    });
+    if let Some((idx, pos)) = hover
+        && let Some(rect) = pane_rects.get(idx)
+    {
+        let offset = pos - rect.min;
+        state.hover_lat_lon = Some(state.camera.screen_to_lat_lon(
+            offset.x.into(),
+            offset.y.into(),
+            rect.width().into(),
+            rect.height().into(),
+        ));
     }
-
-    let hovered_side = if swipe {
-        usize::from(pane_hover_pos[0].is_some_and(|p| p.x >= split_x))
-    } else {
-        pane_hover_pos
-            .iter()
-            .position(Option::is_some)
-            .unwrap_or(state.active_pane)
-    };
     let compare_frames = [input.obs_frame, input.sim_frame];
     let probe_frame = if state.comparing() {
-        compare_frames[hovered_side]
+        compare_frames.get(hovered_side).copied().flatten()
     } else {
         input.current_frame
-    };
-    let active_probe = if state.overlays.show_inspector {
-        state.hover_lat_lon.and_then(|(lat, lon)| {
-            probe_frame
-                .map(|frame| frame.probe(lat, lon, state.target_tilt_deg, state.storm_motion))
-        })
-    } else {
-        None
     };
 
     // Pass 2: Paint every pane in exact RadarScope layering order + handle site/warning click targets
@@ -523,33 +618,34 @@ pub fn draw_multi_pane_viewport(
     left.max.x = split_x;
     let mut right = total_rect;
     right.min.x = split_x;
-    let mut inspector_area = None;
 
-    for (pane_idx, &pane_rect) in pane_rects.iter().enumerate() {
-        let resp = &pane_responses[pane_idx];
-        let data_for = |pane_idx: usize| {
-            input
-                .panes
-                .iter()
-                .find(|p| p.pane_index == pane_idx)
-                .copied()
-                .unwrap_or(PaneViewData {
-                    pane_index: pane_idx,
-                    product: state.pane_product(pane_idx),
-                    radar_texture: None,
-                    radar_rect_bounds: None,
-                    sweep_tilt_deg: None,
-                    sweep_nyquist_mps: None,
-                })
-        };
-        let pane_data = data_for(pane_idx);
+    // Build the borrowed view models once, even in Quad. Only ring records need copying.
+    let boundaries = if state.show_boundaries && !state.detected_boundaries.is_empty() {
+        state
+            .detected_boundaries
+            .iter()
+            .map(boundary_item)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let storms = if state.show_storm_cones && !state.tracked_cells.is_empty() {
+        state.tracked_cells.iter().map(storm_item).collect()
+    } else {
+        Vec::new()
+    };
+    for (pane_idx, (&pane_rect, resp)) in pane_rects.iter().zip(&pane_responses).enumerate() {
+        let pane_data = input.pane(pane_idx, state);
         let show_meso = state.meso.enabled && (!state.comparing() || swipe || pane_idx == 1);
         let meso_painter = ui
             .painter()
             .with_clip_rect(if swipe { right } else { pane_rect });
         let plot_only = show_meso && state.meso.plot_only && input.meso_fill.is_some();
         let (site_lat, site_lon) = if state.comparing() {
-            compare_frames[pane_idx]
+            compare_frames
+                .get(pane_idx)
+                .copied()
+                .flatten()
                 .map(|f| (f.site_lat, f.site_lon))
                 .unwrap_or(input.site_lat_lon)
         } else {
@@ -612,7 +708,7 @@ pub fn draw_multi_pane_viewport(
         if swipe {
             draw_radar(pane_data, left);
             if !plot_only {
-                draw_radar(data_for(1), right);
+                draw_radar(input.pane(1, state), right);
             }
         } else if !plot_only {
             draw_radar(pane_data, pane_rect);
@@ -656,6 +752,21 @@ pub fn draw_multi_pane_viewport(
             );
         }
 
+        // Analysis and tracks follow the timeline. Never project SIM cells onto OBS.
+        let timeline_side = usize::from(input.sim_frame.is_some());
+        let show_signatures = !state.comparing() || swipe || pane_idx == timeline_side;
+        let signature_painter = pane_painter.with_clip_rect(if swipe {
+            if timeline_side == 0 { left } else { right }
+        } else {
+            pane_rect
+        });
+        if show_signatures && !boundaries.is_empty() {
+            draw_mesoscale_boundaries(&signature_painter, pane_rect, &state.camera, &boundaries);
+        }
+        if show_signatures && !storms.is_empty() {
+            draw_storm_forecast_cones(&signature_painter, pane_rect, &state.camera, &storms);
+        }
+
         // 5. NWS active warnings & watches
         if state.overlays.show_warnings {
             draw_nws_warnings(
@@ -672,14 +783,6 @@ pub fn draw_multi_pane_viewport(
             draw_cities(&pane_painter, pane_rect, &state.camera);
         }
 
-        // Track and detection data belong to the timeline frame only.
-        let timeline_side = usize::from(input.sim_frame.is_some());
-        let show_signatures = !state.comparing() || swipe || pane_idx == timeline_side;
-        let signature_painter = pane_painter.with_clip_rect(if swipe {
-            [left, right][timeline_side]
-        } else {
-            pane_rect
-        });
         if show_signatures && state.overlays.show_rotation_tracks {
             draw_rotation_tracks(
                 &signature_painter,
@@ -707,7 +810,9 @@ pub fn draw_multi_pane_viewport(
                 pane_rect,
                 &state.camera,
                 &state.current_site_id,
-                pane_hover_pos[pane_idx],
+                hover
+                    .filter(|(idx, _)| *idx == pane_idx)
+                    .map(|(_, pos)| pos),
             )
         } else {
             None
@@ -799,76 +904,126 @@ pub fn draw_multi_pane_viewport(
         if swipe {
             draw_divider(&pane_painter, total_rect, split_x);
         }
-        if state.comparing() {
-            let sides = if swipe { 0..2 } else { pane_idx..pane_idx + 1 };
-            for side in sides {
-                // Keep badges and legends anchored to the viewport corners as
-                // the curtain moves. Only the missing-data prompt follows it.
-                let hud = if swipe {
-                    let mut area = pane_rect;
-                    if side == 0 {
-                        area.max.x = pane_rect.center().x;
-                    } else {
-                        area.min.x = pane_rect.center().x;
-                    }
-                    area
-                } else {
-                    pane_rect
-                };
-                draw_compare_header(ui, hud, side, input, state);
-                if compare_frames[side].is_none() {
-                    let area = if swipe {
-                        [left, right][side]
-                    } else {
-                        pane_rect
-                    };
-                    let grip = swipe.then(|| swipe_grip_rect(pane_rect, split_x));
-                    draw_missing_prompt(ui, area, side, grip, state, commands);
-                }
-                draw_legends(ui, hud, side, state, input, side == 1 && plot_only);
-            }
-        } else {
-            draw_pane_header(ui, pane_rect, pane_idx, is_active, &pane_data, state);
-            draw_legends(ui, pane_rect, pane_idx, state, input, plot_only);
-        }
+    }
 
-        let inspect = if state.comparing() {
-            swipe || pane_idx == hovered_side
+    // Full-bleed maps extend beneath the floating controls. Inset only the HUD.
+    let mut header_top = total_rect.top() + COMMAND_CLEARANCE;
+    if state.comparing()
+        && let Some(rep) = &state.verify_report
+    {
+        let mut area = total_rect.shrink2(vec2(8.0, 0.0));
+        area.min.y = header_top;
+        area.max.y = total_rect.center().y - HEADER_HEIGHT - 12.0;
+        if swipe {
+            area.max.y -= SWIPE_GRIP_SIZE.y * 0.5;
+        }
+        if let Some(strip) = draw_verification_strip(ui.painter(), area, rep) {
+            header_top = strip.bottom() + 8.0;
+        }
+    }
+
+    // Chrome paints after the map. Use the previous area sizes for the rail and
+    // stacked transport, with room for a loading row on its first frame.
+    let (rail, transport) = ui.ctx().memory(|m| {
+        (
+            m.area_rect(egui::Id::new("hud_product_rail")),
+            m.area_rect(egui::Id::new("hud_transport")),
+        )
+    });
+    let bottom_clearance = TIMELINE_CLEARANCE
+        + if state.loading_progress.is_some() {
+            28.0
         } else {
-            is_active
+            0.0
         };
-        if inspect {
-            inspector_area = Some(pane_rect);
-        }
-    }
-
-    // One shared readout across both panes, above the map and below both selectors.
-    let mut inspector_top = total_rect.top();
-    if state.comparing() {
-        inspector_top += COMPARE_HEADER_BOTTOM + 2.0;
-        if let Some(rep) = &state.verify_report {
-            let mut area = total_rect.shrink2(vec2(8.0, 0.0));
-            area.min.y = inspector_top + 2.0;
-            if swipe {
-                area.max.y = swipe_grip_rect(total_rect, split_x).top() - 4.0;
-            }
-            if compare_frames.iter().any(Option::is_none) {
-                // Missing-data buttons can sit immediately above the grip.
-                area.max.y = area
-                    .bottom()
-                    .min(total_rect.center().y - if swipe { 66.0 } else { 28.0 });
-            }
-            if let Some(strip) = draw_verification_strip(ui.painter(), area, rep) {
-                inspector_top = strip.bottom();
+    let hud_bottom = transport.map_or(total_rect.bottom() - bottom_clearance, |rect| {
+        (total_rect.bottom() - bottom_clearance).min(rect.top())
+    });
+    for &(idx, _) in &sizes {
+        let map_idx = if swipe { 0 } else { idx };
+        let Some(&pane_rect) = pane_rects.get(map_idx) else {
+            continue;
+        };
+        let mut hud = pane_rect;
+        // Keep the badges and legends anchored while the curtain moves.
+        if swipe {
+            if idx == 0 {
+                hud.max.x = pane_rect.center().x;
+            } else {
+                hud.min.x = pane_rect.center().x;
             }
         }
-    }
-    if let (Some(mut area), Some(probe)) = (inspector_area, active_probe.as_ref()) {
-        area.min.y = area.top().max(inspector_top);
-        draw_cursor_inspector(&ui.painter_at(area), ui, area, probe);
+        hud.min.y = (hud.top() + 10.0).max(header_top);
+        hud.max.y = hud.bottom().min(hud_bottom);
+        if let Some(rail) = rail
+            && rail.intersects(hud)
+            && (rail.top() < hud.top() + 38.0 || rail.bottom() > hud.bottom() - 84.0)
+        {
+            hud.min.x = hud.left().max(rail.right());
+        }
+        if state.comparing() {
+            draw_compare_header(ui, hud, idx, input, state);
+            if compare_frames.get(idx).is_some_and(Option::is_none) {
+                let area = if !swipe {
+                    pane_rect
+                } else if idx == 0 {
+                    left
+                } else {
+                    right
+                };
+                let grip = swipe.then(|| swipe_grip_rect(pane_rect, split_x));
+                draw_missing_prompt(ui, area, idx, grip, state, commands);
+            }
+        } else {
+            let data = input.pane(idx, state);
+            draw_pane_header(ui, hud, idx, idx == state.active_pane, &data, state);
+        }
+        let plot_only = state.meso.enabled
+            && state.meso.plot_only
+            && input.meso_fill.is_some()
+            && (!state.comparing() || idx == 1);
+        draw_legends(ui, hud, idx, state, input, plot_only);
     }
 
-    pane_sizes(total_rect, state)
+    if probe_enabled
+        && let Some((idx, pos)) = hover
+        && let Some(resp) = pane_responses.get(idx)
+        && resp.hovered()
+        && !resp.dragged()
+        && !resp.drag_stopped()
+        && let Some((lat, lon)) = state.hover_lat_lon
+    {
+        let product = input.pane(hovered_side, state).product;
+        // meso_fill is a GPU texture, not a sampleable MesoGrid2D.
+        let sample = sample_cursor_probe(
+            lat,
+            lon,
+            probe_frame,
+            product,
+            state.target_tilt_deg,
+            None,
+            state.meso.fill_field,
+        );
+        draw_cursor_probe(ui.painter(), resp.rect, pos, &sample);
+    }
+    // Keep the detailed inspector available without sampling a second time on every hover.
+    let inspector_idx = match state.compare_mode {
+        CompareMode::Swipe => 0,
+        CompareMode::SideBySide => hovered_side,
+        CompareMode::Off => state.active_pane,
+    };
+    if !state.cursor_probe_enabled
+        && state.overlays.show_inspector
+        && let Some((lat, lon)) = state.hover_lat_lon
+        && let Some(frame) = probe_frame
+        && let Some(mut area) = pane_rects.get(inspector_idx).copied()
+    {
+        let probe = frame.probe(lat, lon, state.target_tilt_deg, state.storm_motion);
+        area.min.y = (area.top() + 10.0).max(header_top) + HEADER_HEIGHT;
+        draw_cursor_inspector(&ui.painter_at(area), ui, area, &probe);
+    }
+
+    sizes
 }
 
 fn verification_color(score: f32) -> Color32 {
@@ -888,7 +1043,7 @@ fn draw_verification_strip(
 ) -> Option<Rect> {
     let scores = rep.scores_35dbz;
     let fss25 = rep.fss_35dbz_25km.fss;
-    let layout = |separator: &str| {
+    let layout = |separator: &str, tail_separator: &str| {
         let mut job = LayoutJob::default();
         let mut append = |text: &str, color| {
             job.append(
@@ -897,34 +1052,38 @@ fn draw_verification_strip(
                 TextFormat::simple(FontId::monospace(11.0), color),
             );
         };
-        append("OBS | SIM VERIFY | ", ACCENT_CYAN);
+        append("OBS | SIM VERIFY", ACCENT_CYAN);
+        append(" | ", TEXT_MUTED);
         append(
             &format!("CSI35 {:.2}", scores.csi),
             verification_color(scores.csi),
         );
-        append(
-            &format!(" | POD {:.2} | FAR {:.2}", scores.pod, scores.far),
-            TEXT_PRIMARY,
-        );
+        append(" | ", TEXT_MUTED);
+        append(&format!("POD {:.2}", scores.pod), TEXT_PRIMARY);
+        append(" | ", TEXT_MUTED);
+        append(&format!("FAR {:.2}", scores.far), TEXT_PRIMARY);
         append(separator, TEXT_MUTED);
         append(
             &format!("FSS 10/25/50km {:.2}/", rep.fss_35dbz_10km.fss),
             TEXT_PRIMARY,
         );
         append(&format!("{fss25:.2}"), verification_color(fss25));
-        append(
-            &format!(
-                "/{:.2} | RMSE {:.1}dBZ | r {:.2} | Δt {:+.1}m",
-                rep.fss_35dbz_50km.fss, rep.dbz_rmse, rep.pearson_r, rep.delta_minutes
-            ),
-            TEXT_PRIMARY,
-        );
+        append(&format!("/{:.2}", rep.fss_35dbz_50km.fss), TEXT_PRIMARY);
+        append(tail_separator, TEXT_MUTED);
+        append(&format!("RMSE {:.1}dBZ", rep.dbz_rmse), TEXT_PRIMARY);
+        append(" | ", TEXT_MUTED);
+        append(&format!("r {:.2}", rep.pearson_r), TEXT_PRIMARY);
+        append(" | ", TEXT_MUTED);
+        append(&format!("Δt {:+.1}m", rep.delta_minutes), ACCENT_CYAN);
         painter.layout_job(job)
     };
-    let padding = vec2(12.0, 6.0);
-    let mut galley = layout(" | ");
+    let padding = vec2(32.0, 12.0);
+    let mut galley = layout(" | ", " | ");
     if galley.size().x + padding.x > area.width() {
-        galley = layout("\n");
+        galley = layout("\n", " | ");
+    }
+    if galley.size().x + padding.x > area.width() {
+        galley = layout("\n", "\n");
     }
     let size = galley.size() + padding;
     if size.x > area.width() || size.y > area.height() {
@@ -933,9 +1092,16 @@ fn draw_verification_strip(
     let scale = painter.pixels_per_point();
     let rect = Rect::from_min_size(area.center_top() - vec2(size.x * 0.5, 0.0), size)
         .round_to_pixels(scale);
-    draw_bevel_rect(painter, rect, BG_CANVAS, true);
+    paint_glass_panel(painter, rect, rect.height() * 0.5, true);
+    paint_pulse_dot(
+        painter,
+        rect.left_center() + vec2(11.0, 0.0),
+        2.5,
+        ACCENT_CYAN,
+        0.0,
+    );
     painter.galley(
-        (rect.min + padding * 0.5).round_to_pixels(scale),
+        (rect.min + vec2(21.0, padding.y * 0.5)).round_to_pixels(scale),
         galley,
         TEXT_PRIMARY,
     );
@@ -943,52 +1109,60 @@ fn draw_verification_strip(
 }
 
 fn swipe_grip_rect(area: Rect, split_x: f32) -> Rect {
-    // Keep the entire grip reachable at either end of the curtain's travel.
-    let travel = (area.width() - SWIPE_GRIP_SIZE.x).max(0.0) * 0.5;
-    let mut center = area.center();
-    center.x = split_x.clamp(center.x - travel, center.x + travel);
-    Rect::from_center_size(center, SWIPE_GRIP_SIZE.min(area.size()))
+    Rect::from_center_size(pos2(split_x, area.center().y), SWIPE_GRIP_SIZE).intersect(area)
 }
 
 fn draw_divider(painter: &egui::Painter, total_rect: Rect, split_x: f32) {
     let scale = painter.pixels_per_point();
-    painter.vline(
-        split_x.round_to_pixel_center(scale),
-        total_rect.y_range(),
-        Stroke::new(1.0 / scale, ACCENT_CYAN),
-    );
-
-    let grip = swipe_grip_rect(total_rect, split_x);
-    draw_bevel_rect(painter, grip, BG_SURFACE, false);
-    let mut label = LayoutJob::default();
-    for (text, color) in [
-        ("OBS <", ACCENT_PHOSPHOR),
-        (" | ", ACCENT_CYAN),
-        ("> SIM", ACCENT_AMBER),
-    ] {
-        label.append(
-            text,
-            0.0,
-            TextFormat::simple(FontId::monospace(12.0), color),
+    let x = split_x.round_to_pixel_center(scale);
+    for (width, alpha) in [(10.0, 18), (5.0, 48), (1.5, 255)] {
+        painter.vline(
+            x,
+            total_rect.y_range(),
+            Stroke::new(width, ACCENT_CYAN.gamma_multiply_u8(alpha)),
         );
     }
-    let galley = painter.layout_job(label);
-    let pos = (grip.center() - galley.size() * 0.5).round_to_pixels(scale);
-    painter
-        .with_clip_rect(grip)
-        .galley(pos, galley, ACCENT_CYAN);
+
+    let grip = swipe_grip_rect(total_rect, split_x);
+    if grip.height() < SWIPE_GRIP_SIZE.y || grip.width() < 34.0 {
+        return;
+    }
+    let center = pos2(
+        x.max(grip.left() + 17.0).min(grip.right() - 17.0),
+        grip.center().y,
+    );
+    let handle = Rect::from_center_size(center, Vec2::splat(34.0));
+    painter.circle_filled(center, 21.0, ACCENT_CYAN.gamma_multiply_u8(28));
+    paint_glass_panel(painter, handle, 17.0, true);
+    painter.circle_stroke(
+        center,
+        16.5,
+        Stroke::new(1.0, ACCENT_CYAN.gamma_multiply_u8(160)),
+    );
+    for dir in [-1.0, 1.0] {
+        let tip = center + vec2(dir * 9.0, 0.0);
+        for dy in [-4.0, 4.0] {
+            painter.line_segment(
+                [tip, center + vec2(dir * 5.0, dy)],
+                Stroke::new(1.5, ACCENT_CYAN),
+            );
+        }
+    }
+    let tags = painter.with_clip_rect(grip);
+    if center.x - grip.left() >= 60.0 {
+        badge_pill(&tags, center - vec2(60.0, 0.0), "OBS", ACCENT_PHOSPHOR);
+    }
+    if grip.right() - center.x >= 60.0 {
+        badge_pill(&tags, center + vec2(23.0, 0.0), "SIM", ACCENT_AMBER);
+    }
 }
 
-fn draw_header_bevel(painter: &egui::Painter, rect: Rect, active: bool) {
-    draw_bevel_rect(painter, rect, Color32::TRANSPARENT, false);
+fn header_dot(painter: &egui::Painter, rect: Rect, accent: Color32, active: bool) {
+    let dot = rect.left_center() + vec2(12.0, 0.0);
     if active {
-        let mut stripe = rect.shrink(2.0);
-        stripe.set_width(2.0);
-        painter.rect_filled(
-            stripe.round_to_pixels(painter.pixels_per_point()),
-            0,
-            ACCENT_CYAN,
-        );
+        paint_pulse_dot(painter, dot, 3.0, accent, painter.ctx().input(|i| i.time));
+    } else {
+        painter.circle_stroke(dot, 3.0, Stroke::new(1.0, accent));
     }
 }
 
@@ -1008,7 +1182,7 @@ fn draw_compare_header(
     state: &mut UiState,
 ) {
     use Product::*;
-    if area.width() < 145.0 || area.height() < 60.0 {
+    if area.width() < 145.0 || area.height() < HEADER_HEIGHT {
         return;
     }
     let sim = side == 1;
@@ -1055,25 +1229,21 @@ fn draw_compare_header(
     // Reserve the selector and padding before fitting the telemetry in narrow panes.
     let combo_size = vec2(64.0, 22.0);
     let combo_offset = combo_size.x + 5.0;
-    let label_start = 9.0;
+    let label_start = 23.0;
     let reserved = label_start + 7.0 + combo_offset;
     let max_width = area.width() - 16.0;
     let mut job = LayoutJob::simple_singleline(label, FontId::monospace(12.0), accent);
     job.wrap = TextWrapping::truncate_at_width(max_width - reserved);
     let galley = ui.painter().layout_job(job);
     let width = (galley.size().x.ceil() + reserved).min(max_width);
-    let right = sim && state.compare_mode == CompareMode::Swipe;
-    let x = if right {
+    let x = if sim {
         area.right() - 8.0 - width
     } else {
         area.left() + 8.0
     };
-    let rect = Rect::from_min_size(
-        pos2(x, area.top() + 8.0),
-        vec2(width, COMPARE_HEADER_BOTTOM - 8.0),
-    );
-    ui.painter().rect_filled(rect, 0, BG_PANEL);
-    draw_header_bevel(ui.painter(), rect, state.active_pane == side);
+    let rect = Rect::from_min_size(pos2(x, area.top()), vec2(width, HEADER_HEIGHT));
+    paint_glass_panel(ui.painter(), rect, 10.0, state.active_pane == side);
+    header_dot(ui.painter(), rect, accent, state.active_pane == side);
     let combo_rect = Rect::from_min_size(
         pos2(rect.right() - combo_offset, rect.top() + 4.0),
         combo_size,
@@ -1116,7 +1286,7 @@ fn draw_compare_header(
             .max_rect(combo_rect),
     );
     let selected = state.pane_product(side);
-    let combo = ComboBox::from_id_salt("product")
+    ComboBox::from_id_salt("product")
         .width(combo_size.x)
         .selected_text(
             RichText::new(selected.short_code())
@@ -1138,12 +1308,6 @@ fn draw_compare_header(
                 }
             }
         });
-    draw_bevel_rect(
-        ui.painter(),
-        combo.response.rect,
-        Color32::TRANSPARENT,
-        true,
-    );
 }
 
 fn draw_missing_prompt(
@@ -1163,10 +1327,15 @@ fn draw_missing_prompt(
         ("No ArWen frames yet", "Open ArWen Studio")
     };
     let mut rect = Rect::from_center_size(area.center(), vec2(166.0, 48.0));
-    // Fit the action between the header and the grip on narrow curtains.
+    // On short curtains there may only be room for a button below the grip.
     if let Some(grip) = grip.filter(|g| g.expand(4.0).intersects(rect)) {
-        rect.max.y = grip.top() - 2.0;
-        rect.min.y = (rect.bottom() - 48.0).max(area.top() + 40.0);
+        if grip.top() - area.top() >= COMMAND_CLEARANCE + HEADER_HEIGHT + 56.0 {
+            rect.max.y = grip.top() - 6.0;
+            rect.min.y = rect.bottom() - 48.0;
+        } else {
+            rect.min.y = grip.bottom() + 6.0;
+            rect.max.y = (rect.top() + 48.0).min(area.bottom() - 4.0);
+        }
     }
     let label = if rect.height() < 36.0 {
         action.to_owned()
@@ -1184,16 +1353,10 @@ fn draw_missing_prompt(
             )
             .small()
             .fill(BG_PANEL)
-            .stroke(Stroke::NONE)
-            .corner_radius(1),
+            .stroke(Stroke::new(1.0, compare_accent(side).gamma_multiply_u8(90)))
+            .corner_radius(10),
         )
         .on_hover_text(reason);
-    draw_bevel_rect(
-        ui.painter(),
-        prompt.rect,
-        Color32::TRANSPARENT,
-        prompt.is_pointer_button_down_on(),
-    );
     if prompt.clicked() {
         if side == 0 {
             commands.push(UiCommand::FetchMatchingObsForSim);
@@ -1222,6 +1385,9 @@ fn draw_legends(
         .filter(|_| state.meso.enabled && input.meso_fill.is_some() && (!state.comparing() || sim));
     let both = !plot_only && field.is_some();
     let stack = both && (area.width() < 340.0 || swipe_right);
+    if stack && area.height() < HEADER_HEIGHT + 90.0 {
+        return;
+    }
     let w = if both && !stack {
         ((area.width() - 30.0) / 2.0).min(290.0)
     } else {
@@ -1295,7 +1461,7 @@ pub(crate) fn radar_destination_rect(
     Rect::from_min_max(p0, p1)
 }
 
-/// Beveled product selector with tilt or volume metadata.
+/// Floating product selector with tilt or volume metadata.
 fn draw_pane_header(
     ui: &mut egui::Ui,
     pane_rect: Rect,
@@ -1304,19 +1470,18 @@ fn draw_pane_header(
     pane_data: &PaneViewData,
     state: &mut UiState,
 ) {
-    if pane_rect.width() < 120.0 || pane_rect.height() < 60.0 {
+    if pane_rect.width() < 120.0 || pane_rect.height() < 34.0 {
         return;
     }
 
     let margin = 10.0;
     let max_w = (pane_rect.width() - margin * 2.0).max(80.0);
     let header_area = Rect::from_min_size(
-        pos2(pane_rect.left() + margin, pane_rect.top() + margin),
+        pos2(pane_rect.left() + margin, pane_rect.top()),
         vec2(max_w, 34.0),
     );
 
-    let slot = pane_idx.min(state.pane_products.len() - 1);
-    let current_product = state.pane_products[slot];
+    let current_product = state.pane_product(pane_idx);
     let tilt_deg = pane_data.sweep_tilt_deg.unwrap_or(state.target_tilt_deg);
 
     let use_inline_buttons = pane_rect.width() >= 670.0;
@@ -1326,10 +1491,14 @@ fn draw_pane_header(
             .max_rect(header_area)
             .id_salt(("pane_header_hud", pane_idx)),
         |ui| {
-            ui.set_clip_rect(pane_rect);
-            let header = Frame::new()
-                .fill(BG_PANEL)
-                .inner_margin(Margin::symmetric(8, 4))
+            ui.shrink_clip_rect(pane_rect.expand(4.0));
+            let header = glass_frame(10.0, is_active)
+                .inner_margin(Margin {
+                    left: 21,
+                    right: 8,
+                    top: 4,
+                    bottom: 4,
+                })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -1337,7 +1506,11 @@ fn draw_pane_header(
                         if use_inline_buttons {
                             for &prod in Product::ALL {
                                 let selected = prod == current_product;
-                                let btn_fill = if selected { BG_ACTIVE } else { BG_SURFACE };
+                                let btn_fill = if selected {
+                                    ACCENT_CYAN.gamma_multiply_u8(40)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
                                 let fg = if selected { ACCENT_CYAN } else { TEXT_MUTED };
                                 let resp = ui
                                     .add(
@@ -1348,25 +1521,23 @@ fn draw_pane_header(
                                                 .color(fg),
                                         )
                                         .fill(btn_fill)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(1)
+                                        .stroke(if selected {
+                                            Stroke::new(1.0, ACCENT_CYAN.gamma_multiply_u8(100))
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(7)
                                         .min_size(vec2(30.0, 20.0)),
                                     )
                                     .on_hover_text(prod.display_name());
-                                draw_bevel_rect(
-                                    ui.painter(),
-                                    resp.rect,
-                                    Color32::TRANSPARENT,
-                                    selected || resp.is_pointer_button_down_on(),
-                                );
                                 if resp.clicked() {
-                                    state.pane_products[slot] = prod;
                                     state.active_pane = pane_idx;
+                                    state.set_active_product(prod);
                                 }
                             }
                         } else {
                             let mut selected_prod = current_product;
-                            let combo = ComboBox::from_id_salt(("pane_prod_combo", pane_idx))
+                            ComboBox::from_id_salt(("pane_prod_combo", pane_idx))
                                 .width(64.0)
                                 .selected_text(
                                     RichText::new(selected_prod.short_code())
@@ -1389,18 +1560,15 @@ fn draw_pane_header(
                                         }
                                     }
                                 });
-                            draw_bevel_rect(
-                                ui.painter(),
-                                combo.response.rect,
-                                Color32::TRANSPARENT,
-                                true,
-                            );
                             if selected_prod != current_product {
-                                state.pane_products[slot] = selected_prod;
                                 state.active_pane = pane_idx;
+                                state.set_active_product(selected_prod);
                             }
                         }
 
+                        if ui.available_width() < 65.0 {
+                            return;
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(if current_product.is_multi_tilt_derived() {
@@ -1427,7 +1595,7 @@ fn draw_pane_header(
                         }
                     });
                 });
-            draw_header_bevel(ui.painter(), header.response.rect, is_active);
+            header_dot(ui.painter(), header.response.rect, ACCENT_CYAN, is_active);
         },
     );
 }
@@ -1437,7 +1605,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verification_strip_fits_below_headers_and_highlights_independent_scores() {
+    fn verification_strip_fits_below_commands_and_highlights_independent_scores() {
         use rs_arwen::storm_verify::{ContingencyScores, FssScore, PairVerificationReport};
         let ctx = egui::Context::default();
         let rep = PairVerificationReport {
@@ -1457,11 +1625,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(verification_color(0.24), ACCENT_WARN_TOR);
-        for width in [540.0, 960.0] {
-            let area = Rect::from_min_size(pos2(8.0, 42.0), vec2(width, 80.0));
+        for (width, rows) in [(380.0, 3), (540.0, 2), (960.0, 1)] {
+            let area = Rect::from_min_size(pos2(8.0, COMMAND_CLEARANCE), vec2(width, 80.0));
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let strip = draw_verification_strip(ui.painter(), area, &rep).unwrap();
                 assert!(area.contains_rect(strip));
+                assert!(strip.top() >= COMMAND_CLEARANCE);
                 assert!((strip.center().x - area.center().x).abs() <= 0.5);
             });
             let text = output
@@ -1472,7 +1641,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(text.rows.len(), if width == 540.0 { 2 } else { 1 });
+            assert_eq!(text.rows.len(), rows);
             assert_eq!(
                 text.text().replace('\n', " | "),
                 "OBS | SIM VERIFY | CSI35 0.50 | POD 0.75 | FAR 0.10 | FSS 10/25/50km 0.00/0.25/0.00 | RMSE 3.2dBZ | r 0.84 | Δt -2.5m"
@@ -1490,25 +1659,23 @@ mod tests {
     }
 
     #[test]
-    fn swipe_divider_is_one_device_pixel_and_grip_stays_on_screen() {
+    fn swipe_divider_has_luminous_core_and_grip_stays_on_screen() {
         let ctx = egui::Context::default();
         let area = Rect::from_min_size(pos2(10.0, 12.0), vec2(400.0, 240.0));
         for scale in [1.0, 1.5, 2.0] {
             ctx.set_pixels_per_point(scale);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                draw_divider(ui.painter(), area, 30.1);
+                draw_divider(ui.painter(), area, 210.1);
             });
-            let line = egui::Shape::vline(
-                30.0 + 0.5 / scale,
-                area.y_range(),
-                (1.0 / scale, ACCENT_CYAN),
-            );
+            let line = egui::Shape::vline(210.0 + 0.5 / scale, area.y_range(), (1.5, ACCENT_CYAN));
             assert!(output.shapes.iter().any(|s| s.shape == line));
-            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Text(t) if t.galley.text() == "OBS < | > SIM"
-                    && t.galley.size().x <= s.clip_rect.width()
-                    && area.contains_rect(s.clip_rect)
-            )));
+            for tag in ["OBS", "SIM"] {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == tag
+                        && s.clip_rect.contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+                        && area.contains_rect(s.clip_rect)
+                )));
+            }
         }
         for x in [30.0, 210.0, 390.0] {
             let grip = swipe_grip_rect(area, x);
@@ -1533,7 +1700,8 @@ mod tests {
             });
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Rect(r) if r.fill == BG_PANEL
-                    && r.rect.top() > 38.0 && !r.rect.intersects(grip)
+                    && r.corner_radius.nw == 10
+                    && r.rect.top() >= COMMAND_CLEARANCE && !r.rect.intersects(grip)
             )));
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.text().contains("Fetch Matching NEXRAD")
@@ -1569,15 +1737,24 @@ mod tests {
             vcp: None,
             sweeps: vec![],
         };
+        // Give SIM a distinct site at the right-hand Swipe test position so a
+        // correct product paired with the wrong frame still fails the range check.
+        let (site_lat, site_lon) = state.camera.screen_to_lat_lon(760., 230., 960., 540.);
         let sim = CompactFrame {
             id: 2,
+            site_lat,
+            site_lon,
             source_label: "ArWen".into(),
             timestamp_utc: frame.timestamp_utc + chrono::Duration::minutes(2),
             ..frame.clone()
         };
         let panes = [0, 1].map(|idx| PaneViewData {
             pane_index: idx,
-            product: Product::Reflectivity,
+            product: if idx == 0 {
+                Product::Reflectivity
+            } else {
+                Product::CompositeReflectivity
+            },
             radar_texture: Some(TextureId::User(idx as u64)),
             radar_rect_bounds: None,
             sweep_tilt_deg: None,
@@ -1619,19 +1796,29 @@ mod tests {
             for shape in out.shapes {
                 match shape.shape {
                     Shape::Mesh(mesh) => {
-                        if let TextureId::User(id) = mesh.texture_id {
-                            clips[id as usize].push(shape.clip_rect);
+                        if let TextureId::User(id) = mesh.texture_id
+                            && let Some(group) = clips.get_mut(id as usize)
+                        {
+                            group.push(shape.clip_rect);
                         }
                     }
                     Shape::Text(t) => {
                         let label = t.galley.text();
+                        if label.contains("CSI35") {
+                            assert!(t.pos.y >= COMMAND_CLEARANCE);
+                        }
+                        if label == "TMP" {
+                            assert!(
+                                t.pos.y + t.galley.size().y <= screen.bottom() - TIMELINE_CLEARANCE
+                            );
+                        }
                         let accent = match label {
                             "OBS · KTLX · 18:00Z" => Some(ACCENT_PHOSPHOR),
                             "SIM · ArWen · 18:02Z · Δ+2m" => Some(ACCENT_AMBER),
                             _ => None,
                         };
                         if let Some(accent) = accent {
-                            let format = &t.galley.job.sections[0].format;
+                            let format = &t.galley.job.sections.first().unwrap().format;
                             assert_eq!(format.color, accent);
                             assert_eq!(format.font_id.family, egui::FontFamily::Monospace);
                             assert!(!t.galley.elided);
@@ -1651,16 +1838,66 @@ mod tests {
         assert_eq!(sizes, [(0, (479, 540)), (1, (479, 540))]);
         assert!(labels.iter().any(|s| s == "OBS · KTLX · 18:00Z"));
         assert!(labels.iter().any(|s| s == "SIM · ArWen · 18:02Z · Δ+2m"));
-        assert_eq!(clips[0][0].right(), 479.);
-        assert_eq!(clips[1][0].left(), 481.);
-        assert_eq!(clips[2], clips[1]);
+        let [obs, sim, meso] = clips;
+        assert_eq!(obs.first().unwrap().right(), 479.);
+        assert_eq!(sim.first().unwrap().left(), 481.);
+        assert_eq!(meso, sim);
+        let obs_pos = pos2(220., 230.);
+        let sim_pos = pos2(760., 230.);
+        let hover = |pos| vec![Event::PointerMoved(pos)];
+        let probe_code =
+            |labels: &[String], code: &str| labels.iter().filter(|s| *s == code).count();
+        let (_, _, obs_labels) = tick(&mut state, hover(obs_pos));
+        let (_, _, sim_labels) = tick(&mut state, hover(sim_pos));
+        assert_eq!(
+            probe_code(&obs_labels, "REF"),
+            probe_code(&sim_labels, "REF") + 1
+        );
+        assert_eq!(
+            probe_code(&sim_labels, "CREF"),
+            probe_code(&obs_labels, "CREF") + 1
+        );
         state.compare_mode = CompareMode::Swipe;
         let (sizes, clips, labels) = tick(&mut state, vec![]);
         assert_eq!(strip_count(&labels), 1);
         assert_eq!(sizes, [(0, (960, 540)), (1, (960, 540))]);
-        assert_eq!(clips[0][0].right(), 480.);
-        assert_eq!(clips[1][0].left(), 480.);
-        assert_eq!(clips[2], clips[1]);
+        let [obs, sim, meso] = clips;
+        assert_eq!(obs.first().unwrap().right(), 480.);
+        assert_eq!(sim.first().unwrap().left(), 480.);
+        assert_eq!(meso, sim);
+        let (_, _, obs_labels) = tick(&mut state, hover(obs_pos));
+        let (_, _, sim_labels) = tick(&mut state, hover(sim_pos));
+        assert_eq!(
+            probe_code(&obs_labels, "REF"),
+            probe_code(&sim_labels, "REF") + 1
+        );
+        assert_eq!(
+            probe_code(&sim_labels, "CREF"),
+            probe_code(&obs_labels, "CREF") + 1
+        );
+        assert_eq!(
+            state.hover_lat_lon,
+            Some(state.camera.screen_to_lat_lon(760., 230., 960., 540.))
+        );
+        assert!(sim_labels.iter().any(|s| s.starts_with("0.0 km · ")));
+        assert!(!obs_labels.iter().any(|s| s.starts_with("0.0 km · ")));
+        assert!(sim_labels.iter().any(|s| s == "No data"));
+        state.ruler.active = true;
+        assert!(
+            !tick(&mut state, hover(sim_pos))
+                .2
+                .iter()
+                .any(|s| s == "No data")
+        );
+        state.ruler.active = false;
+        state.rhi_drawing = true;
+        assert!(
+            !tick(&mut state, hover(obs_pos))
+                .2
+                .iter()
+                .any(|s| s == "No data")
+        );
+        state.rhi_drawing = false;
         let camera = state.camera;
         let press = |pos, pressed| Event::PointerButton {
             pos,
@@ -1674,15 +1911,17 @@ mod tests {
             &mut state,
             vec![Event::PointerMoved(start), press(start, true)],
         );
-        tick(&mut state, vec![Event::PointerMoved(end)]);
+        let (_, _, dragging) = tick(&mut state, vec![Event::PointerMoved(end)]);
+        assert!(!dragging.iter().any(|s| s == "No data"));
         tick(&mut state, vec![press(end, false)]);
         assert_eq!(state.camera, camera);
         assert_eq!(state.compare_swipe_pos, 0.75);
         state.meso.plot_only = true;
         let (_, clips, labels) = tick(&mut state, vec![]);
-        assert_eq!(clips[0][0].right(), 720.);
-        assert!(clips[1].is_empty());
-        assert_eq!(clips[2][0].left(), 720.);
+        let [obs, sim, meso] = clips;
+        assert_eq!(obs.first().unwrap().right(), 720.);
+        assert!(sim.is_empty());
+        assert_eq!(meso.first().unwrap().left(), 720.);
         assert!(labels.iter().any(|s| s == "TMP"));
 
         // The outer end of the grip is well outside the narrow vertical drag strip.
@@ -1703,8 +1942,146 @@ mod tests {
         state.verify_report = Some(Default::default());
         let (_, clips, labels) = tick(&mut state, vec![]);
         assert_eq!(strip_count(&labels), 0);
-        assert!(clips[0].is_empty());
-        assert_eq!(clips[2], [screen]);
+        let [obs, _, meso] = clips;
+        assert!(obs.is_empty());
+        assert_eq!(meso, [screen]);
+    }
+
+    #[test]
+    fn swipe_clips_tactical_layers_to_the_timeline_even_without_pane_textures() {
+        let ctx = egui::Context::default();
+        let folder = rs_ingest::default_cache_dir().join("tiles");
+        let mut cache = TileTextureCache::new();
+        let mut state = UiState {
+            compare_mode: CompareMode::Swipe,
+            active_pane: usize::MAX,
+            compare_swipe_pos: f32::NAN,
+            ..Default::default()
+        };
+        state.overlays.show_basemap = false;
+        let ll = |x, y| state.camera.screen_to_lat_lon(x, y, 960., 540.);
+        let (lat, lon) = ll(240., 230.);
+        let (ring_lat, ring_lon) = ll(300., 230.);
+        state.detected_boundaries.push(rs_arwen::MesoscaleBoundary {
+            kind: rs_arwen::BoundaryKind::ColdFront,
+            points_lat_lon: vec![ll(80., 340.), ll(880., 340.)],
+            peak_strength: 12.,
+            length_km: 120.,
+        });
+        state.tracked_cells.push(rs_arwen::TrackedStormCell {
+            id: "A1".into(),
+            lat,
+            lon,
+            max_dbz: 55.,
+            area_km2: 20.,
+            motion_dir_deg: 90.,
+            motion_speed_kt: 30.,
+            dbz_trend_per_10m: 5.,
+            trend: rs_arwen::CellTrend::Intensifying,
+            history_lat_lon: vec![ll(200., 230.), (lat, lon)],
+            forecast_rings: vec![rs_arwen::ForecastConeRing {
+                lead_minutes: 15,
+                lat: ring_lat,
+                lon: ring_lon,
+                radius_km: 5.,
+            }],
+            cone_polygon_lat_lon: vec![(lat, lon), ll(300., 210.), ll(300., 250.)],
+        });
+        let input = PaneRenderInput {
+            panes: &[],
+            meso_fill: None,
+            meso_contours: &[],
+            meso_contour_field: None,
+            meso_barbs: &[],
+            basemap_style: BasemapStyle::VectorOnly,
+            tile_manager: &TileManager::new(folder.clone()),
+            vector_tile_manager: &VectorTileManager::new(folder),
+            alerts: &[],
+            detections: &[],
+            rotation_tracks: &[],
+            mping_reports: &[],
+            current_frame: None,
+            obs_frame: None,
+            sim_frame: None,
+            compare_delta_min: None,
+            obs_count: 0,
+            sim_count: 0,
+            site_lat_lon: (lat, lon),
+        };
+        let mut render = |state: &mut UiState, size| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                let sizes =
+                    draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut Vec::new());
+                assert_eq!(sizes.len(), 2);
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|s| {
+                    let egui::Shape::Text(t) = s.shape else {
+                        return None;
+                    };
+                    let label = t.galley.text();
+                    if matches!(label, "CF" | "+15") || label.starts_with("A1 ") {
+                        assert_eq!(s.clip_rect.right(), 480.);
+                        Some(label.to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let size = vec2(960., 540.);
+        let labels = render(&mut state, size);
+        assert_eq!(state.compare_swipe_pos, 0.5);
+        assert_eq!(state.active_pane, 0);
+        assert!(labels.iter().any(|s| s == "CF"));
+        assert!(labels.iter().any(|s| s == "A1 55dBZ E 30kt ^"));
+        assert!(labels.iter().any(|s| s == "+15"));
+        state.show_storm_cones = false;
+        assert_eq!(render(&mut state, size), ["CF"]);
+        state.show_boundaries = false;
+        assert!(render(&mut state, size).is_empty());
+        for size in [Vec2::ZERO, Vec2::splat(1.), vec2(3., 20.)] {
+            assert!(render(&mut state, size).is_empty());
+        }
+    }
+
+    #[test]
+    fn minimized_maps_preserve_all_renderer_slots_including_swipe() {
+        for compare_mode in [
+            CompareMode::Off,
+            CompareMode::SideBySide,
+            CompareMode::Swipe,
+        ] {
+            for layout in [PaneLayout::Single, PaneLayout::Dual, PaneLayout::Quad] {
+                let state = UiState {
+                    compare_mode,
+                    layout,
+                    ..Default::default()
+                };
+                for rect in [
+                    Rect::ZERO,
+                    Rect::NOTHING,
+                    Rect::EVERYTHING,
+                    Rect::from_min_size(Pos2::ZERO, vec2(0.0, 400.0)),
+                    Rect::from_min_size(Pos2::ZERO, vec2(400.0, 0.0)),
+                ] {
+                    assert!(map_rects(rect, &state).is_empty());
+                    let sizes = pane_sizes(rect, &state);
+                    assert_eq!(sizes.len(), state.pane_count());
+                    assert!(
+                        sizes
+                            .into_iter()
+                            .enumerate()
+                            .all(|(i, slot)| slot == (i, (1, 1)))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1712,23 +2089,19 @@ mod tests {
         let total = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
 
         let single = compute_pane_rects(total, PaneLayout::Single);
-        assert_eq!(single.len(), 1);
-        assert_eq!(single[0], total);
+        assert_eq!(single, [total]);
 
         let dual = compute_pane_rects(total, PaneLayout::Dual);
-        assert_eq!(dual.len(), 2);
-        assert!(!dual[0].intersects(dual[1]));
-        assert!((dual[0].width() - dual[1].width()).abs() < 1.0);
-        assert!((dual[1].left() - dual[0].right() - PANE_DIVIDER_PX).abs() < 1e-3);
+        let [left, right]: [Rect; 2] = dual.try_into().unwrap();
+        assert!(!left.intersects(right));
+        assert!((left.width() - right.width()).abs() < 1.0);
+        assert!((right.left() - left.right() - PANE_DIVIDER_PX).abs() < 1e-3);
 
         let quad = compute_pane_rects(total, PaneLayout::Quad);
         assert_eq!(quad.len(), 4);
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                assert!(
-                    !quad[i].intersects(quad[j]),
-                    "quad panes {i} and {j} overlap"
-                );
+        for (i, a) in quad.iter().enumerate() {
+            for (j, &b) in quad.iter().enumerate().skip(i + 1) {
+                assert!(!a.intersects(b), "quad panes {i} and {j} overlap");
             }
         }
     }

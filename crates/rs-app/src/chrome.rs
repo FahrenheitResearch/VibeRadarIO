@@ -1,24 +1,26 @@
-//! Radar workstation controls, frame transport and live instrument readouts.
+//! Floating radar controls. All geometry belongs to areas, leaving the parent map untouched.
 
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Panel, ProgressBar,
-    RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui, vec2,
+    Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use rs_core::{BackendTelemetry, CompactFrame, Product, RenderMode};
 use rs_ingest::find_site;
-use rs_map::BasemapStyle;
+use rs_map::{AlertKind, BasemapStyle, WeatherAlert};
 
-use crate::state::{
-    CompareMode, DataFeedMode, LoopMode, PaneLayout, UiAction, UiCommand, UiState, ViewMode,
-};
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_PHOSPHOR, ACCENT_WARN_SVR,
-    ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY, card_frame, draw_bevel_rect, kv_row, mono_readout, pill_badge,
-    tactical_led,
+use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
+use crate::theme::*;
+use crate::ui_kit::{
+    glass_frame, paint_glass_panel, paint_pulse_dot, pill_button, section_eyebrow,
+    segmented_control, telemetry_chip,
 };
 
-/// Live engine snapshot passed each frame to the top toolbar, bottom transport, and right drawer.
+/// Live engine snapshot. The host can also publish shared snapshots in egui temp data:
+/// "hud_alerts" (Arc<Vec<WeatherAlert>>) and "hud_frame_times" (Arc<Vec<DateTime<Utc>>>).
+/// Neither list needs to be cloned into the UI on every paint.
 pub struct ChromeContext<'a> {
     pub frame: Option<&'a CompactFrame>,
     pub frame_count: usize,
@@ -33,677 +35,1292 @@ pub struct ChromeContext<'a> {
     pub mping: &'a rs_map::MpingManager,
 }
 
-const FPS_PRESETS: &[f32] = &[10.0, 30.0, 60.0];
-const CONTROL_RADIUS: CornerRadius = CornerRadius::same(1);
+const SKY: Color32 = ACCENT_PRIMARY;
+const FPS_PRESETS: [f32; 4] = [4.0, 8.0, 12.0, 24.0];
 
-/// Keep the primary map tools on a single row even at the minimum window width.
+fn open_search(state: &mut UiState) {
+    state.command_palette.open = true;
+    state.command_palette.focus_requested = true;
+}
+
+fn clipped_line(ui: &Ui, rect: Rect, label: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let p = ui.painter().with_clip_rect(rect);
+    let galley = p.layout_job(job);
+    p.galley(
+        rect.left_center() - vec2(0.0, galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
+fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand>, compact: bool) {
+    let accent = match state.feed_mode {
+        DataFeedMode::Live => ACCENT_EMERALD,
+        DataFeedMode::ArwenSim => ACCENT_AMBER,
+        DataFeedMode::Archive | DataFeedMode::Local => SKY,
+    };
+    let code = &state.current_site_id;
+    let city = if code.eq_ignore_ascii_case("KTLX") {
+        "Oklahoma City".to_owned()
+    } else {
+        find_site(code)
+            .map(|s| s.name.to_string())
+            .unwrap_or_default()
+    };
+    let (site, trigger) = ui.allocate_exact_size(
+        vec2(if compact { 74.0 } else { 142.0 }, 32.0),
+        Sense::click(),
+    );
+    trigger.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, code));
+    let p = ui.painter();
+    p.rect(
+        site,
+        9.0,
+        if trigger.hovered() {
+            BG_HOVER
+        } else {
+            GLASS_PILL
+        },
+        Stroke::new(1.0, accent.gamma_multiply(0.32)),
+        StrokeKind::Inside,
+    );
+    paint_pulse_dot(
+        p,
+        site.left_center() + vec2(13.0, 0.0),
+        3.6,
+        accent,
+        ui.input(|i| i.time),
+    );
+    let mut line = site.shrink2(vec2(5.0, 0.0));
+    line.min.x += 19.0;
+    clipped_line(
+        ui,
+        line.translate(vec2(0.0, -6.0)),
+        code,
+        FontId::monospace(14.0),
+        TEXT_PRIMARY,
+    );
+    let badge = if compact || city.is_empty() {
+        state.feed_mode.label()
+    } else {
+        &city
+    };
+    clipped_line(
+        ui,
+        line.translate(vec2(0.0, 7.0)),
+        badge,
+        FontId::proportional(10.0),
+        accent,
+    );
+    if trigger
+        .on_hover_text(format!("{code}  {city} · Change radar site (Ctrl+K)"))
+        .clicked()
+    {
+        open_search(state);
+    }
+
+    for mode in [
+        DataFeedMode::Live,
+        DataFeedMode::Archive,
+        DataFeedMode::ArwenSim,
+    ] {
+        let button = pill_button(ui, mode.label(), state.feed_mode == mode, accent);
+        if button.clicked() {
+            match mode {
+                DataFeedMode::Live => commands.push(UiCommand::FetchLiveNow),
+                DataFeedMode::Archive => state.archive_modal.open = true,
+                DataFeedMode::ArwenSim => state.arwen_modal_open = true,
+                DataFeedMode::Local => unreachable!(),
+            }
+        }
+    }
+
+    let (search, response) = ui.allocate_exact_size(
+        vec2(if compact { 100.0 } else { 134.0 }, 26.0),
+        Sense::click(),
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Search"));
+    let p = ui.painter();
+    p.rect(
+        search,
+        13.0,
+        BG_CANVAS,
+        Stroke::new(1.0, if response.hovered() { SKY } else { GLASS_RIM }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        search.left_center() + vec2(9.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Search...",
+        FontId::proportional(11.5),
+        TEXT_MUTED,
+    );
+    let key = Rect::from_center_size(search.right_center() - vec2(24.0, 0.0), vec2(40.0, 17.0));
+    p.rect_filled(key, 7.0, BG_ELEVATED);
+    p.text(
+        key.center(),
+        Align2::CENTER_CENTER,
+        "Ctrl+K",
+        FontId::monospace(10.0),
+        TEXT_SECONDARY,
+    );
+    if response.on_hover_text("Open command palette").clicked() {
+        open_search(state);
+    }
+}
+
+fn tool_dock(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    if pill_button(ui, "Meso", state.meso_bar_open, ACCENT_CYAN)
+        .on_hover_text("Mesoanalysis (M)")
+        .clicked()
+    {
+        state.toggle_meso(cctx.meso_ready);
+    }
+    if pill_button(ui, "SHARPpy", state.sharppyrs_open, ACCENT_EMERALD)
+        .on_hover_text("Sounding analysis")
+        .clicked()
+    {
+        commands.push(UiCommand::OpenSharpPyRs);
+    }
+    if pill_button(
+        ui,
+        "ArWen",
+        cctx.arwen_running || state.arwen_modal_open,
+        ACCENT_AMBER,
+    )
+    .on_hover_text("ArWen Studio (A)")
+    .clicked()
+    {
+        state.arwen_modal_open = true;
+    }
+    if pill_button(ui, "Compare", state.comparing(), SKY)
+        .on_hover_text("Compare observed and simulated radar (C)")
+        .clicked()
+    {
+        state.toggle_compare_mode();
+    }
+    if pill_button(ui, "SFC OI", false, SKY)
+        .on_hover_text("Refresh Barnes surface analysis (B)")
+        .clicked()
+    {
+        commands.push(UiCommand::RefreshBarnesSurface);
+    }
+    if pill_button(ui, "3D", state.view_mode != ViewMode::Map2D, SKY)
+        .on_hover_text("Toggle volume view (3)")
+        .clicked()
+    {
+        state.view_mode = if state.view_mode == ViewMode::Map2D {
+            state.set_layout(state.layout);
+            ViewMode::Volume3D
+        } else {
+            ViewMode::Map2D
+        };
+    }
+    if pill_button(ui, "RHI", state.rhi_open, SKY)
+        .on_hover_text("Draw a vertical cross-section (X)")
+        .clicked()
+    {
+        if state.rhi_open {
+            state.close_rhi();
+        } else if state.rhi_line.is_none() {
+            state.begin_rhi_line();
+        } else {
+            state.rhi_open = true;
+        }
+    }
+    let mut toggle = pill_button(ui, "Inspector", state.show_right_drawer, SKY)
+        .on_hover_text("Layers, telemetry and warnings (Tab)")
+        .clicked();
+    if cctx.alert_count > 0 {
+        let (rect, badge) = ui.allocate_exact_size(vec2(30.0, 20.0), Sense::click());
+        let n = if cctx.alert_count > 99 {
+            "99+".into()
+        } else {
+            cctx.alert_count.to_string()
+        };
+        ui.painter().rect_filled(rect, 10.0, ACCENT_CRIMSON);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            n,
+            FontId::monospace(11.0),
+            TEXT_PRIMARY,
+        );
+        toggle |= badge
+            .on_hover_text(format!("{} active alerts", cctx.alert_count))
+            .clicked();
+    }
+    if toggle {
+        state.show_right_drawer = !state.show_right_drawer;
+    }
+}
+
+fn island_row(ui: &mut Ui, compact: bool, contents: impl FnOnce(&mut Ui)) {
+    // Reset the content limit when the previous frame used a shorter set of labels.
+    ui.set_max_width(640.0);
+    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
+    ui.spacing_mut().interact_size.y = 32.0;
+    glass_frame(11.0, true)
+        .inner_margin(Margin::symmetric(7, 5))
+        .show(ui, |ui| {
+            ui.horizontal(contents);
+        });
+}
+
+/// The two islands and rail never allocate space in the host's central UI.
 pub fn draw_top_bar(
     ui: &mut Ui,
     state: &mut UiState,
     cctx: &ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
-    let bar = Panel::top("recast_top_bar")
-        .exact_size(36.0)
-        .frame(
-            Frame::new()
-                .fill(BG_PANEL)
-                .inner_margin(Margin::symmetric(4, 2)),
-        )
-        .show_inside(ui, |ui| {
-            ui.spacing_mut().interact_size.y = 22.0;
-            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.horizontal_centered(|ui| {
-                let width = ui.available_width();
-                let compact = state.comparing() && width < 1210.0;
-                if compact {
-                    ui.spacing_mut().button_padding.x = 3.0;
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                }
-                let site = if compact {
-                    state.current_site_id.clone()
-                } else {
-                    format_site_pill(&state.current_site_id)
-                };
-                if ui
-                    .add(compact_button(&site, state.site_picker.open, ACCENT_CYAN))
-                    .on_hover_text("Choose radar site (Ctrl+K)")
-                    .clicked()
-                {
-                    state.site_picker.open = true;
-                }
-
-                let feed = match state.feed_mode {
-                    DataFeedMode::Live => {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(80));
-                        led_button(ui, "LIVE", ACCENT_PHOSPHOR)
-                    }
-                    DataFeedMode::ArwenSim => led_button(ui, "ARWEN SIM", ACCENT_AMBER),
-                    mode => ui.add(compact_button(mode.label(), false, ACCENT_CYAN)),
-                }
-                .on_hover_text("Change data feed");
-                egui::Popup::menu(&feed).show(|ui| {
-                    ui.set_min_width(145.0);
-                    if ui.button("Live radar").clicked() {
-                        commands.push(UiCommand::FetchLiveNow);
-                    }
-                    if ui.button("Latest 12 volumes").clicked() {
-                        commands.push(UiCommand::FetchRecentLoop(12));
-                    }
-                    if ui.button("Archive…").clicked() {
-                        state.archive_modal.open = true;
-                    }
-                    if ui.button("ArWen Studio…").clicked() {
-                        state.arwen_modal_open = true;
-                    }
-                });
-
-                toolbar_divider(ui);
-                segmented(ui, |ui| {
-                    for (mode, label) in [
-                        (ViewMode::Map2D, "2D"),
-                        (ViewMode::Split2D3D, "SPLIT"),
-                        (ViewMode::Volume3D, "3D"),
-                    ] {
-                        if ui
-                            .add(segment(label, state.view_mode == mode))
-                            .on_hover_text("Cycle views (3)")
-                            .clicked()
-                        {
-                            state.view_mode = mode;
-                            if mode != ViewMode::Map2D {
-                                state.set_layout(state.layout);
-                            }
-                        }
-                    }
-                });
-                toolbar_divider(ui);
-
-                if ui
-                    .add(compact_button("RHI", state.rhi_open, ACCENT_CYAN))
-                    .on_hover_text("Draw a cross-section (X)")
-                    .clicked()
-                {
-                    if state.rhi_open {
-                        state.close_rhi();
-                    } else if state.rhi_line.is_none() {
-                        state.begin_rhi_line();
-                    } else {
-                        state.rhi_open = true;
-                    }
-                }
-                if ui
-                    .add(compact_button("MESO", state.meso_bar_open, ACCENT_CYAN))
-                    .on_hover_text("Mesoanalysis (M)")
-                    .clicked()
-                {
-                    state.toggle_meso(cctx.meso_ready);
-                }
-                if beveled_button(ui, compact_button("SFC OI", false, ACCENT_PHOSPHOR))
-                    .on_hover_text(
-                        "Live keyless NOAA/AWC ASOS/METAR 2-pass Barnes surface mesoanalysis (B)",
-                    )
-                    .clicked()
-                {
-                    commands.push(UiAction::RefreshBarnesSurface);
-                }
-                let studio = if cctx.arwen_running {
-                    led_button(ui, "ARWEN", ACCENT_AMBER)
-                } else {
-                    ui.add(compact_button("ARWEN", state.arwen_modal_open, ACCENT_CYAN))
-                }
-                .on_hover_text("ArWen Studio (A)");
-                if studio.clicked() {
-                    state.arwen_modal_open = !state.arwen_modal_open;
-                }
-                let ruler_threshold = if state.comparing() { 1230.0 } else { 1040.0 };
-                if width > ruler_threshold
-                    && ui
-                        .add(compact_button("RULER", state.ruler.active, ACCENT_CYAN))
-                        .on_hover_text("Measure distance and bearing (R)")
-                        .clicked()
-                {
-                    state.toggle_ruler();
-                }
-
-                toolbar_divider(ui);
-                segmented(ui, |ui| {
-                    for &layout in PaneLayout::ALL {
-                        let code = layout.pane_count().to_string();
-                        if ui
-                            .add(segment(&code, !state.comparing() && state.layout == layout))
-                            .on_hover_text(format!("{} pane ({code})", layout.label()))
-                            .clicked()
-                        {
-                            state.set_layout(layout);
-                        }
-                    }
-                });
-
-                if ui
-                    .add(compact_button("Compare", state.comparing(), ACCENT_CYAN))
-                    .on_hover_text("Compare observed and simulated radar (C)")
-                    .clicked()
-                {
-                    state.toggle_compare_mode();
-                }
-                if state.comparing() {
-                    segmented(ui, |ui| {
-                        for (mode, label) in [
-                            (CompareMode::SideBySide, "Split"),
-                            (CompareMode::Swipe, "Swipe"),
-                        ] {
-                            if ui.add(segment(label, state.compare_mode == mode)).clicked() {
-                                state.compare_mode = mode;
-                            }
-                        }
-                    });
-                    if ui
-                        .add(compact_button("Match NEXRAD", false, ACCENT_CYAN))
-                        .on_hover_text(
-                            "Fetch real NEXRAD scans matching the ArWen simulation window",
-                        )
-                        .clicked()
-                    {
-                        commands.push(UiCommand::FetchMatchingObsForSim);
-                    }
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(compact_button(
-                            "PANEL",
-                            state.show_right_drawer,
-                            ACCENT_CYAN,
-                        ))
-                        .on_hover_text("Inspector and controls (Tab)")
-                        .clicked()
-                    {
-                        state.show_right_drawer = !state.show_right_drawer;
-                    }
-                    draw_toolbar_telemetry(ui, state, cctx);
-                });
-            });
+    let ctx = ui.ctx();
+    let width = ctx.content_rect().width();
+    let compact = width < 1130.0;
+    Area::new(Id::new("hud_top_left"))
+        .fixed_pos(pos2(14.0, 12.0))
+        .show(ctx, |ui| {
+            island_row(ui, compact, |ui| {
+                command_island(ui, state, commands, compact)
+            })
         });
-    draw_bevel_rect(ui.painter(), bar.response.rect, Color32::TRANSPARENT, false);
+    Area::new(Id::new("hud_top_right"))
+        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 12.0))
+        .show(ctx, |ui| {
+            island_row(ui, compact, |ui| tool_dock(ui, state, cctx, commands))
+        });
+    Area::new(Id::new("hud_product_rail"))
+        .anchor(Align2::LEFT_CENTER, vec2(14.0, 0.0))
+        .show(ctx, |ui| product_rail(ui, state, cctx.frame));
 }
 
-fn draw_toolbar_telemetry(ui: &mut Ui, state: &mut UiState, cctx: &ChromeContext<'_>) {
-    let t = cctx.telemetry;
-    let using_cuda = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
-    let backend = if using_cuda { "CUDA" } else { "CPU" };
-    let label = format!("{backend} · {:.2} ms", t.last_render_us / 1000.0);
-    // Keep the lamp to the left of its label, even on the right-aligned toolbar.
-    let width = readout_width(ui, &label) + 16.0 + ui.spacing().item_spacing.x;
-    if width > ui.available_width() {
-        return;
-    }
-    let layout = Layout::left_to_right(Align::Center);
-    let renderer = ui
-        .allocate_ui_with_layout(vec2(width, 24.0), layout, |ui| {
-            if using_cuda {
-                led_button(ui, &label, ACCENT_PHOSPHOR)
-            } else {
-                ui.add_enabled(
-                    t.cuda_available,
-                    egui::Button::new(mono_readout(label, TEXT_PRIMARY))
-                        .corner_radius(CONTROL_RADIUS)
-                        .min_size(vec2(width, 24.0)),
-                )
+fn product_rail(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFrame>) {
+    let height = ((ui.ctx().content_rect().height() - 260.0) / 8.0).clamp(21.0, 32.0);
+    ui.set_width(58.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    glass_frame(14.0, true)
+        .inner_margin(Margin::symmetric(5, 7))
+        .show(ui, |ui| {
+            for label in ["REF", "VEL", "SRV", "CC", "ZDR", "KDP", "VIL", "ET"] {
+                // Only dispatch supported products. PHI and KDP have different units.
+                let product = Product::ALL
+                    .iter()
+                    .copied()
+                    .find(|p| p.short_code() == label);
+                let selected = product == Some(state.active_product());
+                let sense = if product.is_some() {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(46.0, height), sense);
+                response.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::Button, product.is_some(), selected, label)
+                });
+                let p = ui.painter();
+                let ink = if selected {
+                    p.rect_stroke(
+                        rect,
+                        9.0,
+                        Stroke::new(3.0, SKY.gamma_multiply(0.13)),
+                        StrokeKind::Outside,
+                    );
+                    p.rect(
+                        rect,
+                        9.0,
+                        SKY.gamma_multiply(0.17),
+                        Stroke::new(1.0, SKY),
+                        StrokeKind::Inside,
+                    );
+                    SKY
+                } else if product.is_none() {
+                    TEXT_MUTED
+                } else if response.hovered() {
+                    p.rect_filled(rect, 9.0, BG_HOVER);
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                p.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::monospace(13.0),
+                    ink,
+                );
+                if let Some(product) = product {
+                    if response.on_hover_text(product.display_name()).clicked() {
+                        state.set_active_product(product);
+                    }
+                } else {
+                    response.on_hover_text(
+                        "KDP is unavailable. Differential phase (PHI) is in the inspector.",
+                    );
+                }
             }
-        })
-        .inner;
-    if renderer
-        .on_hover_text("Switch CUDA / CPU (G)")
-        .on_disabled_hover_text("CUDA unavailable")
-        .clicked()
-    {
-        state.toggle_renderer();
-    }
+            ui.separator();
+            let product = state.active_product();
+            let all = product.is_multi_tilt_derived();
+            let tilts = frame
+                .filter(|_| !all)
+                .map(|f| f.available_tilts(product))
+                .unwrap_or_default();
+            let index = tilts
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (**a - state.target_tilt_deg)
+                        .abs()
+                        .total_cmp(&(**b - state.target_tilt_deg).abs())
+                })
+                .map(|(i, _)| i);
+            let higher = index.and_then(|i| tilts.get(i + 1));
+            let lower = index.and_then(|i| i.checked_sub(1)).map(|i| &tilts[i]);
+            if tilt_arrow(ui, true, higher.is_some())
+                && let Some(&tilt) = higher
+            {
+                state.target_tilt_deg = tilt;
+            }
+            let label = if all {
+                "ALL".into()
+            } else {
+                format!("{:.1}°", index.map_or(state.target_tilt_deg, |i| tilts[i]))
+            };
+            let (rect, _) = ui.allocate_exact_size(vec2(46.0, 16.0), Sense::hover());
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(12.0),
+                SKY,
+            );
+            if tilt_arrow(ui, false, lower.is_some())
+                && let Some(&tilt) = lower
+            {
+                state.target_tilt_deg = tilt;
+            }
+        });
+}
 
-    // The transport and inspector retain the full readouts on narrow layouts.
-    let mut line = format!(
-        "{}  {:>3.0} FPS",
-        frame_clock(cctx.frame),
-        state.clamped_fps()
+fn tilt_arrow(ui: &mut Ui, up: bool, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(46.0, 21.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    let mut width = readout_width(ui, &line) + 10.0;
-    if width > ui.available_width() {
-        return;
+    let name = if up { "Higher tilt" } else { "Lower tilt" };
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
+    let ink = if !enabled {
+        TEXT_MUTED.gamma_multiply(0.45)
+    } else if response.hovered() {
+        SKY
+    } else {
+        TEXT_SECONDARY
+    };
+    let c = rect.center();
+    let dy = if up { 3.0 } else { -3.0 };
+    ui.painter().add(Shape::convex_polygon(
+        vec![c + vec2(-5.0, dy), c - vec2(0.0, dy), c + vec2(5.0, dy)],
+        ink,
+        Stroke::NONE,
+    ));
+    response.on_hover_text(name).clicked()
+}
+
+// Vector glyphs keep the transport independent of platform icon fonts.
+#[derive(Clone, Copy)]
+enum Transport {
+    Previous,
+    Play,
+    Pause,
+    Next,
+}
+
+fn transport_button(ui: &mut Ui, action: Transport, enabled: bool) -> bool {
+    let (label, central) = match action {
+        Transport::Previous => ("Previous frame (Left)", false),
+        Transport::Next => ("Next frame (Right)", false),
+        Transport::Play => ("Play (Space)", true),
+        Transport::Pause => ("Pause (Space)", true),
+    };
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(if central { 32.0 } else { 24.0 }, 30.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    let p = ui.painter();
+    let c = rect.center();
+    let hover = response.hovered() && enabled;
+    let mut ink = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    if central {
+        p.circle_filled(c, 17.0, SKY.gamma_multiply(if hover { 0.32 } else { 0.12 }));
+        p.circle_filled(c, 14.0, if enabled { SKY } else { BG_HOVER });
+        if enabled {
+            ink = BG_CANVAS;
+        }
+    } else if hover {
+        p.circle_filled(c, 12.0, BG_HOVER);
+        ink = SKY;
     }
-    if t.cuda_available && t.vram_total_mb > 0 {
-        let vram = format!(
-            "  VRAM {:.1}/{:.1} GB FREE",
-            t.vram_free_mb as f64 / 1024.0,
-            t.vram_total_mb as f64 / 1024.0
-        );
-        let extra = readout_width(ui, &vram);
-        if width + extra <= ui.available_width() {
-            line.push_str(&vram);
-            width += extra;
+    if matches!(action, Transport::Pause) {
+        for dx in [-3.0, 3.0] {
+            p.rect_filled(
+                Rect::from_center_size(c + vec2(dx, 0.0), vec2(3.0, 11.0)),
+                1.0,
+                ink,
+            );
+        }
+    } else {
+        let dir = if matches!(action, Transport::Previous) {
+            -1.0
+        } else {
+            1.0
+        };
+        let tip = if central { 6.0 } else { 3.0 };
+        p.add(Shape::convex_polygon(
+            vec![
+                c + vec2(-4.0 * dir, -5.5),
+                c + vec2(tip * dir, 0.0),
+                c + vec2(-4.0 * dir, 5.5),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+        if !central {
+            p.vline(
+                c.x + dir * 5.0,
+                c.y - 5.5..=c.y + 5.5,
+                Stroke::new(2.0, ink),
+            );
         }
     }
-    ui.allocate_ui_with_layout(vec2(width, 24.0), layout, |ui| {
-        let well = Frame::new()
-            .fill(BG_CANVAS)
-            .inner_margin(Margin::symmetric(5, 1))
-            .show(ui, |ui| {
-                ui.label(mono_readout(line, ACCENT_CYAN));
-            });
-        draw_bevel_rect(ui.painter(), well.response.rect, Color32::TRANSPARENT, true);
-        well.response.on_hover_text("Frame UTC · Playback rate");
-    });
+    response.on_hover_text(label).clicked()
 }
 
-fn readout_width(ui: &Ui, text: &str) -> f32 {
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
-    ui.painter()
-        .layout_no_wrap(text.to_owned(), font, TEXT_PRIMARY)
-        .size()
-        .x
+fn seek(state: &mut UiState, idx: usize, commands: &mut Vec<UiCommand>) {
+    state.playing = false;
+    state.current_frame_idx = idx;
+    commands.push(UiCommand::JumpToFrame(idx));
 }
 
-fn frame_clock(frame: Option<&CompactFrame>) -> String {
-    frame.map_or_else(
-        || "--:--:--Z".into(),
-        |f| f.timestamp_utc.format("%H:%M:%SZ").to_string(),
-    )
-}
-
-fn led_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
-    let response = Frame::new()
-        .fill(BG_CANVAS)
-        .stroke(Stroke::new(1.0, color))
-        .corner_radius(CONTROL_RADIUS)
-        .inner_margin(Margin::symmetric(4, 0))
-        .show(ui, |ui| {
-            ui.style_mut().interaction.selectable_labels = false;
-            tactical_led(ui, color, label);
-        })
-        .response
-        .interact(Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    if response.hovered() || response.has_focus() {
-        draw_bevel_rect(
-            ui.painter(),
-            response.rect,
-            Color32::TRANSPARENT,
-            response.is_pointer_button_down_on(),
-        );
+fn preview_time(
+    ui: &Ui,
+    cctx: &ChromeContext<'_>,
+    current: usize,
+    hovered: usize,
+) -> Option<DateTime<Utc>> {
+    if hovered == current {
+        return cctx.frame.map(|f| f.timestamp_utc);
     }
-    response
-}
-
-fn segmented(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
-    let group = Frame::new()
-        .fill(BG_CANVAS)
-        .corner_radius(CONTROL_RADIUS)
-        .inner_margin(1)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 1.0;
-            ui.horizontal(contents);
-        });
-    draw_bevel_rect(
-        ui.painter(),
-        group.response.rect,
-        Color32::TRANSPARENT,
-        true,
-    );
-}
-
-fn segment(label: &str, active: bool) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).size(11.5).strong().color(if active {
-        ACCENT_CYAN
-    } else {
-        TEXT_MUTED
-    }))
-    .fill(if active {
-        BG_ACTIVE
-    } else {
-        Color32::TRANSPARENT
-    })
-    .corner_radius(CONTROL_RADIUS)
-    .stroke(Stroke::new(
-        1.0,
-        if active { ACCENT_CYAN } else { BORDER_SUBTLE },
-    ))
-    .min_size(vec2(24.0, 22.0))
-}
-
-fn beveled_button(ui: &mut Ui, button: egui::Button<'_>) -> egui::Response {
-    let response = ui.add(button.stroke(Stroke::NONE));
-    draw_bevel_rect(
-        ui.painter(),
-        response.rect,
-        Color32::TRANSPARENT,
-        response.is_pointer_button_down_on(),
-    );
-    response
-}
-
-fn draw_status_row(ui: &mut Ui, state: &UiState, commands: &mut Vec<UiCommand>) {
-    let pruned = state.disk_reclaimed_mb > 0.1;
-    if state.status_banner.is_empty() && state.barnes_status.is_none() && !pruned {
-        return;
+    // Cadence varies across scans. Never infer valid time from playback FPS.
+    let times = ui.data(|d| d.get_temp::<Arc<Vec<DateTime<Utc>>>>(Id::new("hud_frame_times")))?;
+    if times.len() != cctx.frame_count
+        || times.get(current).copied() != cctx.frame.map(|f| f.timestamp_utc)
+    {
+        return None;
     }
-    ui.horizontal(|ui| {
-        // Reserve the cache action first so long status messages can't push it offscreen.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if pruned {
-                let label = format!("C: AUTO-PRUNED {:.0}MB", state.disk_reclaimed_mb);
-                let chip = egui::Button::new(mono_readout(label, TEXT_MUTED).size(11.0))
-                    .corner_radius(CONTROL_RADIUS)
-                    .fill(BG_SURFACE);
-                if beveled_button(ui, chip)
-                    .on_hover_text("Stop any active ArWen run and purge remaining disk cache now")
-                    .clicked()
-                {
-                    commands.push(UiAction::PurgeArwenDiskCache);
-                }
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if let Some(status) = &state.barnes_status {
-                    ui.scope(|ui| {
-                        if !state.status_banner.is_empty() {
-                            ui.set_max_width(ui.available_width() * 0.65);
-                        }
-                        ui.add(egui::Label::new(mono_readout(status, ACCENT_PHOSPHOR)).truncate())
-                            .on_hover_text(status);
-                    });
-                }
-                if !state.status_banner.is_empty() {
-                    let banner = RichText::new(&state.status_banner)
-                        .small()
-                        .color(TEXT_MUTED);
-                    ui.add(egui::Label::new(banner).truncate())
-                        .on_hover_text(&state.status_banner);
-                }
-            });
-        });
-    });
+    times.get(hovered).copied()
 }
 
-/// Render the classic RadarScope bottom playback transport bar with timeline scrubber,
-/// exact UTC timestamp, FPS controls, and live async ingest progress bar.
-pub fn draw_bottom_transport(
-    ui: &mut egui::Ui,
+fn scrubber(
+    ui: &mut Ui,
     state: &mut UiState,
     cctx: &ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
-    let panel_frame = Frame::new()
-        .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(5, 2));
+    let last = cctx.frame_count.saturating_sub(1);
+    let current = state.current_frame_idx.min(last);
+    let sense = if last > 0 {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(20.0), 30.0), sense);
+    response.widget_info(|| WidgetInfo::slider(last > 0, current as f64, "Radar frame"));
+    let track = rect.shrink2(vec2(7.0, 12.0));
+    let y = track.center().y;
+    let x_at = |i: usize| egui::lerp(track.x_range(), i as f32 / last.max(1) as f32);
+    if cctx.frame_count > 0
+        && (response.hovered()
+            || response.dragged()
+            || response.drag_stopped()
+            || response.clicked())
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        let idx =
+            (egui::remap_clamp(pos.x, track.x_range(), 0.0..=1.0) * last as f32).round() as usize;
+        if last > 0
+            && (response.clicked()
+                || response.dragged()
+                || response.drag_stopped()
+                || response.is_pointer_button_down_on())
+        {
+            state.playing = false;
+            if idx != current {
+                seek(state, idx, commands);
+            }
+        }
+        ui.painter().vline(
+            x_at(idx),
+            y - 9.0..=y + 9.0,
+            Stroke::new(1.0, TEXT_SECONDARY),
+        );
+        egui::Tooltip::for_widget(&response)
+            .at_pointer()
+            .gap(12.0)
+            .show(|ui| {
+                let label = preview_time(ui, cctx, current, idx)
+                    .map(|time| time.format("%H:%M:%SZ").to_string())
+                    .unwrap_or_else(|| "Time unavailable".to_owned());
+                telemetry_chip(ui, &format!("Frame {}", idx + 1), &label, SKY);
+            });
+    }
+    let p = ui.painter();
+    p.rect(
+        track.expand(1.0),
+        4.0,
+        BG_CANVAS,
+        Stroke::new(1.0, GLASS_RIM),
+        StrokeKind::Inside,
+    );
+    if cctx.frame_count == 0 {
+        return;
+    }
+    let x = x_at(state.current_frame_idx.min(last));
+    for (width, alpha) in [(9.0, 0.11), (5.0, 0.27), (2.5, 1.0)] {
+        p.hline(
+            track.left()..=x,
+            y,
+            Stroke::new(width, SKY.gamma_multiply(alpha)),
+        );
+    }
+    // Retain one notch per scan until they would merge into a solid band.
+    let stride = ((last as f32 * 3.0 / track.width()).ceil() as usize).max(1);
+    for i in (0..=last).step_by(stride) {
+        let h = if i.is_multiple_of(5 * stride) {
+            5.0
+        } else {
+            2.5
+        };
+        p.vline(
+            x_at(i),
+            y - h..=y + h,
+            Stroke::new(1.0, Color32::from_white_alpha(95)),
+        );
+    }
+    let thumb = pos2(x, y);
+    p.circle_filled(thumb, 9.0, SKY.gamma_multiply(0.17));
+    p.circle_filled(thumb, if response.dragged() { 7.0 } else { 5.5 }, SKY);
+    p.circle_filled(thumb, 3.5, TEXT_PRIMARY);
+}
 
-    Panel::bottom("recast_bottom_transport")
-        .frame(panel_frame)
-        .show_inside(ui, |ui| {
-            draw_status_row(ui, state, commands);
-            // Optional slim cyan ingest progress strip
-            let mut cancel_clicked = false;
-            if let Some((done, total, msg)) = &state.loading_progress {
-                ui.horizontal(|ui| {
-                    let frac = if *total > 0 {
-                        (*done as f32 / *total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let text = if *total > 0 {
-                        format!("{msg}  ({done}/{total})")
-                    } else {
-                        msg.clone()
-                    };
-                    let bar_w = (ui.available_width() - 68.0).max(120.0);
-                    ui.add(
-                        ProgressBar::new(frac)
-                            .fill(ACCENT_CYAN)
-                            .corner_radius(CONTROL_RADIUS)
-                            .desired_width(bar_w)
-                            .desired_height(15.0)
-                            .text(
-                                RichText::new(text)
-                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY),
-                            ),
-                    );
+fn compact_gpu_name(raw: &str) -> &str {
+    let name = raw.trim();
+    name.strip_prefix("NVIDIA GeForce ")
+        .or_else(|| name.strip_prefix("NVIDIA "))
+        .unwrap_or(name)
+}
+
+fn transport_readouts(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+    stacked: bool,
+) {
+    let t = cctx.telemetry;
+    let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
+    let n = cctx.frame_count;
+    let total = n.to_string();
+    let current = state.current_frame_idx.saturating_add(1).min(n);
+    let count = format!("{current:>width$} / {total}", width = total.len());
+    // A right-to-left allocation leaves exactly the residual space for the track.
+    if !stacked && ui.available_width() > 460.0 {
+        if gpu {
+            let name = compact_gpu_name(&t.cuda_device_name);
+            let name = if name.is_empty() || name.len() > 15 {
+                "CUDA"
+            } else {
+                name
+            };
+            telemetry_chip(
+                ui,
+                name,
+                &format!("{:.1}ms", t.last_render_us / 1000.0),
+                ACCENT_EMERALD,
+            );
+        } else {
+            telemetry_chip(ui, "", "CPU", SKY);
+        }
+    }
+    if !stacked && state.disk_reclaimed_mb > 0.5 && ui.available_width() > 365.0 {
+        let mb = state.disk_reclaimed_mb;
+        let label = if mb >= 1024.0 {
+            format!("C: -{:.1} GB", mb / 1024.0)
+        } else {
+            format!("C: -{mb:.0} MB")
+        };
+        if pill_button(ui, &label, true, ACCENT_EMERALD)
+            .on_hover_text("Auto-pruned cache · Click to stop any active ArWen run and purge the remaining disk cache")
+            .clicked() {
+            commands.push(UiCommand::PurgeArwenDiskCache);
+        }
+    }
+    let fps = state.clamped_fps();
+    if pill_button(ui, &format!("{fps:.0} fps"), false, SKY)
+        .on_hover_text("Cycle 4, 8, 12 and 24 fps")
+        .clicked()
+    {
+        state.playback_fps = FPS_PRESETS
+            .into_iter()
+            .find(|v| *v > fps)
+            .unwrap_or(FPS_PRESETS[0]);
+    }
+    telemetry_chip(ui, "", &count, SKY);
+    let utc = cctx.frame.map_or_else(
+        || "--:--:--Z".into(),
+        |f| f.timestamp_utc.format("%H:%M:%SZ").to_string(),
+    );
+    let clock = ui.label(
+        RichText::new(utc)
+            .font(FontId::monospace(13.0))
+            .color(TEXT_PRIMARY),
+    );
+    if let Some(f) = cctx.frame {
+        clock.on_hover_text(format!(
+            "{} · {}",
+            f.timestamp_utc.format("%Y-%m-%d %H:%M:%SZ"),
+            f.source_label
+        ));
+    }
+}
+
+fn transport_width(ctx: &egui::Context) -> f32 {
+    let screen = ctx.content_rect();
+    let mut width = (screen.width() - 280.0).min(740.0);
+    // The toast host anchors the newest notification at bottom right. Reserve its
+    // actual footprint only while visible, keeping the filmstrip centered.
+    let toast = egui::LayerId::new(egui::Order::Foreground, Id::new(("system_toast", 0usize)));
+    if let Some(rect) = ctx.memory(|m| {
+        m.area_rect(toast.id)
+            .filter(|_| m.areas().is_visible(&toast))
+    }) && rect.bottom() > screen.bottom() - 90.0
+    {
+        width = width.min(2.0 * (rect.left() - screen.center().x - 8.0));
+    }
+    width.max(280.0)
+}
+
+/// The host paints the simulation and meso areas between the top HUD and the
+/// transport. Move the progress layer and its hit targets together if the
+/// centered panel would cover tools at this viewport width.
+fn place_sim_progress(ctx: &egui::Context, inspector: bool) {
+    let layer = |key| egui::LayerId::new(egui::Order::Foreground, Id::new(key));
+    let progress = layer("sim_progress_island");
+    let (Some(panel), meso, left, right) = ctx.memory(|m| {
+        let visible = |id: egui::LayerId| m.area_rect(id.id).filter(|_| m.areas().is_visible(&id));
+        (
+            visible(progress),
+            visible(layer("meso_analysis_dock")),
+            m.area_rect(Id::new("hud_top_left")),
+            m.area_rect(Id::new("hud_top_right")),
+        )
+    }) else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let limit = screen.right() - if inspector { 340.0 } else { 14.0 };
+    let mut origin = panel.min;
+    if [left, right, meso]
+        .into_iter()
+        .flatten()
+        .any(|r| r.expand(8.0).intersects(panel))
+        || panel.right() > limit
+    {
+        origin.y = screen.top() + 66.0;
+        origin.x = origin.x.min(limit - panel.width());
+        if let Some(dock) = meso
+            && dock
+                .expand(8.0)
+                .intersects(Rect::from_min_size(origin, panel.size()))
+        {
+            if dock.right() + 10.0 + panel.width() <= limit {
+                origin.x = dock.right() + 10.0;
+            } else {
+                origin.y = dock.bottom() + 10.0;
+            }
+        }
+    }
+    ctx.set_transform_layer(
+        progress,
+        egui::emath::TSTransform::from_translation(origin - panel.min),
+    );
+}
+
+/// Bottom-center filmstrip. Playback and seeks use the same state as keyboard navigation.
+pub fn draw_bottom_transport(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    place_sim_progress(ui.ctx(), state.show_right_drawer);
+    let width = transport_width(ui.ctx());
+    let stacked = width < 460.0;
+    let transport = Area::new(Id::new("hud_transport"))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
+        .show(ui.ctx(), |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+            ui.spacing_mut().interact_size.y = 24.0;
+            glass_frame(12.0, true)
+                .inner_margin(Margin::symmetric(9, 7))
+                .show(ui, |ui| {
+                    if let Some((done, total, status)) = &state.loading_progress {
+                        ui.horizontal(|ui| {
+                            let fraction = *done as f32 / (*total).max(1) as f32;
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width() - 72.0, 18.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 6.0, BG_CANVAS);
+                            let mut filled = rect;
+                            filled.max.x = egui::lerp(rect.x_range(), fraction.clamp(0.0, 1.0));
+                            ui.painter()
+                                .rect_filled(filled, 6.0, SKY.gamma_multiply(0.25));
+                            clipped_line(
+                                ui,
+                                rect.shrink2(vec2(6.0, 0.0)),
+                                status,
+                                FontId::monospace(11.0),
+                                TEXT_PRIMARY,
+                            );
+                            if pill_button(ui, "Cancel", false, ACCENT_CRIMSON).clicked() {
+                                commands.push(UiCommand::CancelLoading);
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let enabled = cctx.frame_count > 1;
+                        if transport_button(ui, Transport::Previous, enabled) {
+                            state.step_prev(cctx.frame_count);
+                            seek(state, state.current_frame_idx, commands);
+                        }
+                        if transport_button(
+                            ui,
+                            if state.playing {
+                                Transport::Pause
+                            } else {
+                                Transport::Play
+                            },
+                            enabled,
+                        ) {
+                            state.playing = !state.playing;
+                        }
+                        if transport_button(ui, Transport::Next, enabled) {
+                            state.step_next(cctx.frame_count);
+                            seek(state, state.current_frame_idx, commands);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !stacked {
+                                transport_readouts(ui, state, cctx, commands, false);
+                            }
+                            scrubber(ui, state, cctx, commands);
+                        });
+                    });
+                    if stacked {
+                        ui.horizontal(|ui| transport_readouts(ui, state, cctx, commands, true));
+                    }
+                });
+        });
+    // Area anchors against its previous size. Reflow once when loading, a
+    // notification or a resize changes the width or number of rows.
+    let anchor = ui.ctx().content_rect().center_bottom() - vec2(0.0, 14.0);
+    if transport.response.rect.center_bottom().distance(anchor) > 1.0 {
+        ui.ctx().request_discard("Recenter radar transport");
+    }
+}
+
+fn toggle(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
+    let response = pill_button(ui, label, *value, SKY);
+    if response.clicked() {
+        *value = !*value;
+    }
+    response
+}
+
+fn basemap_name(style: BasemapStyle) -> &'static str {
+    match style {
+        BasemapStyle::OpenFreeMapVector => "Dark Vector",
+        BasemapStyle::EsriDarkGray => "Dark Raster",
+        BasemapStyle::EsriImagery => "Satellite",
+        BasemapStyle::OpenStreetMapDark => "OSM Dark",
+        BasemapStyle::VectorOnly => "Offline Vector",
+    }
+}
+
+fn display_settings(
+    ui: &mut Ui,
+    state: &mut UiState,
+    style: &mut BasemapStyle,
+    commands: &mut Vec<UiCommand>,
+) {
+    section_eyebrow(ui, "Display & layout");
+    let mut layout = (!state.comparing()).then_some(state.layout);
+    if segmented_control(
+        ui,
+        "layout",
+        &[
+            (Some(PaneLayout::Single), "1-Pane"),
+            (Some(PaneLayout::Dual), "Dual"),
+            (Some(PaneLayout::Quad), "Quad"),
+            (None, "Compare"),
+        ],
+        &mut layout,
+        SKY,
+    ) {
+        if let Some(layout) = layout {
+            state.set_layout(layout);
+        } else {
+            state.toggle_compare_mode();
+        }
+    }
+    if state.comparing() {
+        ui.horizontal(|ui| {
+            segmented_control(
+                ui,
+                "compare_mode",
+                &[
+                    (CompareMode::SideBySide, "Split"),
+                    (CompareMode::Swipe, "Swipe"),
+                ],
+                &mut state.compare_mode,
+                SKY,
+            );
+            if pill_button(ui, "Match NEXRAD", false, SKY)
+                .on_hover_text("Load observations for this simulation window")
+                .clicked()
+            {
+                commands.push(UiCommand::FetchMatchingObsForSim);
+            }
+        });
+    }
+    if state.pane_count() > 1 {
+        let panes = [(0, "P1"), (1, "P2"), (2, "P3"), (3, "P4")];
+        let choices = if state.comparing() {
+            &[(0, "OBS"), (1, "SIM")][..]
+        } else {
+            &panes[..state.pane_count()]
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Focus").small().color(TEXT_MUTED));
+            segmented_control(ui, "active_pane", choices, &mut state.active_pane, SKY);
+        });
+    }
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("basemap")
+            .width(156.0)
+            .selected_text(basemap_name(*style))
+            .show_ui(ui, |ui| {
+                for &candidate in BasemapStyle::all() {
                     if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Cancel")
-                                    .font(FontId::new(10.5, FontFamily::Proportional))
-                                    .color(ACCENT_WARN_TOR),
-                            )
-                            .fill(Color32::from_rgb(0x2B, 0x13, 0x18))
-                            .stroke(Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(0xFF, 0x2E, 0x4C, 120),
-                            ))
-                            .corner_radius(CONTROL_RADIUS)
-                            .min_size(vec2(56.0, 16.0)),
-                        )
+                        .selectable_value(style, candidate, basemap_name(candidate))
                         .clicked()
                     {
-                        cancel_clicked = true;
+                        state.overlays.show_basemap = true;
                     }
-                });
-                ui.add_space(4.0);
-            }
-            if cancel_clicked {
-                commands.push(UiCommand::CancelLoading);
-            }
-
-            // Main playback transport controls + full-width timeline scrubber + UTC + FPS
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let has_frames = cctx.frame_count > 0;
-                let last_idx = cctx.frame_count.saturating_sub(1);
-
-                // First frame
-                if ui
-                    .add_enabled(has_frames, transport_icon_btn("|‹", false))
-                    .on_hover_text("Jump to First Frame")
-                    .clicked()
-                {
-                    state.playing = false;
-                    state.current_frame_idx = 0;
-                    commands.push(UiCommand::JumpToFrame(0));
                 }
+                ui.add_enabled(false, egui::Button::selectable(false, "Light"))
+                    .on_disabled_hover_text("No light tile layer is installed");
+            });
+        toggle(ui, "Smoothing", &mut state.smooth_bilinear);
+    });
+}
 
-                // Step previous
-                if ui
-                    .add_enabled(has_frames, transport_icon_btn("‹", false))
-                    .on_hover_text("Previous Frame (Left Arrow)")
-                    .clicked()
-                {
-                    state.playing = false;
-                    state.step_prev(cctx.frame_count);
-                    commands.push(UiCommand::JumpToFrame(state.current_frame_idx));
+fn overlay_settings(ui: &mut Ui, state: &mut UiState) {
+    section_eyebrow(ui, "Tactical overlays");
+    let overlays = &mut state.overlays;
+    for ((left, a), (right, b)) in [
+        (
+            ("Storm Cones (T)", &mut state.show_storm_cones),
+            ("Boundaries", &mut state.show_boundaries),
+        ),
+        (
+            ("Cursor Probe (I)", &mut state.cursor_probe_enabled),
+            ("NWS Warnings", &mut overlays.show_warnings),
+        ),
+        (
+            ("MDA/TDS", &mut overlays.show_detections),
+            ("mPING", &mut overlays.show_mping),
+        ),
+        (
+            ("Cities & Roads", &mut overlays.show_cities),
+            ("Range Rings", &mut overlays.show_range_rings),
+        ),
+    ] {
+        ui.columns(2, |columns| {
+            toggle(&mut columns[0], left, a);
+            toggle(&mut columns[1], right, b);
+        });
+    }
+}
+
+fn engine_telemetry(ui: &mut Ui, state: &mut UiState, cctx: &ChromeContext<'_>) {
+    section_eyebrow(ui, "Engine telemetry");
+    let t = cctx.telemetry;
+    let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
+    ui.horizontal(|ui| {
+        let backend = if gpu { "CUDA PTX" } else { "CPU" };
+        if ui
+            .add_enabled_ui(t.cuda_available, |ui| {
+                pill_button(ui, backend, gpu, ACCENT_EMERALD)
+            })
+            .inner
+            .on_hover_text("Switch renderer (G)")
+            .on_disabled_hover_text("CUDA unavailable")
+            .clicked()
+        {
+            state.toggle_renderer();
+        }
+        telemetry_chip(
+            ui,
+            "Render",
+            &format!("{:.2} ms", t.last_render_us / 1000.0),
+            SKY,
+        );
+    });
+    if t.cuda_available {
+        let used = t.vram_total_mb.saturating_sub(t.vram_free_mb) as f64 / 1024.0;
+        let total = t.vram_total_mb as f64 / 1024.0;
+        kv_row(
+            ui,
+            "VRAM",
+            &format!("{used:.1} / {total:.1} GB"),
+            ACCENT_EMERALD,
+        );
+    }
+    kv_row(
+        ui,
+        "Frame RAM",
+        &format!("{:.1} MB", cctx.ram_bytes as f64 / 1048576.0),
+        TEXT_SECONDARY,
+    );
+    if let Some(da) =
+        ui.data(|d| d.get_temp::<rs_core::FlashDaTelemetry>(Id::new("flash_da_telemetry")))
+        && (da.active || da.total_da_ms > 0.0)
+    {
+        telemetry_chip(
+            ui,
+            "FlashDA RMS",
+            &format!("{:.1} → {:.1} dBZ", da.bg_refl_rms_dbz, da.an_refl_rms_dbz),
+            if da.active {
+                ACCENT_AMBER
+            } else {
+                ACCENT_EMERALD
+            },
+        );
+    }
+    if let Some(status) = &state.barnes_status {
+        ui.add(egui::Label::new(mono_readout(status, ACCENT_EMERALD)).truncate())
+            .on_hover_text(status);
+    }
+    if let Some(error) = &t.last_error {
+        ui.add(egui::Label::new(RichText::new(error).small().color(ACCENT_CRIMSON)).truncate())
+            .on_hover_text(error);
+    }
+}
+
+fn warning_card(ui: &mut Ui, alert: &WeatherAlert, state: &mut UiState) {
+    let (title, accent) = match alert.kind {
+        AlertKind::TornadoWarning => ("Tornado Warning", ACCENT_WARN_TOR),
+        AlertKind::SevereThunderstormWarning => ("Severe Thunderstorm Warning", ACCENT_WARN_SVR),
+        _ => return,
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        paint_glass_panel(p, rect, RADIUS_CHIP, response.hovered());
+        p.rect_filled(
+            Rect::from_min_size(rect.min + vec2(5.0, 7.0), vec2(3.0, 34.0)),
+            1.5,
+            accent,
+        );
+        let line = rect.shrink2(vec2(14.0, 0.0));
+        clipped_line(
+            ui,
+            line.translate(vec2(0.0, -9.0)),
+            title,
+            FontId::proportional(13.0),
+            accent,
+        );
+        let area = if alert.area_desc.is_empty() {
+            &alert.headline
+        } else {
+            &alert.area_desc
+        };
+        clipped_line(
+            ui,
+            line.translate(vec2(0.0, 9.0)),
+            area,
+            FontId::proportional(11.5),
+            TEXT_SECONDARY,
+        );
+    }
+    if response.on_hover_text(&alert.headline).clicked() {
+        state.selected_alert_id = Some(alert.id.clone());
+    }
+}
+
+fn alerts_section(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    section_eyebrow(ui, "Active alerts & detections");
+    ui.horizontal(|ui| {
+        telemetry_chip(
+            ui,
+            "NWS",
+            &cctx.alert_count.to_string(),
+            if cctx.alert_count > 0 {
+                ACCENT_CRIMSON
+            } else {
+                SKY
+            },
+        );
+        telemetry_chip(
+            ui,
+            "Detections",
+            &cctx.detection_count.to_string(),
+            ACCENT_AMBER,
+        );
+        if ui
+            .add_enabled_ui(!cctx.alerts_updating, |ui| {
+                pill_button(ui, "Refresh", false, SKY)
+            })
+            .inner
+            .clicked()
+        {
+            commands.push(UiCommand::RefreshWarnings);
+        }
+    });
+    if cctx.alert_count == 0 {
+        ui.label(
+            RichText::new(if cctx.alerts_updating {
+                "Refreshing warnings…"
+            } else {
+                "No active warnings"
+            })
+            .small()
+            .color(TEXT_MUTED),
+        );
+        return;
+    }
+    let alerts = ui.data(|d| d.get_temp::<Arc<Vec<WeatherAlert>>>(Id::new("hud_alerts")));
+    let Some(alerts) = alerts.filter(|alerts| alerts.len() == cctx.alert_count) else {
+        if pill_button(ui, "Show warnings on map", false, ACCENT_AMBER)
+            .on_hover_text("Select a warning polygon on the map to inspect it")
+            .clicked()
+        {
+            state.overlays.show_warnings = true;
+        }
+        return;
+    };
+    let mut warnings: Vec<_> = alerts
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.kind,
+                AlertKind::TornadoWarning | AlertKind::SevereThunderstormWarning
+            )
+        })
+        .collect();
+    warnings.sort_by_key(|a| std::cmp::Reverse(a.kind.severity_rank()));
+    if warnings.is_empty() {
+        ui.label(
+            RichText::new("No tornado or severe thunderstorm warnings")
+                .small()
+                .color(TEXT_MUTED),
+        );
+    } else {
+        ScrollArea::vertical()
+            .id_salt("warning_cards")
+            .max_height(160.0)
+            .show_rows(ui, 48.0, warnings.len(), |ui, rows| {
+                for alert in &warnings[rows] {
+                    warning_card(ui, alert, state);
                 }
+            });
+    }
+}
 
-                // Play / Pause
-                let play_glyph = if state.playing { "Pause" } else { "Play" };
-                let play_btn = egui::Button::new(
-                    RichText::new(play_glyph)
-                        .font(FontId::new(13.0, FontFamily::Proportional))
-                        .strong()
-                        .color(if state.playing {
-                            ACCENT_CYAN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                )
-                .fill(if state.playing { BG_ACTIVE } else { BG_SURFACE })
-                .stroke(Stroke::new(
-                    1.0,
-                    if state.playing {
-                        ACCENT_CYAN
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                ))
-                .corner_radius(CONTROL_RADIUS)
-                .min_size(vec2(32.0, 24.0));
-
-                if ui
-                    .add_enabled(cctx.frame_count > 1, play_btn)
-                    .on_hover_text("Play / Pause Loop (Space)")
-                    .clicked()
-                {
-                    state.playing = !state.playing;
-                }
-
-                // Step next
-                if ui
-                    .add_enabled(has_frames, transport_icon_btn("›", false))
-                    .on_hover_text("Next Frame (Right Arrow)")
-                    .clicked()
-                {
-                    state.playing = false;
-                    state.step_next(cctx.frame_count);
-                    commands.push(UiCommand::JumpToFrame(state.current_frame_idx));
-                }
-
-                // Last frame
-                if ui
-                    .add_enabled(has_frames, transport_icon_btn("›|", false))
-                    .on_hover_text("Jump to Latest Frame")
-                    .clicked()
-                {
-                    state.playing = false;
-                    state.current_frame_idx = last_idx;
-                    commands.push(UiCommand::JumpToFrame(last_idx));
-                }
-
-                // Loop / Rock mode toggle
-                let is_rock = state.loop_mode == LoopMode::Rock;
-                let mode_text = if is_rock { "Rock" } else { "Loop" };
-                if ui
-                    .add(compact_button(mode_text, is_rock, ACCENT_CYAN))
-                    .on_hover_text("Toggle Forward Loop vs Ping-Pong Rock playback")
-                    .clicked()
-                {
-                    state.loop_mode = match state.loop_mode {
-                        LoopMode::Forward => LoopMode::Rock,
-                        LoopMode::Rock => LoopMode::Forward,
-                    };
-                }
-
-                ui.add_space(4.0);
-
-                // A fixed number of digits keeps the scrubber still as the frame changes.
-                let total = format_thousands(cctx.frame_count as u64);
-                let current = (state.current_frame_idx.min(last_idx) + 1).min(cctx.frame_count);
-                let frame_idx_label = format!(
-                    "{:>width$} / {total}",
-                    format_thousands(current as u64),
-                    width = total.len()
-                );
-
-                let utc_label = match cctx.frame {
-                    Some(f) => f.timestamp_utc.format("%Y-%m-%d %H:%M:%SZ").to_string(),
-                    None => "---- -- -- --:--:--Z".to_owned(),
-                };
-
-                let source_badge = match (state.feed_mode, cctx.frame) {
-                    (_, Some(frame)) if state.comparing() => {
-                        if frame.is_arwen_model() { "SIM" } else { "OBS" }.to_owned()
-                    }
-                    (DataFeedMode::Archive, Some(frame)) => frame
-                        .vcp
-                        .map(|vcp| format!("VCP {vcp}"))
-                        .unwrap_or_else(|| "LEVEL II".into()),
-                    (DataFeedMode::ArwenSim, Some(frame)) => {
-                        truncate_badge(&frame.source_label, 16)
-                    }
-                    (mode, _) => mode.label().to_owned(),
-                };
-
-                // Allow for both dividers, badge and drag padding, and the three presets.
-                let right_reserved = readout_width(ui, &frame_idx_label)
-                    + readout_width(ui, &utc_label)
-                    + readout_width(ui, &source_badge)
-                    + readout_width(ui, "120 FPS")
-                    + 30.0
-                    + 24.0 * FPS_PRESETS.len() as f32
-                    + 10.0 * ui.spacing().item_spacing.x;
-                let slider_w = (ui.available_width() - right_reserved).max(90.0);
-
-                let mut scrub_idx = state.current_frame_idx.min(last_idx);
-                ui.scope(|ui| {
-                    ui.spacing_mut().slider_width = slider_w;
-                    let slider = Slider::new(&mut scrub_idx, 0..=last_idx)
-                        .show_value(false)
-                        .trailing_fill(true);
-                    let resp = ui.add_enabled(cctx.frame_count > 1, slider);
-                    if resp.changed() {
-                        state.current_frame_idx = scrub_idx;
-                        commands.push(UiCommand::JumpToFrame(scrub_idx));
-                    }
-                });
-
-                ui.add_space(4.0);
-
-                // Frame counter
-                ui.label(mono_readout(frame_idx_label, ACCENT_CYAN).strong());
-
-                toolbar_divider(ui);
-
-                // Exact UTC timestamp
-                ui.label(mono_readout(utc_label, TEXT_PRIMARY));
-
-                // Compact source badge
-                let (src_bg, src_fg) = source_badge_colors(&source_badge, state.feed_mode);
-                let badge = ui.scope(|ui| pill_badge(ui, &source_badge, src_bg, src_fg));
-                if let Some(frame) = cctx.frame {
-                    badge.response.on_hover_text(&frame.source_label);
-                }
-
-                toolbar_divider(ui);
-
-                // FPS drag value + quick presets (10 / 30 / 60)
-                ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
-                ui.add(
-                    egui::DragValue::new(&mut state.playback_fps)
-                        .range(1.0..=120.0)
-                        .speed(0.5)
-                        .fixed_decimals(0)
-                        .suffix(" FPS"),
-                )
-                .on_hover_text("Playback speed (1–120 FPS)");
-
-                for &preset in FPS_PRESETS {
-                    let selected = (state.playback_fps - preset).abs() < 0.5;
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{preset:.0}"))
-                            .font(FontId::new(10.5, FontFamily::Monospace))
-                            .color(if selected { ACCENT_CYAN } else { TEXT_MUTED }),
-                    )
-                    .fill(if selected { BG_ACTIVE } else { BG_SURFACE })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
-                    ))
-                    .corner_radius(CONTROL_RADIUS)
-                    .min_size(vec2(24.0, 20.0));
-                    if ui.add(btn).clicked() {
-                        state.playback_fps = preset;
+// Keep less frequently used processing, data and loop controls reachable without
+// turning the default inspector into a wall of switches.
+fn advanced_settings(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    ui.collapsing("Radar & map settings", |ui| {
+        egui::ComboBox::from_id_salt("products")
+            .width(224.0)
+            .selected_text(state.active_product().display_name())
+            .show_ui(ui, |ui| {
+                for &product in Product::ALL {
+                    if ui
+                        .selectable_label(state.active_product() == product, product.display_name())
+                        .clicked()
+                    {
+                        state.set_active_product(product);
                     }
                 }
             });
+        ui.horizontal_wrapped(|ui| {
+            toggle(ui, "Dealias VEL / SRV", &mut state.dealias_enabled);
+            if pill_button(ui, "Ruler", state.ruler.active, SKY).clicked() {
+                state.toggle_ruler();
+            }
+            let o = &mut state.overlays;
+            toggle(ui, "States", &mut o.show_us_states);
+            toggle(ui, "Radar Sites", &mut o.show_sites);
+            toggle(ui, "Colorbar", &mut o.show_colorbar);
+            toggle(ui, "Map Tiles", &mut o.show_basemap);
+            toggle(ui, "Rotation Tracks", &mut o.show_rotation_tracks);
+            toggle(ui, "Cursor HUD", &mut o.show_inspector);
         });
+        ui.add(egui::Slider::new(&mut state.radar_opacity, 0.25..=1.0).text("Opacity"));
+        ui.horizontal(|ui| {
+            ui.small("Storm motion");
+            ui.add(
+                egui::DragValue::new(&mut state.storm_motion.heading_deg)
+                    .range(0.0..=359.0)
+                    .suffix("°"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut state.storm_motion.speed_mps)
+                    .speed(0.25)
+                    .range(0.0..=60.0)
+                    .suffix(" m/s"),
+            );
+        });
+        let mut mode = state.view_mode;
+        if segmented_control(
+            ui,
+            "view_mode",
+            &[
+                (ViewMode::Map2D, "2D"),
+                (ViewMode::Split2D3D, "Split"),
+                (ViewMode::Volume3D, "3D"),
+            ],
+            &mut mode,
+            SKY,
+        ) {
+            if mode != ViewMode::Map2D {
+                state.set_layout(state.layout);
+            }
+            state.view_mode = mode;
+        }
+    });
+    ui.collapsing("Playback & data", |ui| {
+        ui.horizontal(|ui| {
+            segmented_control(
+                ui,
+                "loop_mode",
+                &[(LoopMode::Forward, "Loop"), (LoopMode::Rock, "Rock")],
+                &mut state.loop_mode,
+                SKY,
+            );
+            ui.add(
+                egui::DragValue::new(&mut state.playback_fps)
+                    .range(1.0..=120.0)
+                    .suffix(" fps"),
+            );
+        });
+        ui.add_enabled_ui(cctx.frame_count > 0, |ui| {
+            ui.horizontal(|ui| {
+                if pill_button(ui, "First", false, SKY).clicked() {
+                    seek(state, 0, commands);
+                }
+                if pill_button(ui, "Last", false, SKY).clicked() {
+                    seek(state, cctx.frame_count.saturating_sub(1), commands);
+                }
+                if pill_button(ui, "Export .nc", false, SKY).clicked() {
+                    commands.push(UiCommand::ExportCurrentFrameNc);
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            if pill_button(ui, "Latest 12", false, SKY).clicked() {
+                commands.push(UiCommand::FetchRecentLoop(12));
+            }
+            if ui
+                .add_enabled_ui(!cctx.mping.is_refreshing(), |ui| {
+                    pill_button(ui, "Refresh mPING", false, SKY)
+                })
+                .inner
+                .on_hover_text(
+                    cctx.mping
+                        .last_error()
+                        .unwrap_or_else(|| format!("{} reports", cctx.mping.reports().len())),
+                )
+                .clicked()
+            {
+                commands.push(UiCommand::RefreshMping);
+            }
+        });
+        if cctx.telemetry.cuda_available {
+            ui.horizontal(|ui| {
+                if pill_button(ui, "Preload VRAM", false, SKY).clicked() {
+                    commands.push(UiCommand::PreloadAllToVram);
+                }
+                if pill_button(ui, "Clear VRAM", false, SKY).clicked() {
+                    commands.push(UiCommand::ClearVramCache);
+                }
+            });
+        }
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut state.local_path_input)
+                .hint_text("NEXRAD Level II folder")
+                .desired_width(f32::INFINITY),
+        );
+        let path = state.local_path_input.trim();
+        let load = ui
+            .add_enabled_ui(!path.is_empty(), |ui| {
+                pill_button(ui, "Load folder", false, SKY)
+            })
+            .inner;
+        if !path.is_empty()
+            && (load.clicked()
+                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+        {
+            state.feed_mode = DataFeedMode::Local;
+            commands.push(UiCommand::LoadLocalDir(path.to_owned()));
+        }
+        ui.add(egui::Label::new(RichText::new(&state.status_banner).small()).wrap());
+    });
 }
 
-/// Render the collapsible 272px right-hand inspector & control drawer:
-/// Products, Elevation Tilts, Rendering & Processing, Map & Overlays, CUDA PTX Engine & Frame Ring,
-/// and Local Folder Loader.
+/// Scroll the contents within the glass sheet, never the map underneath.
 pub fn draw_right_drawer(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     state: &mut UiState,
     cctx: &mut ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
@@ -711,1129 +1328,480 @@ pub fn draw_right_drawer(
     if !state.show_right_drawer {
         return;
     }
-
-    let panel_frame = Frame::new()
-        .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(4, 3));
-
-    Panel::right("recast_right_drawer")
-        .frame(panel_frame)
-        .resizable(false)
-        .exact_size(272.0)
-        .show_inside(ui, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-
-                    draw_flash_da(ui);
-                    if ui
-                        .add_enabled(
-                            cctx.frame.is_some(),
-                            compact_button("Export Scan (.nc)", false, ACCENT_CYAN),
-                        )
-                        .on_hover_text("Save the current volume as CfRadial NetCDF")
-                        .clicked()
-                    {
-                        commands.push(UiCommand::ExportCurrentFrameNc);
-                    }
-                    draw_products_section(ui, state);
-                    draw_tilts_section(ui, state, cctx.frame);
-                    draw_rendering_section(ui, state);
-                    draw_overlays_section(ui, state, cctx, commands);
-                    draw_cuda_engine_section(ui, state, cctx, commands);
-                    draw_local_folder_section(ui, state, commands);
-                });
-        });
-}
-
-fn inspector_header(ui: &mut Ui, title: &str, controls: impl FnOnce(&mut Ui)) {
-    let strip = Frame::new()
-        .fill(BG_ACTIVE)
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(mono_readout(title, ACCENT_CYAN).size(11.0).strong());
-                controls(ui);
-            });
-        });
-    draw_bevel_rect(
-        ui.painter(),
-        strip.response.rect,
-        Color32::TRANSPARENT,
-        false,
-    );
-}
-
-fn draw_flash_da(ui: &mut Ui) {
-    // The host supplies the current ArwenStatus.da snapshot before drawing the inspector.
-    let Some(da) = ui.data(|data| {
-        data.get_temp::<rs_core::FlashDaTelemetry>(egui::Id::new("flash_da_telemetry"))
-    }) else {
-        return;
+    let bottom_gap = if state.loading_progress.is_some() {
+        166.0
+    } else {
+        150.0
     };
-    if da.total_da_ms > 0.0 {
-        let color = if da.active {
-            ACCENT_AMBER
-        } else {
-            ACCENT_PHOSPHOR
-        };
-        let summary = format!(
-            "DA {:.1}s · dBZ {:.1}→{:.1} · VR {:.1}→{:.1}",
-            da.total_da_ms / 1000.0,
-            da.bg_refl_rms_dbz,
-            da.an_refl_rms_dbz,
-            da.bg_vel_rms_mps,
-            da.an_vel_rms_mps
-        );
-        let well = Frame::new()
-            .fill(BG_CANVAS)
-            .inner_margin(Margin::symmetric(5, 2))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                tactical_led(ui, color, "FLASHDA");
-                ui.label(mono_readout(summary, TEXT_PRIMARY).size(10.5))
-                    .on_hover_text(
-                        "Background → analysis RMS error · dBZ reflectivity · VR velocity (m/s)",
-                    );
-            });
-        draw_bevel_rect(ui.painter(), well.response.rect, Color32::TRANSPARENT, true);
-    }
-}
-
-fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
-    inspector_header(ui, "PRODUCTS", |ui| {
-        let pane_count = state.pane_count();
-        if pane_count > 1 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for idx in (0..pane_count).rev() {
-                    let active = state.active_pane == idx;
-                    let label = if state.comparing() {
-                        ["OBS", "SIM"][idx].to_owned()
-                    } else {
-                        format!("P{}", idx + 1)
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .font(FontId::new(10.0, FontFamily::Monospace))
-                            .strong()
-                            .color(if active { ACCENT_CYAN } else { TEXT_MUTED }),
-                    )
-                    .fill(if active { BG_ACTIVE } else { BG_SURFACE })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if active { ACCENT_CYAN } else { BORDER_SUBTLE },
-                    ))
-                    .corner_radius(CONTROL_RADIUS)
-                    .min_size(vec2(22.0, 17.0));
-                    if ui.add(btn).clicked() {
-                        state.active_pane = idx;
-                    }
-                }
-            });
-        }
-    });
-
-    card_frame().show(ui, |ui| {
-        let active_product = state.active_product();
-        let col_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
-
-        egui::Grid::new("drawer_products_grid")
-            .num_columns(2)
-            .spacing(vec2(4.0, 2.0))
-            .show(ui, |ui| {
-                for (i, &product) in Product::ALL.iter().enumerate() {
-                    let selected = active_product == product;
-                    let btn = egui::Button::new(
-                        RichText::new(format!(
-                            "{:<3} {}",
-                            product.short_code(),
-                            product_brief_label(product)
-                        ))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .strong()
-                        .color(if selected {
-                            ACCENT_CYAN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                    )
-                    .fill(if selected { BG_ACTIVE } else { BG_CANVAS })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
-                    ))
-                    .corner_radius(CONTROL_RADIUS)
-                    .min_size(vec2(col_w, 20.0));
-
-                    if ui.add(btn).on_hover_text(product.display_name()).clicked() {
-                        state.set_active_product(product);
-                    }
-
-                    if i % 2 == 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-    });
-}
-
-fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFrame>) {
-    if state.active_product().is_multi_tilt_derived() {
-        ui.small("Uses all reflectivity tilts");
-        return;
-    }
-    inspector_header(ui, "ELEVATION TILT", |_| {});
-    card_frame().show(ui, |ui| {
-        let tilts = frame
-            .map(|f| f.available_tilts(state.active_product()))
-            .unwrap_or_default();
-
-        if tilts.is_empty() {
-            ui.label(
-                RichText::new("No elevation sweeps loaded")
-                    .font(FontId::new(11.0, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
-            );
-            return;
-        }
-
-        let best_tilt = tilts
-            .iter()
-            .copied()
-            .min_by(|a, b| {
-                (*a - state.target_tilt_deg)
-                    .abs()
-                    .total_cmp(&(*b - state.target_tilt_deg).abs())
-            })
-            .unwrap_or(state.target_tilt_deg);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
-            for tilt in tilts {
-                let selected = (tilt - best_tilt).abs() < 0.05;
-                let btn = egui::Button::new(
-                    RichText::new(format!("{tilt:.1}°"))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .strong()
-                        .color(if selected { ACCENT_CYAN } else { TEXT_PRIMARY }),
-                )
-                .fill(if selected { BG_ACTIVE } else { BG_CANVAS })
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected { ACCENT_CYAN } else { BORDER_SUBTLE },
-                ))
-                .corner_radius(CONTROL_RADIUS)
-                .min_size(vec2(39.0, 19.0));
-
-                if ui.add(btn).clicked() {
-                    state.target_tilt_deg = tilt;
-                }
-            }
-        });
-    });
-}
-
-fn draw_rendering_section(ui: &mut Ui, state: &mut UiState) {
-    inspector_header(ui, "RENDERING & PROCESSING", |_| {});
-    card_frame().show(ui, |ui| {
-        // Native Crisp vs Bilinear Smooth segmented toggle
-        let half_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Native Crisp")
-                            .font(FontId::new(11.0, FontFamily::Proportional))
-                            .strong()
-                            .color(if !state.smooth_bilinear {
-                                ACCENT_CYAN
-                            } else {
-                                TEXT_MUTED
-                            }),
-                    )
-                    .fill(if !state.smooth_bilinear {
-                        BG_ACTIVE
-                    } else {
-                        BG_CANVAS
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if !state.smooth_bilinear {
-                            ACCENT_CYAN
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .corner_radius(CONTROL_RADIUS)
-                    .min_size(vec2(half_w, 20.0)),
-                )
-                .clicked()
-            {
-                state.smooth_bilinear = false;
-            }
-
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Bilinear Smooth")
-                            .font(FontId::new(11.0, FontFamily::Proportional))
-                            .strong()
-                            .color(if state.smooth_bilinear {
-                                ACCENT_CYAN
-                            } else {
-                                TEXT_MUTED
-                            }),
-                    )
-                    .fill(if state.smooth_bilinear {
-                        BG_ACTIVE
-                    } else {
-                        BG_CANVAS
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if state.smooth_bilinear {
-                            ACCENT_CYAN
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .corner_radius(CONTROL_RADIUS)
-                    .min_size(vec2(half_w, 20.0)),
-                )
-                .clicked()
-            {
-                state.smooth_bilinear = true;
-            }
-        });
-
-        ui.checkbox(&mut state.dealias_enabled, "Dealias VEL / SRV")
-            .on_hover_text("Unfold Nyquist-aliased Doppler velocities in real time");
-
-        // Opacity slider (25%..=100%)
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Opacity")
-                    .font(FontId::new(11.5, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
-            );
-            let mut pct = (state.radar_opacity * 100.0).clamp(25.0, 100.0);
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(80.0);
-                if ui
-                    .add(
-                        Slider::new(&mut pct, 25.0..=100.0)
-                            .fixed_decimals(0)
-                            .suffix("%"),
-                    )
-                    .changed()
-                {
-                    state.radar_opacity = (pct * 0.01).clamp(0.25, 1.0);
-                }
-            });
-        });
-
-        // Storm Motion vector for GPU/CPU SRV
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Storm Motion")
-                    .font(FontId::new(11.5, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut state.storm_motion.heading_deg)
-                        .range(0.0..=359.0)
-                        .speed(1.0)
-                        .fixed_decimals(0)
-                        .suffix("°"),
-                )
-                .on_hover_text("Storm motion heading (degrees clockwise from north)");
-
-                ui.add(
-                    egui::DragValue::new(&mut state.storm_motion.speed_mps)
-                        .range(0.0..=60.0)
-                        .speed(0.25)
-                        .fixed_decimals(1)
-                        .suffix(" m/s"),
-                )
-                .on_hover_text("Storm translation speed for Storm-Relative Velocity (SRV)");
-            });
-        });
-    });
-}
-
-fn draw_overlays_section(
-    ui: &mut Ui,
-    state: &mut UiState,
-    cctx: &mut ChromeContext<'_>,
-    commands: &mut Vec<UiCommand>,
-) {
-    inspector_header(ui, "MAP & OVERLAYS", |_| {});
-    card_frame().show(ui, |ui| {
-
-        // Basemap style selector
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Basemap")
-                    .font(FontId::new(11.5, FontFamily::Proportional))
-                    .color(TEXT_MUTED),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("basemap_style_selector")
-                    .width(152.0)
-                    .selected_text(basemap_short_label(*cctx.basemap_style))
-                    .show_ui(ui, |ui| {
-                        for &style in BasemapStyle::all() {
-                            ui.selectable_value(
-                                cctx.basemap_style,
-                                style,
-                                basemap_short_label(style),
-                            );
-                        }
+    let height = (ui.ctx().content_rect().height() - bottom_gap).max(90.0);
+    Area::new(Id::new("hud_inspector"))
+        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 66.0))
+        .show(ui.ctx(), |ui| {
+            ui.set_width(316.0);
+            ui.set_max_height(height);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.spacing_mut().interact_size.y = 22.0;
+            let frame = glass_frame(12.0, true);
+            let inner = height - frame.total_margin().sum().y;
+            frame.show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("inspector_body")
+                    .max_height(inner)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        display_settings(ui, state, cctx.basemap_style, commands);
+                        ui.separator();
+                        overlay_settings(ui, state);
+                        ui.separator();
+                        engine_telemetry(ui, state, cctx);
+                        ui.separator();
+                        alerts_section(ui, state, cctx, commands);
+                        ui.separator();
+                        advanced_settings(ui, state, cctx, commands);
                     });
             });
         });
-
-        // Compact 2-column checkboxes
-        egui::Grid::new("overlays_checkbox_grid")
-            .num_columns(2)
-            .spacing(vec2(8.0, 2.0))
-            .show(ui, |ui| {
-                ui.checkbox(&mut state.overlays.show_us_states, "US States");
-                ui.checkbox(&mut state.overlays.show_cities, "Cities");
-                ui.end_row();
-
-                ui.checkbox(&mut state.overlays.show_sites, "Radar Sites");
-                ui.checkbox(&mut state.overlays.show_range_rings, "Range Rings");
-                ui.end_row();
-
-                ui.checkbox(&mut state.overlays.show_inspector, "Cursor HUD");
-                ui.checkbox(&mut state.overlays.show_colorbar, "Colorbar");
-                ui.end_row();
-
-                ui.checkbox(&mut state.overlays.show_rotation_tracks, "Rotation Tracks")
-                    .on_hover_text("Show up to 12 recent sampled scans with rotation through the selected frame");
-                ui.checkbox(&mut state.overlays.show_basemap, "Map Tiles");
-                ui.end_row();
-            });
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut state.overlays.show_mping, "mPING Reports");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let busy = cctx.mping.is_refreshing();
-                let error = cctx.mping.last_error().map(|message| {
-                    if message.contains("401") || message.contains("403") {
-                        format!("{message}. Set MPING_API_KEY for authorized access and restart the app.")
-                    } else {
-                        message
-                    }
-                });
-                let label = if busy { "…" } else if error.is_some() { "Retry" } else { "Refresh" };
-                if ui.add_enabled(!busy, compact_button(label, false, ACCENT_CYAN))
-                    .on_hover_text(error.unwrap_or_else(|| "Refresh live mPING reports".into()))
-                    .clicked()
-                {
-                    commands.push(UiCommand::RefreshMping);
-                }
-                pill_badge(ui, &cctx.mping.reports().len().to_string(), BG_CANVAS, ACCENT_CYAN);
-            });
-        });
-
-        // NWS Warnings row with live count + Refresh button
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut state.overlays.show_warnings, "NWS Warnings");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let refresh_lbl = if cctx.alerts_updating { "…" } else { "Refresh" };
-                if ui
-                    .add_enabled(
-                        !cctx.alerts_updating,
-                        egui::Button::new(
-                            RichText::new(refresh_lbl)
-                                .font(FontId::new(11.0, FontFamily::Proportional))
-                                .color(ACCENT_CYAN),
-                        )
-                        .fill(BG_CANVAS)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CONTROL_RADIUS)
-                        .min_size(vec2(22.0, 19.0)),
-                    )
-                    .on_hover_text("Refresh live NWS active warning polygons")
-                    .clicked()
-                {
-                    commands.push(UiCommand::RefreshWarnings);
-                }
-
-                let (w_bg, w_fg) = if cctx.alert_count > 0 {
-                    (Color32::from_rgb(0x36, 0x26, 0x0C), ACCENT_WARN_SVR)
-                } else {
-                    (BG_CANVAS, TEXT_MUTED)
-                };
-                pill_badge(ui, &cctx.alert_count.to_string(), w_bg, w_fg);
-            });
-        });
-
-        // GPU TDS / Meso / Hail Markers row with live count
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut state.overlays.show_detections, "TDS / Meso / Hail");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (d_bg, d_fg) = if cctx.detection_count > 0 {
-                    (Color32::from_rgb(0x38, 0x12, 0x19), ACCENT_WARN_TOR)
-                } else {
-                    (BG_CANVAS, TEXT_MUTED)
-                };
-                pill_badge(ui, &cctx.detection_count.to_string(), d_bg, d_fg);
-            });
-        });
-    });
-}
-
-fn draw_cuda_engine_section(
-    ui: &mut Ui,
-    state: &mut UiState,
-    cctx: &ChromeContext<'_>,
-    commands: &mut Vec<UiCommand>,
-) {
-    inspector_header(ui, "CUDA PTX ENGINE & FRAME RING", |_| {});
-    card_frame().show(ui, |ui| {
-        let t = cctx.telemetry;
-
-        if t.cuda_available {
-            let gpu_str = format!(
-                "{} (sm_{}{})",
-                compact_gpu_name(&t.cuda_device_name),
-                t.cuda_compute_cap.0,
-                t.cuda_compute_cap.1
-            );
-            kv_row(ui, "GPU", &gpu_str, ACCENT_CUDA);
-
-            let vram_str = format!(
-                "{:.1} / {:.1} GB free",
-                t.vram_free_mb as f64 / 1024.0,
-                t.vram_total_mb as f64 / 1024.0
-            );
-            kv_row(ui, "VRAM", &vram_str, TEXT_PRIMARY);
-
-            let ring_str = format!(
-                "{} sw ({:.0} MB)",
-                format_thousands(t.vram_resident_sweeps as u64),
-                t.vram_ring_used_mb
-            );
-            kv_row(ui, "VRAM Ring", &ring_str, ACCENT_CUDA);
-        } else {
-            kv_row(ui, "Backend", "CPU Rayon (No CUDA)", TEXT_MUTED);
-        }
-
-        let ram_mb = cctx.ram_bytes as f64 / (1024.0 * 1024.0);
-        let ram_str = format!(
-            "{} fr ({ram_mb:.1} MB)",
-            format_thousands(cctx.frame_count as u64)
-        );
-        kv_row(ui, "RAM Ring", &ram_str, ACCENT_CYAN);
-
-        kv_row(
-            ui,
-            "PTX Launches",
-            &format_thousands(t.ptx_kernel_launches),
-            TEXT_PRIMARY,
-        );
-
-        let render_str = format!(
-            "{:.0} µs ({:.2} ms)",
-            t.last_render_us,
-            t.last_render_us / 1000.0
-        );
-        let render_color = if state.render_mode == RenderMode::CudaPtx && t.cuda_available {
-            ACCENT_CUDA
-        } else {
-            ACCENT_CYAN
-        };
-        kv_row(ui, "Last Render", &render_str, render_color);
-
-        if t.last_detect_us > 0.0 {
-            kv_row(
-                ui,
-                "Storm Detect",
-                &format!("{:.0} µs", t.last_detect_us),
-                TEXT_MUTED,
-            );
-        }
-
-        if let Some(err) = &t.last_error {
-            ui.label(
-                RichText::new(err)
-                    .font(FontId::new(10.0, FontFamily::Monospace))
-                    .color(ACCENT_WARN_TOR),
-            );
-        }
-
-        ui.add_space(2.0);
-
-        // Preload All -> VRAM + Clear VRAM buttons
-        let half_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let preload_btn = egui::Button::new(
-                RichText::new("Preload -> VRAM")
-                    .font(FontId::new(10.5, FontFamily::Proportional))
-                    .strong()
-                    .color(if t.cuda_available {
-                        ACCENT_CUDA
-                    } else {
-                        TEXT_MUTED
-                    }),
-            )
-            .fill(if t.cuda_available {
-                Color32::from_rgb(0x13, 0x26, 0x0E)
-            } else {
-                BG_CANVAS
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if t.cuda_available {
-                    Color32::from_rgba_unmultiplied(0x76, 0xB9, 0x00, 120)
-                } else {
-                    BORDER_SUBTLE
-                },
-            ))
-            .corner_radius(CONTROL_RADIUS)
-            .min_size(vec2(half_w + 18.0, 20.0));
-
-            if ui
-                .add_enabled(t.cuda_available && cctx.frame_count > 0, preload_btn)
-                .on_hover_text(
-                    "Upload all frames in the RAM ring into GPU VRAM for zero-copy scrubbing",
-                )
-                .clicked()
-            {
-                commands.push(UiCommand::PreloadAllToVram);
-            }
-
-            let clear_btn = egui::Button::new(
-                RichText::new("Clear VRAM")
-                    .font(FontId::new(10.5, FontFamily::Proportional))
-                    .color(TEXT_PRIMARY),
-            )
-            .fill(BG_CANVAS)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CONTROL_RADIUS)
-            .min_size(vec2((half_w - 18.0).max(62.0), 20.0));
-
-            if ui
-                .add_enabled(t.cuda_available, clear_btn)
-                .on_hover_text("Evict all cached sweeps from the GPU VRAM ring")
-                .clicked()
-            {
-                commands.push(UiCommand::ClearVramCache);
-            }
-        });
-    });
-}
-
-fn draw_local_folder_section(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand>) {
-    inspector_header(ui, "LOCAL FOLDER LOADER", |_| {});
-    card_frame().show(ui, |ui| {
-        let edit_resp = ui.add(
-            TextEdit::singleline(&mut state.local_path_input)
-                .desired_width(f32::INFINITY)
-                .hint_text("Path to NEXRAD Level II folder...")
-                .font(FontId::new(11.0, FontFamily::Monospace)),
-        );
-
-        let load_enabled = !state.local_path_input.trim().is_empty();
-        let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-        let load_btn = egui::Button::new(
-            RichText::new("Load Folder")
-                .font(FontId::new(11.5, FontFamily::Proportional))
-                .strong()
-                .color(if load_enabled {
-                    ACCENT_CYAN
-                } else {
-                    TEXT_MUTED
-                }),
-        )
-        .fill(BG_CANVAS)
-        .stroke(Stroke::new(
-            1.0,
-            if load_enabled {
-                Color32::from_rgba_unmultiplied(0x22, 0xD3, 0xEE, 120)
-            } else {
-                BORDER_SUBTLE
-            },
-        ))
-        .corner_radius(CONTROL_RADIUS)
-        .min_size(vec2(ui.available_width(), 20.0));
-
-        if (ui.add_enabled(load_enabled, load_btn).clicked() || enter_pressed) && load_enabled {
-            state.feed_mode = DataFeedMode::Local;
-            commands.push(UiCommand::LoadLocalDir(
-                state.local_path_input.trim().to_owned(),
-            ));
-        }
-    });
-}
-
-// ── Shared styling & formatting helpers ───────────────────────────────────────────────────────
-
-fn toolbar_divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(4.0, 20.0), Sense::hover());
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.center().x, rect.top() + 2.0),
-            egui::pos2(rect.center().x, rect.bottom() - 2.0),
-        ],
-        Stroke::new(1.0, BORDER_SUBTLE),
-    );
-}
-
-fn compact_button(label: &str, active: bool, accent: Color32) -> egui::Button<'_> {
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
-    } else {
-        BG_SURFACE
-    };
-    let stroke = if active {
-        Stroke::new(1.0, accent)
-    } else {
-        Stroke::new(1.0, BORDER_SUBTLE)
-    };
-    let fg = if active { accent } else { TEXT_PRIMARY };
-    egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(11.5, FontFamily::Proportional))
-            .strong()
-            .color(fg),
-    )
-    .fill(fill)
-    .stroke(stroke)
-    .corner_radius(CONTROL_RADIUS)
-    .min_size(vec2(0.0, 24.0))
-}
-
-fn transport_icon_btn(glyph: &str, active: bool) -> egui::Button<'_> {
-    egui::Button::new(
-        RichText::new(glyph)
-            .font(FontId::new(12.0, FontFamily::Proportional))
-            .color(if active { ACCENT_CYAN } else { TEXT_PRIMARY }),
-    )
-    .fill(if active { BG_ACTIVE } else { BG_SURFACE })
-    .stroke(Stroke::new(
-        1.0,
-        if active { ACCENT_CYAN } else { BORDER_SUBTLE },
-    ))
-    .corner_radius(CONTROL_RADIUS)
-    .min_size(vec2(24.0, 22.0))
-}
-
-fn format_site_pill(site_id: &str) -> String {
-    if site_id.eq_ignore_ascii_case("KTLX") {
-        "KTLX · Oklahoma City".into()
-    } else if let Some(site) = find_site(site_id) {
-        let short_name = truncate_badge(&site.name, 20);
-        format!("{} · {}", site.code, short_name)
-    } else {
-        site_id.to_ascii_uppercase()
-    }
-}
-
-fn product_brief_label(product: Product) -> &'static str {
-    match product {
-        Product::Reflectivity => "Reflect",
-        Product::Velocity => "Velocity",
-        Product::StormRelativeVelocity => "Storm-Rel",
-        Product::CorrelationCoefficient => "Corr Coef",
-        Product::DifferentialReflectivity => "Diff Refl",
-        Product::DifferentialPhase => "Diff Phs",
-        Product::SpectrumWidth => "Spec Wid",
-        Product::AzimuthalShear => "Az Shear",
-        Product::CompositeReflectivity => "Comp Refl",
-        Product::EchoTops => "Echo Tops",
-        Product::Vil => "Liquid",
-        Product::Mesh => "Max Hail",
-    }
-}
-
-fn basemap_short_label(style: BasemapStyle) -> &'static str {
-    match style {
-        BasemapStyle::OpenFreeMapVector => "OpenFreeMap Vector",
-        BasemapStyle::EsriDarkGray => "Esri Dark Gray",
-        BasemapStyle::EsriImagery => "Esri Satellite",
-        BasemapStyle::OpenStreetMapDark => "OSM Dark",
-        BasemapStyle::VectorOnly => "Offline Vector",
-    }
-}
-
-fn compact_gpu_name(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("NVIDIA GeForce ")
-        .or_else(|| raw.trim().strip_prefix("NVIDIA "))
-        .unwrap_or(raw.trim());
-    truncate_badge(trimmed, 18)
-}
-
-fn source_badge_colors(source: &str, mode: DataFeedMode) -> (Color32, Color32) {
-    let upper = source.to_ascii_uppercase();
-    if upper == "SIM" || (mode == DataFeedMode::ArwenSim && upper != "OBS") {
-        (BG_ACTIVE, ACCENT_AMBER)
-    } else if upper.contains("LIVE") || mode == DataFeedMode::Live {
-        (Color32::from_rgb(0x0B, 0x2D, 0x26), ACCENT_LIVE)
-    } else if upper.contains("ARCHIVE") || upper.contains("AWS") || mode == DataFeedMode::Archive {
-        (Color32::from_rgb(0x16, 0x34, 0x4D), ACCENT_CYAN)
-    } else {
-        (BG_HOVER, TEXT_MUTED)
-    }
-}
-
-fn truncate_badge(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn format_thousands(n: u64) -> String {
-    let s = n.to_string();
-    let len = s.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
-    use rs_core::CompactSweep;
+    use egui::{Context, Event, FullOutput, Pos2, RawInput};
 
-    fn lamp_count(output: &egui::FullOutput, color: Color32) -> usize {
-        output
-            .shapes
-            .iter()
-            .filter(|s| {
-                matches!(&s.shape,
-                    egui::Shape::Rect(r) if r.fill == color
-                        && r.rect.size() == vec2(6.0, 6.0) && r.corner_radius == CornerRadius::ZERO
-                )
-            })
-            .count()
+    struct Hud {
+        ctx: Context,
+        screen: Rect,
+        state: UiState,
+        commands: Vec<UiCommand>,
+        style: BasemapStyle,
+        frame: CompactFrame,
+        count: usize,
+        telemetry: BackendTelemetry,
+        mping: rs_map::MpingManager,
+        toasts: crate::toasts::ToastManager,
+        sim: bool,
     }
 
-    #[test]
-    fn flash_da_requires_a_timed_cycle_and_fits_the_drawer() {
-        let ctx = egui::Context::default();
-        crate::theme::apply_radarscope_theme(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 60.0));
-        let render = |total_da_ms, active| {
-            let da = rs_core::FlashDaTelemetry {
-                active,
-                total_da_ms,
-                bg_refl_rms_dbz: 12.3,
-                an_refl_rms_dbz: 6.7,
-                bg_vel_rms_mps: 5.4,
-                an_vel_rms_mps: 3.2,
-                ..Default::default()
+    impl Hud {
+        fn new(width: f32) -> Self {
+            let ctx = Context::default();
+            apply_radarscope_theme(&ctx);
+            let sweep = |deg| {
+                rs_core::CompactSweep::from_f32_grid(
+                    Product::Reflectivity,
+                    deg,
+                    28.5,
+                    2125.0,
+                    250.0,
+                    &[0.0, 90.0, 180.0, 270.0],
+                    &[35.0; 16],
+                    None,
+                )
             };
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("flash_da_telemetry"), da));
-            ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
+            Self {
+                ctx,
+                screen: Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(width, if width > 1000.0 { 900.0 } else { 620.0 }),
+                ),
+                state: UiState {
+                    feed_mode: DataFeedMode::Live,
+                    playback_fps: 12.0,
+                    disk_reclaimed_mb: 8294.4,
+                    barnes_status: Some("Barnes SFC ready".into()),
                     ..Default::default()
                 },
-                draw_flash_da,
-            )
-        };
-        assert!(render(0.0, true).shapes.is_empty());
-        assert_eq!(lamp_count(&render(4800.0, true), ACCENT_AMBER), 1);
-        let output = render(4800.0, false);
-        assert_eq!(lamp_count(&output, ACCENT_PHOSPHOR), 1);
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            if let egui::Shape::Text(text) = &shape.shape {
-                assert!(screen.contains_rect(text.visual_bounding_rect()));
-                labels.push(text.galley.text());
+                commands: vec![],
+                style: BasemapStyle::VectorOnly,
+                frame: CompactFrame {
+                    id: 42,
+                    site_id: "KTLX".into(),
+                    site_lat: 35.33,
+                    site_lon: -97.28,
+                    site_elev_m: 370.0,
+                    timestamp_utc: "2026-05-01T20:16:42Z".parse().unwrap(),
+                    source_label: "LIVE".into(),
+                    vcp: Some(212),
+                    sweeps: vec![sweep(0.5), sweep(1.4)],
+                },
+                count: 24,
+                telemetry: BackendTelemetry {
+                    cuda_available: true,
+                    cuda_device_name: "NVIDIA GeForce RTX 3080".into(),
+                    vram_total_mb: 10240,
+                    vram_free_mb: 8900,
+                    last_render_us: 200.0,
+                    ..Default::default()
+                },
+                mping: rs_map::MpingManager::new(),
+                toasts: Default::default(),
+                sim: false,
             }
         }
-        assert_eq!(labels, ["FLASHDA", "DA 4.8s · dBZ 12.3→6.7 · VR 5.4→3.2"]);
-    }
 
-    #[test]
-    fn helpers_format_cleanly() {
-        assert_eq!(format_thousands(0), "0");
-        assert_eq!(format_thousands(999), "999");
-        assert_eq!(format_thousands(2000), "2,000");
-        assert_eq!(format_thousands(1_234_567), "1,234,567");
-        assert_eq!(compact_gpu_name("NVIDIA GeForce RTX 3080"), "RTX 3080");
-        assert_eq!(format_site_pill("KTLX"), "KTLX · Oklahoma City");
-    }
-
-    #[test]
-    fn comparison_controls_fit_and_dispatch_at_minimum_width() {
-        let ctx = egui::Context::default();
-        crate::theme::apply_radarscope_theme(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 620.0));
-        let mut state = UiState {
-            barnes_status: Some("BARNES SFC READY".into()),
-            disk_reclaimed_mb: 128.4,
-            status_banner: "Long status message ".repeat(30),
-            ..Default::default()
-        };
-        let mping = rs_map::MpingManager::new();
-        let mut style = BasemapStyle::VectorOnly;
-        let mut commands = Vec::new();
-        let mut click = |state: &mut UiState, label: &str| {
-            let mut tick = |events| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        events,
-                        ..Default::default()
-                    },
-                    |ui| {
-                        let context = ChromeContext {
-                            frame: None,
-                            frame_count: 0,
-                            ram_bytes: 0,
-                            telemetry: &Default::default(),
-                            basemap_style: &mut style,
-                            alert_count: 0,
-                            detection_count: 0,
-                            alerts_updating: false,
-                            arwen_running: true,
-                            meso_ready: false,
-                            mping: &mping,
+        fn render(&mut self, events: Vec<Event>) -> FullOutput {
+            self.ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(self.screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut cctx = ChromeContext {
+                        frame: (self.count > 0).then_some(&self.frame),
+                        frame_count: self.count,
+                        ram_bytes: 128 << 20,
+                        telemetry: &self.telemetry,
+                        basemap_style: &mut self.style,
+                        alert_count: 1,
+                        detection_count: 2,
+                        alerts_updating: false,
+                        arwen_running: true,
+                        meso_ready: true,
+                        mping: &self.mping,
+                    };
+                    let map = ui.available_rect_before_wrap();
+                    draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
+                    if self.sim {
+                        let view = crate::sim_progress::SimProgressView {
+                            running: true,
+                            ..Default::default()
                         };
-                        draw_top_bar(ui, state, &context, &mut commands);
-                        draw_bottom_transport(ui, state, &context, &mut commands);
-                    },
-                )
-            };
-            let output = tick(vec![]);
-            let mut target = None;
-            let mut barnes = false;
-            for shape in output.shapes {
-                if let egui::epaint::Shape::Text(text) = shape.shape {
-                    let rect = text.visual_bounding_rect();
-                    assert!(screen.contains_rect(rect), "clipped {}", text.galley.text());
-                    if text.galley.text() == "BARNES SFC READY" {
-                        let format = &text.galley.job.sections[0].format;
-                        assert_eq!(format.color, ACCENT_PHOSPHOR);
-                        assert_eq!(format.font_id.family, FontFamily::Monospace);
-                        barnes = true;
+                        let action =
+                            crate::sim_progress::draw_sim_progress_strip(ui, &view, &mut false);
+                        self.state.arwen_modal_open |= action.open_studio;
                     }
-                    if text.galley.text() == label {
-                        target = Some(rect.center());
-                    }
-                }
-            }
-            assert!(barnes);
-            let pos = target.unwrap_or_else(|| panic!("missing {label}"));
-            let button = |pressed| egui::Event::PointerButton {
+                    draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
+                    draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+                    assert_eq!(map, ui.available_rect_before_wrap());
+                    crate::toasts::draw_toasts(
+                        ui.ctx(),
+                        &mut self.toasts,
+                        self.screen.right_bottom() - vec2(16.0, 24.0),
+                    );
+                },
+            )
+        }
+
+        fn settle(&mut self) -> FullOutput {
+            // Area measures its contents in an invisible pass before anchoring.
+            self.render(vec![]);
+            self.render(vec![]);
+            self.render(vec![])
+        }
+
+        fn area(&self, name: &str) -> Rect {
+            self.ctx.memory(|m| m.area_rect(Id::new(name))).unwrap()
+        }
+
+        fn click_at(&mut self, pos: Pos2) {
+            let button = |pressed| Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            tick(vec![
-                egui::Event::PointerMoved(pos),
-                button(true),
-                button(false),
-            ]);
-        };
-        click(&mut state, "Compare");
-        assert_eq!(state.compare_mode, CompareMode::SideBySide);
-        click(&mut state, "Swipe");
-        assert_eq!(state.compare_mode, CompareMode::Swipe);
-        click(&mut state, "SFC OI");
-        click(&mut state, "C: AUTO-PRUNED 128MB");
-        click(&mut state, "Match NEXRAD");
-        click(&mut state, "Split");
-        assert_eq!(state.compare_mode, CompareMode::SideBySide);
-        click(&mut state, "Compare");
-        assert_eq!(state.compare_mode, CompareMode::Off);
-        click(&mut state, "ARWEN");
-        assert!(state.arwen_modal_open);
-        state.feed_mode = DataFeedMode::ArwenSim;
-        click(&mut state, "ARWEN SIM");
-        assert!(egui::Popup::is_any_open(&ctx));
+            self.render(vec![Event::PointerMoved(pos), button(true), button(false)]);
+        }
+
+        fn click(&mut self, label: &str) {
+            let output = self.settle();
+            self.click_at(text_rect(&output, label).center());
+        }
+    }
+
+    fn text_rect(output: &FullOutput, label: &str) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().trim() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    #[test]
+    fn islands_fit_and_preserve_the_full_map() {
+        for width in [960.0, 1600.0] {
+            let mut hud = Hud::new(width);
+            hud.state.show_right_drawer = true;
+            hud.state.loading_progress = Some((12, 24, "Loading radar data ".repeat(30)));
+            hud.count = 6000;
+            let out = hud.settle();
+            let [left, right, rail, transport, sheet] = [
+                "hud_top_left",
+                "hud_top_right",
+                "hud_product_rail",
+                "hud_transport",
+                "hud_inspector",
+            ]
+            .map(|id| hud.area(id));
+            let areas = [left, right, rail, transport, sheet];
+            for (i, rect) in areas.iter().enumerate() {
+                assert!(hud.screen.contains_rect(*rect), "{areas:?}");
+                for other in &areas[i + 1..] {
+                    assert!(!rect.intersects(*other), "{areas:?}");
+                }
+            }
+            assert_eq!(left.min, pos2(14.0, 12.0));
+            assert!(right.right_top().distance(pos2(width - 14.0, 12.0)) <= 0.5);
+            assert_eq!(rail.width(), 58.0);
+            assert_eq!(transport.width(), (width - 280.0).min(740.0));
+            assert_eq!(
+                transport.center_bottom(),
+                hud.screen.center_bottom() - vec2(0.0, 14.0)
+            );
+            assert_eq!(sheet.width(), 316.0);
+            assert!(sheet.height() <= hud.screen.height() - 150.0);
+            for label in [
+                "KTLX",
+                "Ctrl+K",
+                "Meso",
+                "SHARPpy",
+                "ArWen",
+                "Compare",
+                "SFC OI",
+                "3D",
+                "RHI",
+                "Inspector",
+                "REF",
+                "VEL",
+                "SRV",
+                "CC",
+                "ZDR",
+                "KDP",
+                "VIL",
+                "ET",
+                "0.5°",
+                "20:16:42Z",
+                "1 / 6000",
+                "12 fps",
+                "C: -8.1 GB",
+                "RTX 3080",
+                "Cancel",
+                "DISPLAY & LAYOUT",
+                "Storm Cones (T)",
+                "Range Rings",
+            ] {
+                let text = text_rect(&out, label);
+                assert!(
+                    areas.iter().any(|a| a.contains_rect(text)),
+                    "{label} at {text:?} outside {areas:?}"
+                );
+            }
+            hud.telemetry = Default::default();
+            hud.count = 0;
+            hud.state.loading_progress = None;
+            let empty = hud.settle();
+            for label in ["CPU", "0 / 0", "--:--:--Z"] {
+                assert!(
+                    hud.area("hud_transport")
+                        .contains_rect(text_rect(&empty, label))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn controls_update_state_and_dispatch_commands() {
+        let mut hud = Hud::new(960.0);
+        hud.click("KTLX");
+        assert!(hud.state.command_palette.open && hud.state.command_palette.focus_requested);
+        hud.state.command_palette = Default::default();
+        hud.click("Search...");
+        assert!(hud.state.command_palette.open && hud.state.command_palette.focus_requested);
+        hud.click("Meso");
+        assert!(hud.state.meso_bar_open && hud.state.meso.enabled);
+        hud.click("SHARPpy");
+        hud.click("SFC OI");
+        hud.click("C: -8.1 GB");
+        hud.click("ArWen");
+        assert!(hud.state.arwen_modal_open);
+        hud.click("Compare");
+        assert!(hud.state.comparing());
+        hud.click("Inspector");
+        assert!(hud.state.show_right_drawer);
+        hud.click("Swipe");
+        assert_eq!(hud.state.compare_mode, CompareMode::Swipe);
+        hud.click("Match NEXRAD");
+        hud.click("Quad");
+        assert_eq!(hud.state.layout, PaneLayout::Quad);
+        assert!(!hud.state.comparing());
+        hud.click("P2");
+        hud.click("ZDR");
         assert_eq!(
-            commands,
+            hud.state.pane_products[1],
+            Product::DifferentialReflectivity
+        );
+        hud.click("Storm Cones (T)");
+        assert!(!hud.state.show_storm_cones);
+        hud.click("12 fps");
+        hud.click("24 fps");
+        hud.click("4 fps");
+        hud.click("8 fps");
+        assert_eq!(hud.state.playback_fps, 12.0);
+        assert_eq!(
+            hud.commands,
             [
-                UiAction::RefreshBarnesSurface,
-                UiAction::PurgeArwenDiskCache,
-                UiCommand::FetchMatchingObsForSim,
+                UiCommand::OpenSharpPyRs,
+                UiCommand::RefreshBarnesSurface,
+                UiCommand::PurgeArwenDiskCache,
+                UiCommand::FetchMatchingObsForSim
             ]
         );
     }
 
     #[test]
-    fn chrome_renders_empty_and_cuda_states_without_panicking() {
-        let ctx = egui::Context::default();
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                vec2(1440.0, 900.0),
-            )),
-            ..Default::default()
-        };
-
-        // 1. Empty CPU-fallback state
-        let cpu_tel = BackendTelemetry {
-            cuda_available: false,
-            last_render_us: 620.0,
-            last_error: Some("nvcuda.dll not found".to_owned()),
-            ..Default::default()
-        };
-        let mut style = BasemapStyle::VectorOnly;
-        let mut state = UiState {
-            layout: PaneLayout::Quad,
-            loop_mode: LoopMode::Rock,
-            ..Default::default()
-        };
-        let mut cmds = Vec::new();
-
-        let out = ctx.run_ui(raw_input.clone(), |ui| {
-            let mut cctx = ChromeContext {
-                frame: None,
-                frame_count: 0,
-                ram_bytes: 0,
-                telemetry: &cpu_tel,
-                basemap_style: &mut style,
-                alert_count: 0,
-                detection_count: 0,
-                alerts_updating: true,
-                arwen_running: false,
-                meso_ready: false,
-                mping: &rs_map::MpingManager::new(),
-            };
-            let before = ui.available_height();
-            draw_top_bar(ui, &mut state, &cctx, &mut cmds);
-            assert_eq!(before - ui.available_height(), 36.0);
-            draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
-            draw_right_drawer(ui, &mut state, &mut cctx, &mut cmds);
-        });
-        assert!(!out.shapes.is_empty());
-
-        // 2. Populated CUDA state with loading bar
-        let sweep = CompactSweep::from_f32_grid(
-            Product::Reflectivity,
-            0.5,
-            28.5,
-            2125.0,
-            250.0,
-            &[0.0, 90.0, 180.0, 270.0],
-            &[35.0; 16],
-            None,
-        );
-        let frame = CompactFrame {
-            id: 42,
-            site_id: "KTLX".to_owned(),
-            site_lat: 35.3331,
-            site_lon: -97.2778,
-            site_elev_m: 370.0,
-            timestamp_utc: Utc::now(),
-            source_label: "LIVE".to_owned(),
-            vcp: Some(212),
-            sweeps: vec![sweep],
-        };
-        let gpu_tel = BackendTelemetry {
-            cuda_available: true,
-            cuda_device_name: "NVIDIA GeForce RTX 3080".to_owned(),
-            cuda_compute_cap: (8, 6),
-            vram_total_mb: 10240,
-            vram_free_mb: 8900,
-            vram_ring_used_mb: 1126.4,
-            vram_resident_sweeps: 2000,
-            vram_max_sweeps_est: 6000,
-            ptx_kernel_launches: 9_876,
-            last_render_us: 140.0,
-            last_detect_us: 90.0,
-            last_error: None,
-        };
-        state.loading_progress = Some((120, 250, "Streaming KTLX".to_owned()));
-
-        crate::theme::apply_radarscope_theme(&ctx);
-        state.feed_mode = DataFeedMode::Live;
-        let mut compact = raw_input.clone();
-        compact.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            vec2(960.0, 620.0),
-        ));
-        let mut draw = |ui: &mut Ui| {
-            let mut cctx = ChromeContext {
-                frame: Some(&frame),
-                frame_count: 2000,
-                ram_bytes: 420 * 1024 * 1024,
-                telemetry: &gpu_tel,
-                basemap_style: &mut style,
-                alert_count: 4,
-                detection_count: 2,
-                alerts_updating: false,
-                arwen_running: true,
-                meso_ready: true,
-                mping: &rs_map::MpingManager::new(),
-            };
-            let before = ui.available_height();
-            draw_top_bar(ui, &mut state, &cctx, &mut cmds);
-            assert_eq!(before - ui.available_height(), 36.0);
-            draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
-            draw_right_drawer(ui, &mut state, &mut cctx, &mut cmds);
-        };
-        let out2 = ctx.run_ui(compact, &mut draw);
-        assert_eq!(lamp_count(&out2, ACCENT_PHOSPHOR), 2);
-        assert_eq!(lamp_count(&out2, ACCENT_AMBER), 1);
-        let wide = ctx.run_ui(raw_input, draw);
-        let time = frame.timestamp_utc.format("%H:%M:%SZ").to_string();
-        assert!(wide.shapes.iter().any(|s| matches!(&s.shape,
-            egui::Shape::Text(t) if t.pos.y < 36.0 && t.galley.text().starts_with(&time)
-                && t.galley.text().contains("15 FPS  VRAM 8.7/10.0 GB FREE")
-        )));
-        let mut labels = Vec::new();
-        for shape in &out2.shapes {
-            if let egui::Shape::Text(t) = &shape.shape
-                && t.pos.y < 36.0
-            {
-                assert!(
-                    t.pos.x >= 0.0 && t.pos.x + t.galley.size().x <= 960.0,
-                    "{}",
-                    t.galley.text()
-                );
-                labels.push(t.galley.text().trim());
-            }
-        }
-        for name in [
-            "KTLX · Oklahoma City",
-            "LIVE",
-            "2D",
-            "SPLIT",
-            "3D",
-            "RHI",
-            "MESO",
-            "SFC OI",
-            "ARWEN",
-            "1",
-            "2",
-            "4",
-            "CUDA · 0.14 ms",
-            "PANEL",
+    fn active_simulation_keeps_controls_clear_and_clickable() {
+        let mut hud = Hud::new(960.0);
+        hud.state.show_right_drawer = true;
+        hud.sim = true;
+        let output = hud.settle();
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("sim_progress_island"));
+        let panel = hud.ctx.layer_transform_to_global(layer).unwrap_or_default()
+            * hud.area("sim_progress_island");
+        for id in [
+            "hud_top_left",
+            "hud_top_right",
+            "hud_product_rail",
+            "hud_inspector",
         ] {
-            assert!(labels.contains(&name), "missing {name} in {labels:?}");
+            assert!(!panel.intersects(hud.area(id)), "{panel:?} overlaps {id}");
         }
+        let studio = text_rect(&output, "Studio").center();
+        assert!(panel.contains(studio));
+        hud.click_at(studio);
+        assert!(hud.state.arwen_modal_open);
+    }
+
+    #[test]
+    fn product_steps_follow_real_sweeps_and_views_toggle() {
+        let mut hud = Hud::new(1600.0);
+        let output = hud.settle();
+        let tilt = text_rect(&output, "0.5°").center();
+        hud.click_at(tilt - vec2(0.0, 22.0));
+        assert_eq!(hud.state.target_tilt_deg, 1.4);
+        let tilt = text_rect(&hud.settle(), "1.4°").center();
+        hud.click_at(tilt + vec2(0.0, 22.0));
+        assert_eq!(hud.state.target_tilt_deg, 0.5);
+        hud.click("VIL");
+        text_rect(&hud.settle(), "ALL");
+        hud.click("3D");
+        assert_eq!(hud.state.view_mode, ViewMode::Volume3D);
+        hud.click("3D");
+        assert_eq!(hud.state.view_mode, ViewMode::Map2D);
+        hud.click("RHI");
+        assert!(hud.state.rhi_open && hud.state.rhi_drawing);
+        hud.click("RHI");
+        assert!(!hud.state.rhi_open && !hud.state.rhi_drawing);
+        hud.click("ARCHIVE");
+        assert!(hud.state.archive_modal.open);
+        hud.click("LIVE");
+        assert_eq!(hud.commands, [UiCommand::FetchLiveNow]);
+    }
+
+    #[test]
+    fn timeline_seeks_pauses_and_avoids_visible_toasts() {
+        let mut hud = Hud::new(960.0);
+        hud.count = 3;
+        let start = hud.frame.timestamp_utc;
+        hud.ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new("hud_frame_times"),
+                Arc::new(vec![
+                    start,
+                    start + chrono::Duration::seconds(83),
+                    start + chrono::Duration::seconds(337),
+                ]),
+            )
+        });
+        let output = hud.settle();
+        let start_pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(c) if c.radius == 5.5 => Some(c.center),
+                _ => None,
+            })
+            .unwrap();
+        let end_pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() > 100.0 => {
+                    Some(r.rect.right_center() - vec2(1.0, 0.0))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(end_pos.x - start_pos.x > 100.0);
+        let middle = start_pos.lerp(end_pos, 0.5);
+        hud.render(vec![Event::PointerMoved(middle)]);
+        let preview = hud.render(vec![]);
+        text_rect(&preview, "20:18:05Z");
+        hud.state.playing = true;
+        hud.click_at(middle);
+        assert_eq!(hud.state.current_frame_idx, 1);
+        assert!(!hud.state.playing);
+        assert_eq!(hud.commands, [UiCommand::JumpToFrame(1)]);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        hud.render(vec![press(middle, true)]);
+        let beyond = end_pos + vec2(32.0, 0.0);
+        hud.render(vec![Event::PointerMoved(beyond)]);
+        hud.render(vec![press(beyond, false)]);
+        assert_eq!(hud.state.current_frame_idx, 2);
+        assert_eq!(
+            hud.commands,
+            [UiCommand::JumpToFrame(1), UiCommand::JumpToFrame(2)]
+        );
+        hud.toasts.push_info("Frames ready");
+        hud.render(vec![]);
+        hud.render(vec![]);
+        let transport = hud.area("hud_transport");
+        assert!(
+            transport.right() < hud.screen.right() - 328.0,
+            "{transport:?}"
+        );
+        assert_eq!(transport.center().x, hud.screen.center().x);
+    }
+
+    #[test]
+    fn warning_card_opens_matching_alert_and_da_shows_real_rms() {
+        let mut hud = Hud::new(1600.0);
+        hud.state.show_right_drawer = true;
+        let warning = WeatherAlert {
+            id: "warn-7".into(),
+            kind: AlertKind::TornadoWarning,
+            event: "Tornado Warning".into(),
+            headline: "Tornado Warning".into(),
+            area_desc: "Cleveland County".into(),
+            description: String::new(),
+            expires_utc: None,
+            polygons: vec![],
+            bbox: (0.0, 0.0, 0.0, 0.0),
+        };
+        hud.ctx.data_mut(|d| {
+            d.insert_temp(Id::new("hud_alerts"), Arc::new(vec![warning]));
+            d.insert_temp(
+                Id::new("flash_da_telemetry"),
+                rs_core::FlashDaTelemetry {
+                    active: true,
+                    total_da_ms: 4800.0,
+                    bg_refl_rms_dbz: 12.3,
+                    an_refl_rms_dbz: 6.7,
+                    ..Default::default()
+                },
+            );
+        });
+        let output = hud.settle();
+        text_rect(&output, "12.3 → 6.7 dBZ");
+        hud.click("Cleveland County");
+        assert_eq!(hud.state.selected_alert_id.as_deref(), Some("warn-7"));
     }
 }

@@ -3,26 +3,36 @@
 mod arwen_modal;
 mod chrome;
 mod colorbar;
+mod command_palette;
+mod crash_guard;
+mod cursor_probe;
 mod engine;
 mod meso_overlay;
 mod meso_panel;
+mod meteogram;
 mod modals;
 mod overlays;
 mod rhi_panel;
+mod sharppyrs_ui;
 mod sim_progress;
 mod state;
+mod tactical_overlays;
 mod theme;
+mod toasts;
+mod ui_kit;
 mod view3d;
 mod viewport;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::arwen_modal::ArwenStudioAction;
-use crate::chrome::{ChromeContext, draw_bottom_transport, draw_right_drawer, draw_top_bar};
+use crate::chrome::ChromeContext;
+use crate::command_palette::{CommandPaletteState, PaletteQuickAction, PaletteSelection};
 use crate::engine::RadarEngine;
-use crate::modals::{draw_alert_inspector_modal, draw_archive_modal, draw_site_picker_modal};
+use crate::sharppyrs_ui::SharpUiAction;
 use crate::state::{PaneLayout, UiAction, UiCommand, UiState, ViewMode};
 use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
 
@@ -32,7 +42,36 @@ struct RecastScopeApp {
     tile_cache: TileTextureCache,
     last_step_at: Instant,
     sim_log_expanded: bool,
+    toasts: toasts::ToastManager,
     commands: Vec<UiCommand>,
+}
+
+// egui's consume_key accepts extra Shift/Alt and repeated key-down events.
+fn consume_press(
+    ctx: &egui::Context,
+    key: egui::Key,
+    matches: impl Fn(egui::Modifiers) -> bool,
+) -> bool {
+    ctx.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                modifiers,
+                repeat,
+                ..
+            } = event
+                && *event_key == key
+                && matches(*modifiers)
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    })
 }
 
 impl RecastScopeApp {
@@ -50,32 +89,57 @@ impl RecastScopeApp {
             tile_cache: TileTextureCache::new(),
             last_step_at: Instant::now(),
             sim_log_expanded: false,
+            toasts: toasts::ToastManager::default(),
             commands: Vec::with_capacity(16),
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let typing = ctx.egui_wants_keyboard_input();
-        if self.state.arwen_modal_open {
-            if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A)) {
-                self.state.arwen_modal_open = false;
+        // Consume here so the palette won't toggle twice or leak keys to the map.
+        if consume_press(ctx, egui::Key::K, |m| {
+            (m.command || m.ctrl) && !m.shift && !m.alt
+        }) {
+            let open = !self.state.command_palette.open;
+            self.state.command_palette = CommandPaletteState {
+                open,
+                focus_requested: open,
+                ..Default::default()
+            };
+            return;
+        }
+
+        let pressed = |key| consume_press(ctx, key, |m| m.is_none());
+        if self.state.command_palette.open {
+            if pressed(egui::Key::Escape) {
+                self.state.command_palette.open = false;
             }
             return;
         }
-
-        // Ctrl+K works anywhere to jump to any of the 467 global radar sites.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-            self.state.site_picker.open = !self.state.site_picker.open;
+        // The help modal handles F1 and Escape itself.
+        if ctx.memory(|m| {
+            m.top_modal_layer()
+                .is_some_and(|layer| layer.id == egui::Id::new("viberadario_about"))
+        }) {
             return;
         }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.state.site_picker.open {
+        if pressed(egui::Key::Escape) {
+            if self.state.arwen_modal_open {
+                self.state.arwen_modal_open = false;
+            } else if self.state.site_picker.open {
                 self.state.site_picker.open = false;
             } else if self.state.archive_modal.open {
                 self.state.archive_modal.open = false;
             } else if self.state.selected_alert_id.is_some() {
                 self.state.selected_alert_id = None;
+            } else if self.state.sharppyrs_open
+                && (!self.state.meteogram_open
+                    || ctx
+                        .top_layer_id()
+                        .is_some_and(|layer| layer.id == egui::Id::new("sharppyrs_workstation")))
+            {
+                self.state.sharppyrs_open = false;
+            } else if self.state.meteogram_open {
+                self.state.meteogram_open = false;
             } else if self.state.sounding_open {
                 self.commands.push(UiCommand::ClearSounding);
             } else if self.state.meso.sounding_click_mode {
@@ -89,11 +153,19 @@ impl RecastScopeApp {
             return;
         }
 
-        if typing || self.state.site_picker.open || self.state.archive_modal.open {
+        if ctx.egui_wants_keyboard_input()
+            || self.state.site_picker.open
+            || self.state.archive_modal.open
+        {
+            return;
+        }
+        if self.state.arwen_modal_open {
+            if pressed(egui::Key::A) {
+                self.state.arwen_modal_open = false;
+            }
             return;
         }
 
-        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         // egui queues focus traversal before the app can consume navigation keys.
         if ctx.input(|i| {
             [
@@ -149,39 +221,29 @@ impl RecastScopeApp {
             self.state
                 .toggle_meso(self.engine.grid_for_frame(&self.state).is_some());
         }
-        // consume_key allows extra Shift/Alt. Only a fresh, bare B should fetch observations.
-        if ctx.input_mut(|i| {
-            let mut refresh = false;
-            i.events.retain(|event| {
-                if let egui::Event::Key {
-                    key: egui::Key::B,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = event
-                    && modifiers.is_none()
-                {
-                    refresh = true;
-                    return false;
-                }
-                true
-            });
-            refresh
-        }) {
+        if pressed(egui::Key::B) {
             self.commands.push(UiAction::RefreshBarnesSurface);
         }
         if pressed(egui::Key::S) {
-            self.state
-                .set_sounding_mode(!self.state.meso.sounding_click_mode);
+            self.commands.push(UiCommand::OpenSharpPyRs);
+        }
+        if pressed(egui::Key::I) {
+            self.state.cursor_probe_enabled = !self.state.cursor_probe_enabled;
+        }
+        if pressed(egui::Key::T) {
+            self.state.show_storm_cones = !self.state.show_storm_cones;
+            self.state.show_boundaries = !self.state.show_boundaries;
         }
         if pressed(egui::Key::X) {
             self.state.begin_rhi_line();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
+        if consume_press(ctx, egui::Key::C, |m| m.shift_only()) {
             self.commands.push(UiCommand::RecenterOnSite);
         } else if pressed(egui::Key::C) {
             self.state.toggle_compare_mode();
+        }
+        if pressed(egui::Key::Num3) {
+            self.cycle_view();
         }
         let frame_count = self.engine.timeline(&self.state).len();
         ctx.input(|i| {
@@ -209,14 +271,6 @@ impl RecastScopeApp {
             if i.key_pressed(egui::Key::Num2) {
                 self.state.set_layout(PaneLayout::Dual);
             }
-            if i.key_pressed(egui::Key::Num3) {
-                self.state.set_layout(self.state.layout);
-                self.state.view_mode = match self.state.view_mode {
-                    ViewMode::Map2D => ViewMode::Split2D3D,
-                    ViewMode::Split2D3D => ViewMode::Volume3D,
-                    ViewMode::Volume3D => ViewMode::Map2D,
-                };
-            }
             if i.key_pressed(egui::Key::Num4) {
                 self.state.set_layout(PaneLayout::Quad);
             }
@@ -230,6 +284,64 @@ impl RecastScopeApp {
                 self.commands.push(UiCommand::ResetZoom);
             }
         });
+    }
+
+    fn cycle_view(&mut self) {
+        self.state.set_layout(self.state.layout);
+        self.state.view_mode = match self.state.view_mode {
+            ViewMode::Map2D => ViewMode::Split2D3D,
+            ViewMode::Split2D3D => ViewMode::Volume3D,
+            ViewMode::Volume3D => ViewMode::Map2D,
+        };
+    }
+
+    fn dispatch_palette(&mut self, selection: PaletteSelection) {
+        use PaletteQuickAction::*;
+        match selection {
+            PaletteSelection::SelectSite(site) => self.commands.push(UiCommand::SelectSite(site)),
+            PaletteSelection::SelectMesoField(field) => {
+                self.state.meso.fill_field = Some(field);
+                self.state.meso.enabled = true;
+                self.state.meso_bar_open = true;
+            }
+            PaletteSelection::ApplyMesoPreset(preset) => {
+                preset.apply(&mut self.state.meso);
+                self.state.meso_bar_open = self.state.meso.enabled;
+            }
+            PaletteSelection::FetchRaobStation(id) => {
+                self.commands.push(UiCommand::FetchRaobStation(id))
+            }
+            PaletteSelection::Action(action) => match action {
+                LaunchFlashDa => self.commands.push(UiCommand::LaunchFlashDaNowcast),
+                OpenArwenStudio => self.state.arwen_modal_open = true,
+                RefreshBarnesSurface => self.commands.push(UiCommand::RefreshBarnesSurface),
+                ToggleCompare => self.state.toggle_compare_mode(),
+                OpenSharpPyRs => self.commands.push(UiCommand::OpenSharpPyRs),
+                Toggle3D => self.cycle_view(),
+                StartRhi => self.state.begin_rhi_line(),
+                SwitchLive => self.commands.push(UiCommand::FetchLiveNow),
+                LoadMooreOutbreak => {
+                    let Some(preset) = rs_ingest::HISTORIC_STORM_PRESETS
+                        .iter()
+                        .find(|p| p.site_id == "KTLX" && p.date_ymd == "2013-05-20")
+                    else {
+                        self.toasts.push_warn("Moore archive preset unavailable");
+                        return;
+                    };
+                    self.commands.push(UiCommand::FetchArchiveWindow {
+                        site_id: preset.site_id.to_owned(),
+                        date_ymd: preset.date_ymd.to_owned(),
+                        start_hhmm: preset.start_utc.to_owned(),
+                        end_hhmm: preset.end_utc.to_owned(),
+                        max_frames: self.state.archive_modal.max_frames,
+                    });
+                }
+                PurgeDiskCache => self.commands.push(UiCommand::PurgeArwenDiskCache),
+                ToggleCursorProbe => {
+                    self.state.cursor_probe_enabled = !self.state.cursor_probe_enabled
+                }
+            },
+        }
     }
 
     fn step_tilt(&mut self, delta: isize) {
@@ -283,97 +395,26 @@ impl eframe::App for RecastScopeApp {
 
         self.commands.clear();
 
-        // 1. Poll background ingest / live / archive / ArWen threads + keyboard shortcuts + playback.
+        crash_guard::set_ui_breadcrumb("poll_events");
         self.engine.poll_events(&mut self.state);
+        for notice in crash_guard::drain_runtime_notices() {
+            self.toasts.push_warn(notice);
+        }
+        for (kind, title, detail) in self.engine.take_toast_events() {
+            self.toasts.push(kind, title, detail);
+        }
         self.handle_shortcuts(&ctx);
         self.tick_playback(&ctx);
+        self.state.current_frame_idx = self
+            .state
+            .current_frame_idx
+            .min(self.engine.timeline(&self.state).len().saturating_sub(1));
 
-        // 2. Snapshot shared state for chrome & overlays.
-        let telemetry = self.engine.telemetry(&self.state);
+        crash_guard::set_ui_breadcrumb("viewport");
         let alerts = self.engine.alert_manager.alerts();
-        let alerts_updating = self.engine.alert_manager.is_refreshing();
-        // 3. RadarScope chrome: top bar, bottom playback transport, collapsible right drawer.
-        {
-            let mut style = self.engine.basemap_style;
-            let mut cctx = ChromeContext {
-                frame: self.engine.current_frame(&self.state).map(AsRef::as_ref),
-                frame_count: self.engine.timeline(&self.state).len(),
-                ram_bytes: self.engine.timeline(&self.state).total_ram_bytes(),
-                telemetry: &telemetry,
-                basemap_style: &mut style,
-                alert_count: alerts.len(),
-                detection_count: self.engine.detections.len(),
-                alerts_updating,
-                arwen_running: self.engine.arwen_status.running,
-                meso_ready: self.engine.grid_for_frame(&self.state).is_some(),
-                mping: &self.engine.mping_manager,
-            };
-            draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
-            let progress = sim_progress::SimProgressView::from((
-                &self.engine.arwen_status,
-                self.state.arwen_config.duration_hours,
-            ));
-            let action =
-                sim_progress::draw_sim_progress_strip(ui, &progress, &mut self.sim_log_expanded);
-            if action.open_studio {
-                self.state.arwen_modal_open = true;
-            }
-            if action.stop_sim {
-                self.commands.push(UiCommand::StopArwenSim);
-            }
-            let timeline = self.engine.timeline(&self.state);
-            self.state.current_frame_idx = self
-                .state
-                .current_frame_idx
-                .min(timeline.len().saturating_sub(1));
-            cctx.frame_count = timeline.len();
-            cctx.frame = self.engine.current_frame(&self.state).map(AsRef::as_ref);
-            let grid = self.engine.grid_for_frame(&self.state).map(AsRef::as_ref);
-            cctx.meso_ready = grid.is_some();
-            if self.state.meso_bar_open || cctx.meso_ready {
-                let has_analysis = grid.is_some();
-                let sounding = self.state.meso.sounding_click_mode;
-                let action = meso_panel::draw_meso_toolbar(
-                    ui,
-                    &mut self.state.meso,
-                    grid,
-                    self.state.active_sounding.is_some(),
-                    self.state.barnes_status.as_deref(),
-                );
-                if sounding != self.state.meso.sounding_click_mode {
-                    self.state.set_sounding_mode(!sounding);
-                }
-                if action.changed && has_analysis {
-                    self.state.meso_bar_open = self.state.meso.enabled;
-                }
-                if action.open_arwen_studio {
-                    self.state.arwen_modal_open = true;
-                }
-                if action.clear_sounding {
-                    self.commands.push(UiCommand::ClearSounding);
-                }
-                if action.refresh_barnes_surface {
-                    self.commands.push(UiAction::RefreshBarnesSurface);
-                }
-            }
-            draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
-            let focused = self.engine.focused_frame(&self.state);
-            cctx.frame = focused.as_deref();
-            if self.state.show_right_drawer {
-                ctx.data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::new("flash_da_telemetry"),
-                        self.engine.arwen_status.da.clone(),
-                    );
-                });
-            }
-            draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
-            self.engine.basemap_style = style;
-        }
-
         let current_frame_arc = self.engine.current_frame(&self.state).cloned();
 
-        // 4. Reserve the RHI dock before sizing map textures.
+        // Only the RHI dock reserves space before sizing the canvas.
         let rhi = self.state.rhi_open.then(|| {
             let action = rhi_panel::draw_rhi_dock(
                 ui,
@@ -391,7 +432,9 @@ impl eframe::App for RecastScopeApp {
             action
         });
 
-        // 5. Lay out the map and volume in independent, clipped viewports.
+        // A child UI lets the central panel fill the available space without
+        // advancing the parent's cursor before the floating controls are drawn.
+        let mut canvas = ui.new_child(egui::UiBuilder::new().id_salt("radar_canvas"));
         let site_lat_lon = current_frame_arc
             .as_deref()
             .map(|f| (f.site_lat, f.site_lon))
@@ -401,10 +444,8 @@ impl eframe::App for RecastScopeApp {
         let panel_frame = egui::Frame::NONE.fill(theme::BG_CANVAS);
         egui::CentralPanel::default()
             .frame(panel_frame)
-            .show_inside(ui, |ui| {
+            .show_inside(&mut canvas, |ui| {
                 let mut draw_map = |ui: &mut egui::Ui, state: &mut UiState| {
-                    // Size both sources from this pass, including the first pass after
-                    // changing layout or opening the drawer.
                     let sizes = viewport::pane_sizes(ui.available_rect_before_wrap(), state);
                     self.engine.ensure_pane_textures(&ctx, state, &sizes);
                     let show_meso =
@@ -472,6 +513,16 @@ impl eframe::App for RecastScopeApp {
                         &render_input,
                         &mut self.commands,
                     );
+                    // Use the pane's own unprojection, including split and swipe layouts.
+                    // Secondary clicks still clear the ruler while it is active.
+                    if !state.ruler.active
+                        && !state.rhi_drawing
+                        && let Some((lat, lon)) = state.hover_lat_lon
+                        && ui.input(|i| i.pointer.secondary_clicked())
+                        && self.engine.grid_for_frame(state).is_some()
+                    {
+                        self.commands.push(UiCommand::ComputeMeteogramAt(lat, lon));
+                    }
                 };
                 let rect = ui.available_rect_before_wrap();
                 let mut volume_rect = rect;
@@ -532,27 +583,148 @@ impl eframe::App for RecastScopeApp {
             }
         }
 
-        // 6. Modals (Ctrl+K Global Site Picker, Historical Archive Bulk Loader, NWS Alert Bulletin).
-        draw_site_picker_modal(&ctx, &mut self.state, &mut self.commands);
-        draw_archive_modal(&ctx, &mut self.state, &mut self.commands);
-        draw_alert_inspector_modal(&ctx, &mut self.state, &alerts);
+        crash_guard::set_ui_breadcrumb("chrome");
+        let telemetry = self.engine.telemetry(&self.state);
+        let alerts_updating = self.engine.alert_manager.is_refreshing();
+        // HUD panels share the parent layout, independent of the canvas below.
+        crash_guard::guard_ui_pass("chrome", || {
+            let mut style = self.engine.basemap_style;
+            let mut cctx = ChromeContext {
+                frame: self.engine.current_frame(&self.state).map(AsRef::as_ref),
+                frame_count: self.engine.timeline(&self.state).len(),
+                ram_bytes: self.engine.timeline(&self.state).total_ram_bytes(),
+                telemetry: &telemetry,
+                basemap_style: &mut style,
+                alert_count: alerts.len(),
+                detection_count: self.engine.detections.len(),
+                alerts_updating,
+                arwen_running: self.engine.arwen_status.running,
+                meso_ready: self.engine.grid_for_frame(&self.state).is_some(),
+                mping: &self.engine.mping_manager,
+            };
+            chrome::draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
+            let progress = sim_progress::SimProgressView::from((
+                &self.engine.arwen_status,
+                self.state.arwen_config.duration_hours,
+            ));
+            let action =
+                sim_progress::draw_sim_progress_strip(ui, &progress, &mut self.sim_log_expanded);
+            if action.open_studio {
+                self.state.arwen_modal_open = true;
+            }
+            if action.stop_sim {
+                self.commands.push(UiCommand::StopArwenSim);
+            }
+            let timeline = self.engine.timeline(&self.state);
+            self.state.current_frame_idx = self
+                .state
+                .current_frame_idx
+                .min(timeline.len().saturating_sub(1));
+            cctx.frame_count = timeline.len();
+            cctx.frame = self.engine.current_frame(&self.state).map(AsRef::as_ref);
+            let grid = self.engine.grid_for_frame(&self.state).map(AsRef::as_ref);
+            cctx.meso_ready = grid.is_some();
+            if self.state.meso_bar_open || cctx.meso_ready {
+                let has_analysis = grid.is_some();
+                let sounding = self.state.meso.sounding_click_mode;
+                let action = meso_panel::draw_meso_toolbar(
+                    ui,
+                    &mut self.state.meso,
+                    grid,
+                    self.state.active_sounding.is_some(),
+                    self.state.barnes_status.as_deref(),
+                );
+                if sounding != self.state.meso.sounding_click_mode {
+                    self.state.set_sounding_mode(!sounding);
+                }
+                if action.changed && has_analysis {
+                    self.state.meso_bar_open = self.state.meso.enabled;
+                }
+                if action.open_arwen_studio {
+                    self.state.arwen_modal_open = true;
+                }
+                if action.clear_sounding {
+                    self.commands.push(UiCommand::ClearSounding);
+                }
+                if action.refresh_barnes_surface {
+                    self.commands.push(UiAction::RefreshBarnesSurface);
+                }
+            }
+            // Use actual scan times for the filmstrip, reusing the same snapshot
+            // while playback advances through an unchanged timeline.
+            ctx.data_mut(|data| {
+                let times: &mut Arc<Vec<chrono::DateTime<chrono::Utc>>> =
+                    data.get_temp_mut_or_default(egui::Id::new("hud_frame_times"));
+                let scans = timeline.frames().iter().map(|frame| frame.timestamp_utc);
+                if times.len() != timeline.len() || times.iter().copied().ne(scans.clone()) {
+                    let times = Arc::make_mut(times);
+                    times.clear();
+                    times.extend(scans);
+                }
+            });
+            chrome::draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
+            if self.state.show_right_drawer {
+                let focused = self.engine.focused_frame(&self.state);
+                cctx.frame = focused.as_deref();
+                ctx.data_mut(|data| {
+                    data.insert_temp(egui::Id::new("hud_alerts"), Arc::clone(&alerts));
+                    data.insert_temp(
+                        egui::Id::new("flash_da_telemetry"),
+                        self.engine.arwen_status.da.clone(),
+                    );
+                });
+                chrome::draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+            }
+            self.engine.basemap_style = style;
+        });
+
+        crash_guard::set_ui_breadcrumb("modals");
+        if crash_guard::guard_ui_pass("site_picker", || {
+            modals::draw_site_picker_modal(&ctx, &mut self.state, &mut self.commands);
+        })
+        .is_none()
+        {
+            self.state.site_picker.open = false;
+        }
+        if crash_guard::guard_ui_pass("archive", || {
+            modals::draw_archive_modal(&ctx, &mut self.state, &mut self.commands);
+        })
+        .is_none()
+        {
+            self.state.archive_modal.open = false;
+        }
+        if crash_guard::guard_ui_pass("alert_inspector", || {
+            modals::draw_alert_inspector_modal(&ctx, &mut self.state, &alerts);
+        })
+        .is_none()
+        {
+            self.state.selected_alert_id = None;
+        }
 
         if self.state.sounding_open
             && let Some(profile) = &self.state.active_sounding
         {
-            meso_overlay::draw_sounding_window(&ctx, &mut self.state.sounding_open, profile);
-            if !self.state.sounding_open {
+            let drawn = crash_guard::guard_ui_pass("sounding", || {
+                meso_overlay::draw_sounding_window(&ctx, &mut self.state.sounding_open, profile);
+            });
+            if drawn.is_none() || !self.state.sounding_open {
                 self.commands.push(UiCommand::ClearSounding);
             }
         }
 
-        if let Some(action) = arwen_modal::draw_arwen_studio_modal_v2(
-            &ctx,
-            &mut self.state.arwen_modal_open,
-            &mut self.state.arwen_config,
-            &self.engine.arwen_status,
-            telemetry.vram_total_mb as f32 / 1024.0,
-        ) {
+        let studio = crash_guard::guard_ui_pass("arwen_modal", || {
+            arwen_modal::draw_arwen_studio_modal_v2(
+                &ctx,
+                &mut self.state.arwen_modal_open,
+                &mut self.state.arwen_config,
+                &self.engine.arwen_status,
+                telemetry.vram_total_mb as f32 / 1024.0,
+            )
+        });
+        if studio.is_none() {
+            self.state.arwen_modal_open = false;
+        }
+        if let Some(action) = studio.flatten() {
             self.commands.push(match action {
                 ArwenStudioAction::InstallFullStack => UiCommand::InstallArwenFullStack,
                 ArwenStudioAction::InstallArwenGpuwm => UiCommand::InstallArwenGpuwm,
@@ -579,9 +751,75 @@ impl eframe::App for RecastScopeApp {
             });
         }
 
-        // 7. Execute any queued commands asynchronously.
-        let cmds: Vec<UiCommand> = self.commands.drain(..).collect();
-        for cmd in cmds {
+        crash_guard::set_ui_breadcrumb("sharppyrs");
+        if self.state.sharppyrs_open
+            && let Some(analysis) = &self.state.active_sharp_analysis
+        {
+            match crash_guard::guard_ui_pass("sharppyrs", || {
+                sharppyrs_ui::draw_sharppyrs_window(
+                    &ctx,
+                    &mut self.state.sharppyrs_open,
+                    analysis,
+                    &mut self.state.sharp_ui_state,
+                )
+            }) {
+                Some(SharpUiAction::FetchNearestRaob) => {
+                    self.commands.push(UiCommand::FetchNearestRaob)
+                }
+                Some(SharpUiAction::Close) | None => self.state.sharppyrs_open = false,
+                Some(SharpUiAction::None) => {}
+            }
+        }
+
+        if self.state.meteogram_open
+            && let Some(mg) = &self.state.active_meteogram
+        {
+            match crash_guard::guard_ui_pass("meteogram", || {
+                meteogram::draw_meteogram_window(
+                    &ctx,
+                    &mut self.state.meteogram_open,
+                    mg,
+                    Some(self.state.current_frame_idx),
+                )
+            }) {
+                Some(Some(step)) => {
+                    self.state.playing = false;
+                    self.commands.push(UiCommand::JumpToFrame(step));
+                }
+                Some(None) => {}
+                None => self.state.meteogram_open = false,
+            }
+        }
+
+        crash_guard::set_ui_breadcrumb("command_palette");
+        match crash_guard::guard_ui_pass("command_palette", || {
+            command_palette::draw_command_palette(&ctx, &mut self.state.command_palette)
+        }) {
+            Some(Some(selection)) => self.dispatch_palette(selection),
+            Some(None) => {}
+            None => self.state.command_palette = CommandPaletteState::default(),
+        }
+        // A newly created egui Area can spend its first pass sizing invisible
+        // widgets. Finish that pass now so the search box can take focus.
+        if self.state.command_palette.open && !ctx.text_edit_focused() {
+            ctx.request_discard("Focus command palette search");
+        }
+
+        let screen = ctx.content_rect();
+        crash_guard::guard_ui_pass("toasts", || {
+            toasts::draw_toasts(
+                &ctx,
+                &mut self.toasts,
+                egui::pos2(screen.right() - 16.0, screen.bottom() - 24.0),
+            );
+        });
+
+        crash_guard::set_ui_breadcrumb("commands");
+        if !self.commands.is_empty() {
+            // The canvas has already been painted with the previous state.
+            ctx.request_repaint();
+        }
+        for cmd in self.commands.drain(..) {
             self.engine.execute_command(cmd, &mut self.state, &ctx);
         }
 
@@ -599,19 +837,44 @@ impl eframe::App for RecastScopeApp {
 }
 
 fn main() -> eframe::Result<()> {
-    // On Windows avoid probing all WGPU adapters before the first paint.
+    let _crash_log = crash_guard::install_crash_hook();
     #[cfg(windows)]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        match launch(eframe::Renderer::Glow) {
+    {
+        let (preferred, fallback) = renderer_order(
+            std::env::var("VIBERADAR_RENDERER").ok().as_deref(),
+            std::env::var_os("WGPU_BACKEND").is_some(),
+        );
+        match launch(preferred) {
             Err(
-                eframe::Error::Glutin(_)
+                err @ (eframe::Error::Glutin(_)
                 | eframe::Error::NoGlutinConfigs(..)
-                | eframe::Error::OpenGL(_),
-            ) => {}
-            result => return result,
+                | eframe::Error::OpenGL(_)
+                | eframe::Error::Wgpu(_)),
+            ) => {
+                crash_guard::push_runtime_notice(format!(
+                    "{preferred:?} failed, switching to {fallback:?}. {err}"
+                ));
+                launch(fallback)
+            }
+            result => result,
         }
     }
+    #[cfg(not(windows))]
     launch(eframe::Renderer::Wgpu)
+}
+
+#[cfg(windows)]
+fn renderer_order(
+    renderer: Option<&str>,
+    backend_set: bool,
+) -> (eframe::Renderer, eframe::Renderer) {
+    use eframe::Renderer::{Glow, Wgpu};
+    // Avoid probing all WGPU adapters on Windows unless explicitly requested.
+    if backend_set || renderer.is_some_and(|s| s.trim().eq_ignore_ascii_case("wgpu")) {
+        (Wgpu, Glow)
+    } else {
+        (Glow, Wgpu)
+    }
 }
 
 fn launch(renderer: eframe::Renderer) -> eframe::Result<()> {
@@ -649,25 +912,39 @@ mod tests {
             tile_cache: TileTextureCache::new(),
             last_step_at: Instant::now(),
             sim_log_expanded: false,
+            toasts: toasts::ToastManager::default(),
             commands: Vec::new(),
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn barnes_shortcut_requires_unmodified_b_outside_text_input() {
+    fn renderer_preference_always_keeps_the_other_backend_as_fallback() {
+        use eframe::Renderer::{Glow, Wgpu};
+        assert_eq!(renderer_order(None, false), (Glow, Wgpu));
+        assert_eq!(renderer_order(Some(" WGPU "), false), (Wgpu, Glow));
+        assert_eq!(renderer_order(None, true), (Wgpu, Glow));
+    }
+
+    fn keystroke(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into()
+    }
+
+    #[test]
+    fn barnes_and_sharp_require_unmodified_keys_outside_text_input() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
-        let mut press = |modifiers, typing| {
+        let mut press = |key, modifiers, typing| {
             let input = egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| Event::Key {
-                        key: Key::B,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    })
-                    .into(),
+                events: keystroke(key, modifiers),
                 ..Default::default()
             };
             let _ = ctx.run_ui(input, |ui| {
@@ -684,13 +961,132 @@ mod tests {
             Modifiers::CTRL,
             Modifiers::COMMAND,
         ] {
-            assert!(press(modifiers, false).is_empty());
+            assert!(press(Key::B, modifiers, false).is_empty());
+            assert!(press(Key::S, modifiers, false).is_empty());
         }
         assert_eq!(
-            press(Modifiers::NONE, false),
+            press(Key::B, Modifiers::NONE, false),
             [UiAction::RefreshBarnesSurface]
         );
-        assert!(press(Modifiers::NONE, true).is_empty());
+        assert_eq!(
+            press(Key::S, Modifiers::NONE, false),
+            [UiCommand::OpenSharpPyRs]
+        );
+        assert!(press(Key::B, Modifiers::NONE, true).is_empty());
+        assert!(press(Key::S, Modifiers::NONE, true).is_empty());
+    }
+
+    fn tick(ctx: &egui::Context, app: &mut RecastScopeApp, events: Vec<Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+    }
+
+    #[test]
+    fn palette_takes_focus_and_escape_closes_one_window_at_a_time() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        tick(&ctx, &mut app, vec![]);
+        let probe = app.state.cursor_probe_enabled;
+        let cones = app.state.show_storm_cones;
+        let boundaries = app.state.show_boundaries;
+        tick(&ctx, &mut app, keystroke(Key::K, Modifiers::CTRL));
+        assert!(app.state.command_palette.open && !app.state.site_picker.open);
+        assert!(ctx.text_edit_focused());
+        let mut events = keystroke(Key::I, Modifiers::NONE);
+        events.push(Event::Text("i".into()));
+        tick(&ctx, &mut app, events);
+        assert_eq!(app.state.command_palette.query, "i");
+        assert_eq!(app.state.cursor_probe_enabled, probe);
+        tick(&ctx, &mut app, keystroke(Key::K, Modifiers::CTRL));
+        assert!(!app.state.command_palette.open);
+        tick(&ctx, &mut app, keystroke(Key::I, Modifiers::NONE));
+        tick(&ctx, &mut app, keystroke(Key::T, Modifiers::NONE));
+        assert_eq!(app.state.cursor_probe_enabled, !probe);
+        assert_eq!(app.state.show_storm_cones, !cones);
+        assert_eq!(app.state.show_boundaries, !boundaries);
+
+        app.state.active_sharp_analysis = Some(Default::default());
+        app.state.active_meteogram = Some(Default::default());
+        app.state.sharppyrs_open = true;
+        app.state.meteogram_open = true;
+        tick(&ctx, &mut app, vec![]);
+        tick(&ctx, &mut app, keystroke(Key::K, Modifiers::COMMAND));
+        assert!(app.state.command_palette.open);
+        tick(&ctx, &mut app, keystroke(Key::Escape, Modifiers::NONE));
+        assert!(!app.state.command_palette.open);
+        assert!(app.state.sharppyrs_open && app.state.meteogram_open);
+        tick(&ctx, &mut app, keystroke(Key::Escape, Modifiers::NONE));
+        assert_ne!(app.state.sharppyrs_open, app.state.meteogram_open);
+        tick(&ctx, &mut app, keystroke(Key::Escape, Modifiers::NONE));
+        assert!(!app.state.sharppyrs_open && !app.state.meteogram_open);
+    }
+
+    #[test]
+    fn help_and_palette_keep_shortcuts_out_of_the_canvas() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        tick(&ctx, &mut app, keystroke(Key::R, Modifiers::NONE));
+        assert!(app.state.ruler.active);
+        tick(&ctx, &mut app, keystroke(Key::F1, Modifiers::NONE));
+        assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+        tick(&ctx, &mut app, keystroke(Key::Escape, Modifiers::NONE));
+        assert!(app.state.ruler.active);
+        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+
+        tick(&ctx, &mut app, keystroke(Key::K, Modifiers::CTRL));
+        let mut events = vec![Event::Text("ecape".into())];
+        events.extend(keystroke(Key::Enter, Modifiers::NONE));
+        tick(&ctx, &mut app, events);
+        assert!(!app.state.command_palette.open);
+        assert_eq!(app.state.meso.fill_field, Some(rs_core::MesoField::Ecape));
+    }
+
+    #[test]
+    fn palette_routes_data_requests_and_updates_meso_layers() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.dispatch_palette(PaletteSelection::SelectSite("KTLX".into()));
+        app.dispatch_palette(PaletteSelection::FetchRaobStation("OUN".into()));
+        app.dispatch_palette(PaletteSelection::Action(PaletteQuickAction::OpenSharpPyRs));
+        assert_eq!(
+            app.commands,
+            [
+                UiCommand::SelectSite("KTLX".into()),
+                UiCommand::FetchRaobStation("OUN".into()),
+                UiCommand::OpenSharpPyRs,
+            ]
+        );
+        app.dispatch_palette(PaletteSelection::SelectMesoField(rs_core::MesoField::Rh2m));
+        assert!(app.state.meso_bar_open && app.state.meso.enabled);
+        assert_eq!(app.state.meso.fill_field, Some(rs_core::MesoField::Rh2m));
+        app.dispatch_palette(PaletteSelection::ApplyMesoPreset(
+            rs_core::MesoPreset::RadarOnly,
+        ));
+        assert!(!app.state.meso.enabled);
+    }
+
+    #[test]
+    fn hud_does_not_reduce_the_map_texture_but_rhi_does() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        engine::seed_test_scan(&mut app.engine);
+        let size = |app: &mut RecastScopeApp| {
+            tick(&ctx, app, vec![]);
+            app.engine.pane_slot(0).unwrap().texture.size()
+        };
+        assert_eq!(size(&mut app), [960, 700]);
+        app.state.show_right_drawer = true;
+        app.state.meso_bar_open = true;
+        assert_eq!(size(&mut app), [960, 700]);
+        app.state.begin_rhi_line();
+        let [width, height] = size(&mut app);
+        assert_eq!(width, 960);
+        assert!(height < 700);
     }
 
     #[test]
@@ -699,48 +1095,32 @@ mod tests {
         let mut app = test_app(&ctx);
         engine::seed_test_scan(&mut app.engine);
         app.state.layout = PaneLayout::Dual;
-        let mut frame = eframe::Frame::_new_kittest();
-        let mut tick = |app: &mut RecastScopeApp, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
-        };
-        let key = |key, pressed| Event::Key {
-            key,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        tick(&mut app, vec![]);
+        tick(&ctx, &mut app, vec![]);
         let products = app.state.pane_products;
-        tick(&mut app, vec![key(Key::C, true), key(Key::C, false)]);
+        tick(&ctx, &mut app, keystroke(Key::C, Modifiers::NONE));
         assert_eq!(app.state.compare_mode, state::CompareMode::SideBySide);
         app.state.compare_mode = state::CompareMode::Swipe;
-        tick(&mut app, vec![key(Key::C, true), key(Key::C, false)]);
+        tick(&ctx, &mut app, keystroke(Key::C, Modifiers::NONE));
         assert_eq!(app.state.compare_mode, state::CompareMode::Off);
         assert_eq!(app.state.layout, PaneLayout::Dual);
         assert_eq!(app.state.pane_products, products);
-        for key_name in [Key::M, Key::S, Key::Tab, Key::A] {
-            tick(&mut app, vec![key(key_name, true), key(key_name, false)]);
+        for key_name in [Key::M, Key::Tab, Key::A] {
+            tick(&ctx, &mut app, keystroke(key_name, Modifiers::NONE));
         }
-        assert!(app.state.meso_bar_open && app.state.meso.sounding_click_mode);
+        assert!(app.state.meso_bar_open);
         assert!(app.state.show_right_drawer);
         assert!(app.state.arwen_modal_open);
-        for key_name in [Key::A, Key::Tab, Key::S, Key::M] {
-            tick(&mut app, vec![key(key_name, true), key(key_name, false)]);
+        for key_name in [Key::A, Key::Tab, Key::M] {
+            tick(&ctx, &mut app, keystroke(key_name, Modifiers::NONE));
         }
         assert!(!app.state.show_right_drawer && !app.state.arwen_modal_open);
         assert!(!app.state.meso_bar_open && !app.state.meso.sounding_click_mode);
         for expected in [ViewMode::Split2D3D, ViewMode::Volume3D, ViewMode::Map2D] {
-            tick(&mut app, vec![key(Key::Num3, true), key(Key::Num3, false)]);
+            tick(&ctx, &mut app, keystroke(Key::Num3, Modifiers::NONE));
             assert_eq!(app.state.view_mode, expected);
             assert!(app.engine.vol3d_texture_id().is_some());
         }
-        tick(&mut app, vec![key(Key::X, true), key(Key::X, false)]);
+        tick(&ctx, &mut app, keystroke(Key::X, Modifiers::NONE));
         assert!(app.state.rhi_open && app.state.rhi_drawing);
         let camera = app.state.camera;
         let button = |pos, pressed| Event::PointerButton {
@@ -750,9 +1130,13 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let (a, b) = (pos2(600.0, 160.0), pos2(810.0, 250.0));
-        tick(&mut app, vec![Event::PointerMoved(a), button(a, true)]);
-        tick(&mut app, vec![Event::PointerMoved(b)]);
-        tick(&mut app, vec![button(b, false)]);
+        tick(
+            &ctx,
+            &mut app,
+            vec![Event::PointerMoved(a), button(a, true)],
+        );
+        tick(&ctx, &mut app, vec![Event::PointerMoved(b)]);
+        tick(&ctx, &mut app, vec![button(b, false)]);
         assert_eq!(app.state.active_pane, 1);
         assert_eq!(app.state.camera, camera);
         assert!(app.state.rhi_open && !app.state.rhi_drawing);
@@ -762,26 +1146,30 @@ mod tests {
 
         // Map clicks in sounding mode take precedence over site pins and alerts.
         app.state.close_rhi();
-        tick(&mut app, vec![key(Key::S, true), key(Key::S, false)]);
-        tick(&mut app, vec![]);
+        app.state.set_sounding_mode(true);
+        tick(&ctx, &mut app, vec![]);
         for (pane, pos) in [pos2(230.0, 310.0), pos2(710.0, 310.0)]
             .into_iter()
             .enumerate()
         {
             app.state.status_banner.clear();
-            tick(&mut app, vec![Event::PointerMoved(pos), button(pos, true)]);
-            tick(&mut app, vec![button(pos, false)]);
+            tick(
+                &ctx,
+                &mut app,
+                vec![Event::PointerMoved(pos), button(pos, true)],
+            );
+            tick(&ctx, &mut app, vec![button(pos, false)]);
             assert_eq!(app.state.active_pane, pane);
             assert_eq!(app.state.status_banner, "No WRF sounding for this scan");
         }
         app.state.arwen_config.launch_mode = rs_core::ArwenLaunchMode::WatchWrfoutDir;
         app.state.arwen_config.arwen_python_or_dir = "watched directory".into();
         app.state.archive_modal.open = true;
-        tick(&mut app, vec![key(Key::F, true), key(Key::F, false)]);
+        tick(&ctx, &mut app, keystroke(Key::F, Modifiers::NONE));
         assert!(!app.state.arwen_modal_open);
         app.state.archive_modal.open = false;
-        tick(&mut app, vec![]);
-        tick(&mut app, vec![key(Key::F, true), key(Key::F, false)]);
+        tick(&ctx, &mut app, vec![]);
+        tick(&ctx, &mut app, keystroke(Key::F, Modifiers::NONE));
         assert!(app.state.arwen_modal_open);
         assert!(app.state.arwen_config.arwen_python_or_dir.is_empty());
         assert_eq!(

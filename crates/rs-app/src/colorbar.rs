@@ -1,10 +1,20 @@
-//! Authentic RadarScope Pro horizontal and vertical 256-step colorbar legends.
+//! Floating glass legends for horizontal and vertical 256-step color scales.
 
-use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
+use egui::emath::GuiRounding;
+use egui::epaint::{Mesh, Shadow};
+use egui::{Align2, Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use rs_core::{MesoField, Product, colorbar_range_with_palette, display_ramp_256_with_palette};
 
-use crate::overlays::draw_beveled_rect;
-use crate::theme::{ACCENT_CYAN, BG_PANEL, BG_SURFACE, TEXT_PRIMARY};
+use crate::theme::{ACCENT_CYAN, TEXT_PRIMARY, TEXT_SECONDARY};
+
+const OBSIDIAN: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 212);
+const RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 24);
+const SHADOW: Shadow = Shadow {
+    offset: [0, 2],
+    blur: 10,
+    spread: 0,
+    color: Color32::from_black_alpha(96),
+};
 
 struct TickSpec {
     value: f32,
@@ -151,6 +161,71 @@ enum Strip {
     Meso(MesoField),
 }
 
+fn paint_glass(painter: &Painter, rect: Rect) {
+    painter.add(SHADOW.as_shape(rect, 8));
+    painter.rect(
+        rect,
+        8,
+        OBSIDIAN,
+        Stroke::new(1.0 / painter.pixels_per_point(), RIM),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_unit(painter: &Painter, center: egui::Pos2, unit: std::sync::Arc<egui::Galley>) {
+    let pill = Rect::from_center_size(center, unit.size() + vec2(10.0, 2.0));
+    painter.rect_filled(pill, pill.height() * 0.5, Color32::from_white_alpha(20));
+    painter.galley(center - unit.size() * 0.5, unit, TEXT_PRIMARY);
+}
+
+fn paint_ramp(painter: &Painter, bar: Rect, ramp: &[[u8; 4]; 256], vertical: bool) {
+    // Each sample owns one shared edge. Interpolation stays continuous even
+    // when the legend is narrower than 256 physical pixels.
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(2 * ramp.len());
+    mesh.reserve_triangles(2 * (ramp.len() - 1));
+    let length = if vertical { bar.height() } else { bar.width() };
+    const RADIUS: f32 = 3.0;
+    for (i, &[r, g, b, a]) in ramp.iter().enumerate() {
+        let d = length * (i as f32 / 255.0);
+        // Clip both edges to the quarter circles of the inner frame.
+        let dx = (RADIUS - d.min(length - d)).max(0.0);
+        let inset = RADIUS - (RADIUS * RADIUS - dx * dx).sqrt();
+        let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+        if vertical {
+            let y = bar.bottom() - d;
+            mesh.colored_vertex(pos2(bar.left() + inset, y), color);
+            mesh.colored_vertex(pos2(bar.right() - inset, y), color);
+        } else {
+            let x = bar.left() + d;
+            mesh.colored_vertex(pos2(x, bar.top() + inset), color);
+            mesh.colored_vertex(pos2(x, bar.bottom() - inset), color);
+        }
+        if i > 0 {
+            let n = 2 * i as u32;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n, n - 1, n + 1);
+        }
+    }
+    painter.add(mesh);
+    painter.rect_stroke(
+        bar,
+        RADIUS,
+        Stroke::new(
+            1.0 / painter.pixels_per_point(),
+            Color32::from_black_alpha(168),
+        ),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_cursor(painter: &Painter, response: &egui::Response, line: [egui::Pos2; 2], tip: String) {
+    let px = 1.0 / painter.pixels_per_point();
+    painter.line_segment(line, Stroke::new(3.0 * px, Color32::from_black_alpha(180)));
+    painter.line_segment(line, Stroke::new(px, TEXT_PRIMARY));
+    response.show_tooltip_text(egui::RichText::new(tip).monospace());
+}
+
 /// Draw a WOOF model field at full intensity, independent of map overlay opacity.
 pub fn draw_meso_colorbar_strip(
     ui: &mut egui::Ui,
@@ -203,59 +278,46 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     };
     let painter = ui.painter();
 
-    draw_beveled_rect(painter, rect, BG_PANEL);
-    let inner = rect.shrink2(vec2(5.0, 3.0));
+    paint_glass(painter, rect);
+    let inner = rect.shrink2(vec2(7.0, 0.0));
 
-    // Stack meso units inside the badge so long units leave both ramp ends readable.
+    // Stack the unit under the code to keep both ramp ends readable in small panes.
     let meso = matches!(strip, Strip::Meso(_));
-    let code_size = if meso && h < 32.0 { 9.0 } else { 10.5 };
+    let code_size = if h < 32.0 { 9.0 } else { 10.5 };
     let badge = painter.layout_no_wrap(code.into(), FontId::monospace(code_size), ACCENT_CYAN);
-    let mut suffix = (!unit.is_empty() && (meso || inner.width() >= 190.0))
-        .then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.5), TEXT_PRIMARY));
-    let stacked = if meso { suffix.take() } else { None };
-    let unit_width = stacked.as_ref().map_or(0.0, |s| s.size().x);
-    let badge_w = (badge.size().x.max(unit_width) + 8.0).max(34.0);
-    let badge_rect = Rect::from_min_size(inner.min, vec2(badge_w, inner.height()));
-    draw_beveled_rect(painter, badge_rect, BG_SURFACE);
-    let mut badge_pos = badge_rect.center() - badge.size() * 0.5;
-    if let Some(units) = stacked {
-        badge_pos.y -= units.size().y * 0.5;
-        let pos = pos2(
-            badge_rect.center().x - unit_width * 0.5,
-            badge_pos.y + badge.size().y,
+    let units = (!unit.is_empty())
+        .then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.0), TEXT_PRIMARY));
+    let badge_w = badge
+        .size()
+        .x
+        .max(units.as_ref().map_or(0.0, |u| u.size().x + 10.0))
+        .max(30.0);
+    let center = pos2(inner.left() + badge_w * 0.5, rect.center().y);
+    let mut badge_pos = center - badge.size() * 0.5;
+    if let Some(units) = units {
+        badge_pos.y -= (units.size().y + 2.0) * 0.5;
+        paint_unit(
+            painter,
+            center + vec2(0.0, badge.size().y * 0.5 + 1.0),
+            units,
         );
-        painter.galley(pos, units, TEXT_PRIMARY);
     }
     painter.galley(badge_pos, badge, ACCENT_CYAN);
-    let unit_w = suffix.as_ref().map_or(0.0, |text| text.size().x + 5.0);
-    let ramp_left = badge_rect.right() + 6.0;
-    let ramp_right = (inner.right() - unit_w).max(ramp_left + 20.0);
 
-    // Leave one line below the ticks even at the minimum strip height.
+    let bar_height = (h - 20.0).clamp(8.0, 10.0);
+    let top = rect.center().y - (bar_height + 14.0) * 0.5;
     let bar_rect = Rect::from_min_max(
-        pos2(ramp_left, inner.top() + 1.0),
-        pos2(ramp_right, inner.bottom() - 15.0),
-    );
+        pos2(inner.left() + badge_w + 8.0, top),
+        pos2(inner.right(), top + bar_height),
+    )
+    .round_to_pixels(painter.pixels_per_point());
     let px = 1.0 / painter.pixels_per_point();
-    draw_beveled_rect(painter, bar_rect.expand(px), BG_SURFACE);
 
-    // Draw smooth 256-step ramp segments
     let ramp = match strip {
         Strip::Radar(product, arwen) => display_ramp_256_with_palette(product, arwen),
         Strip::Meso(field) => meso_ramp(field),
     };
-    let step_w = bar_rect.width() / 256.0;
-    for (i, c) in ramp.iter().enumerate() {
-        let x0 = bar_rect.left() + (i as f32) * step_w;
-        // Slight overlap avoids HiDPI subpixel seams while clamping cleanly to bar_rect.right().
-        let x1 = (x0 + step_w + 0.6).min(bar_rect.right());
-        let seg = Rect::from_min_max(pos2(x0, bar_rect.top()), pos2(x1, bar_rect.bottom()));
-        painter.rect_filled(
-            seg,
-            0.0,
-            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-        );
-    }
+    paint_ramp(painter, bar_rect, &ramp, false);
 
     let span = (hi - lo).max(1e-6);
     if let Some(last) = ticks.last() {
@@ -263,7 +325,7 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
         let tick_stroke = Stroke::new(px, TEXT_PRIMARY);
         // Reserve the last label first so narrow panes retain both ends of the scale.
         let label = |tick: &TickSpec| {
-            painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_PRIMARY)
+            painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_SECONDARY)
         };
         let last_left = bar_rect.right() - label(last).size().x;
         let mut next_left = bar_rect.left();
@@ -283,16 +345,9 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             if left < next_left || (i + 1 < ticks.len() && left + width + 3.0 > last_left) {
                 continue;
             }
-            painter.galley(pos2(left, bar_rect.bottom() + 3.0), galley, TEXT_PRIMARY);
+            painter.galley(pos2(left, bar_rect.bottom() + 3.0), galley, TEXT_SECONDARY);
             next_left = left + width + 3.0;
         }
-    }
-
-    // Unit label on the right
-    if let Some(suffix) = suffix {
-        let size = suffix.size();
-        let pos = pos2(inner.right() - size.x, bar_rect.center().y - size.y * 0.5);
-        painter.galley(pos, suffix, TEXT_PRIMARY);
     }
 
     // Interactive hover cursor marker + tooltip readout
@@ -305,15 +360,16 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
         if bar_rect.contains(hover_pos) {
             let t = ((hover_pos.x - bar_rect.left()) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
             let val = lo + t * span;
-            painter.line_segment(
+            let x = painter.round_to_pixel_center(hover_pos.x);
+            paint_cursor(
+                painter,
+                &response,
                 [
-                    pos2(hover_pos.x, bar_rect.top() - 1.0),
-                    pos2(hover_pos.x, bar_rect.bottom() + 1.0),
+                    pos2(x, bar_rect.top() - 1.0),
+                    pos2(x, bar_rect.bottom() + 1.0),
                 ],
-                Stroke::new(1.5, TEXT_PRIMARY),
+                format!("{name} ({code})  {}", format_value(val)),
             );
-            let tip = format!("{name} ({code}): {}", format_value(val));
-            response.on_hover_text(tip);
         } else if let Strip::Meso(field) = strip {
             response.on_hover_text(format!("{}  [{lo} .. {hi}]\n{name}", meso_heading(field)));
         } else {
@@ -338,10 +394,9 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     }
 
     let painter = ui.painter();
-    draw_beveled_rect(painter, rect, BG_PANEL);
+    paint_glass(painter, rect);
     let inner = rect.shrink2(vec2(5.0, 6.0));
     let badge_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 16.0));
-    draw_beveled_rect(painter, badge_rect, BG_SURFACE);
     painter.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
@@ -354,29 +409,15 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     let footer_h = if unit.is_empty() { 0.0 } else { 18.0 };
     let bar_top = badge_rect.bottom() + 6.0;
     let bar_bottom = inner.bottom() - footer_h;
-    let bar_w = 12.0_f32.min(inner.width() * 0.34);
-    let bar_rect = Rect::from_min_max(
+    let bar_rect = Rect::from_min_size(
         pos2(inner.left() + 1.0, bar_top),
-        pos2(inner.left() + 1.0 + bar_w, bar_bottom),
-    );
+        vec2(10.0, bar_bottom - bar_top),
+    )
+    .round_to_pixels(painter.pixels_per_point());
 
     let px = 1.0 / painter.pixels_per_point();
-    draw_beveled_rect(painter, bar_rect.expand(px), BG_SURFACE);
-
-    // Paint 256 vertical ramp steps (index 255 at top, index 0 at bottom)
     let ramp = display_ramp_256_with_palette(product, false);
-    let step_h = bar_rect.height() / 256.0;
-    for (i, c) in ramp.iter().enumerate() {
-        let inv = 255 - i;
-        let y0 = bar_rect.top() + (inv as f32) * step_h;
-        let y1 = (y0 + step_h + 0.6).min(bar_rect.bottom());
-        let seg = Rect::from_min_max(pos2(bar_rect.left(), y0), pos2(bar_rect.right(), y1));
-        painter.rect_filled(
-            seg,
-            0.0,
-            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-        );
-    }
+    paint_ramp(painter, bar_rect, &ramp, true);
 
     // Reserve space for the bottom label when adjacent ticks are less than a line apart.
     let (lo, hi) = colorbar_range_with_palette(product, false);
@@ -389,25 +430,20 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
         let y = painter.round_to_pixel_center(bar_rect.bottom() - t * bar_rect.height());
         painter.hline(bar_rect.right()..=bar_rect.right() + 4.0, y, tick_stroke);
 
-        let label = painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_PRIMARY);
+        let label = painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_SECONDARY);
         let height = label.size().y;
         let bottom_top = bar_rect.bottom() - height;
         let top = (y - height * 0.5).clamp(bar_rect.top(), bottom_top);
         if top < next_top || (i > 0 && top + height + 1.0 > bottom_top) {
             continue;
         }
-        painter.galley(pos2(bar_rect.right() + 6.0, top), label, TEXT_PRIMARY);
+        painter.galley(pos2(bar_rect.right() + 6.0, top), label, TEXT_SECONDARY);
         next_top = top + height + 1.0;
     }
 
     if !unit.is_empty() {
-        painter.text(
-            pos2(inner.center().x, inner.bottom()),
-            Align2::CENTER_BOTTOM,
-            unit,
-            FontId::monospace(9.5),
-            TEXT_PRIMARY,
-        );
+        let units = painter.layout_no_wrap(unit.into(), FontId::monospace(9.0), TEXT_PRIMARY);
+        paint_unit(painter, inner.center_bottom() - vec2(0.0, 6.5), units);
     }
 
     if let Some(hover_pos) = response.hover_pos()
@@ -415,23 +451,66 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     {
         let t = ((bar_rect.bottom() - hover_pos.y) / bar_rect.height().max(1.0)).clamp(0.0, 1.0);
         let val = lo + t * span;
-        painter.hline(
-            bar_rect.left() - 1.0..=bar_rect.right() + 1.0,
-            hover_pos.y,
-            Stroke::new(1.5, TEXT_PRIMARY),
+        let y = painter.round_to_pixel_center(hover_pos.y);
+        paint_cursor(
+            painter,
+            &response,
+            [
+                pos2(bar_rect.left() - 1.0, y),
+                pos2(bar_rect.right() + 1.0, y),
+            ],
+            format!(
+                "{} ({})  {}",
+                product.display_name(),
+                product.short_code(),
+                format_product_value(product, val),
+            ),
         );
-        response.on_hover_text(format!(
-            "{} ({}): {}",
-            product.display_name(),
-            product.short_code(),
-            format_product_value(product, val),
-        ));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slim_ramps_preserve_all_palette_samples_and_scale_direction() {
+        let ctx = egui::Context::default();
+        let product = Product::Reflectivity;
+        for (vertical, height, thickness) in
+            [(false, 28.0, 8.0), (false, 34.0, 10.0), (true, 140.0, 10.0)]
+        {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                if vertical {
+                    draw_colorbar_vertical(ui, product, 54.0, height);
+                } else {
+                    draw_colorbar_strip(ui, product, true, 240.0, height);
+                }
+            });
+            let mesh = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .expect("continuous ramp");
+            assert!(mesh.is_valid());
+            let bounds = mesh.calc_bounds();
+            assert_eq!(bounds.width().min(bounds.height()), thickness);
+            let ramp = display_ramp_256_with_palette(product, !vertical);
+            assert_eq!(mesh.vertices.len(), 2 * ramp.len());
+            let mut previous = f32::NEG_INFINITY;
+            for (edge, [r, g, b, a]) in mesh.vertices.chunks_exact(2).zip(ramp) {
+                let color = Color32::from_rgba_unmultiplied(r, g, b, a);
+                assert!(edge.iter().all(|v| v.color == color));
+                let pos = edge[0].pos;
+                let current = if vertical { -pos.y } else { pos.x };
+                assert!(current > previous);
+                previous = current;
+            }
+        }
+    }
 
     #[test]
     fn compact_radar_legends_keep_end_labels_and_all_tick_marks() {
