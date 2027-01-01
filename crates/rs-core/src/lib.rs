@@ -4,6 +4,7 @@
 pub mod colortable;
 pub mod frame;
 pub mod geo;
+pub mod meso;
 pub mod product;
 pub mod vol3d;
 
@@ -16,10 +17,14 @@ pub use geo::{
     MercatorCamera, ViewportBounds, beam_height_m_43, destination_lat_lon, haversine_bearing_km,
     lat_lon_to_merc_norm, merc_norm_to_lat_lon,
 };
+pub use meso::{
+    MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset, SoundingLevel, SoundingProfile,
+    sample_meso_color, spc_lut_256,
+};
 pub use product::Product;
 pub use vol3d::{
-    ArwenPhysicsSuite, ArwenRunConfig, ArwenSimBackend, ArwenStatus, ArwenTileConfig,
-    ArwenTileMode, ArwenTileStore, ArwenTileWriteMode, Camera3D, CrossSectionLine,
-    CrossSectionParams, MpingCategory, MpingReport, RotationTrackPoint, VOL3D_HEIGHT_KM,
-    VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
+    ArwenBootstrapStatus, ArwenInitSource, ArwenLaunchMode, ArwenPhysicsSuite, ArwenRunConfig,
+    ArwenSimBackend, ArwenStatus, ArwenTileConfig, ArwenTileMode, ArwenTileStore,
+    ArwenTileWriteMode, Camera3D, CrossSectionLine, CrossSectionParams, MpingCategory, MpingReport,
+    RotationTrackPoint, VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
 };

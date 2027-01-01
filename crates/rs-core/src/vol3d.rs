@@ -248,100 +248,228 @@ impl Default for ArwenTileConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum ArwenPhysicsSuite {
     #[default]
+    Nssl2Mom,
     Thompson,
     Morrison2Mom,
-    Nssl2Mom,
     Wsm6,
 }
 
 impl ArwenPhysicsSuite {
     pub const ALL: &'static [Self] = &[
+        Self::Nssl2Mom,
         Self::Thompson,
         Self::Morrison2Mom,
-        Self::Nssl2Mom,
         Self::Wsm6,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Thompson => "Thompson (mp=8 · HRRR default)",
+            Self::Nssl2Mom => "NSSL 2-Moment Hail (mp=18 · Default)",
+            Self::Thompson => "Thompson (mp=8 · HRRR)",
             Self::Morrison2Mom => "Morrison 2-Moment (mp=10)",
-            Self::Nssl2Mom => "NSSL 2-Moment Hail (mp=18)",
             Self::Wsm6 => "WSM6 (mp=6)",
         }
     }
 
     pub const fn mp_physics_id(self) -> u8 {
         match self {
+            Self::Nssl2Mom => 18,
             Self::Thompson => 8,
             Self::Morrison2Mom => 10,
-            Self::Nssl2Mom => 18,
             Self::Wsm6 => 6,
+        }
+    }
+
+    /// Exact ArWen `physics_registry_v2.json` profile identifier.
+    pub const fn profile_id(self) -> &'static str {
+        match self {
+            Self::Nssl2Mom => "nssl2-mp18-ysu-mm5-noah-kf-rte-rrtmgp-validation-candidate-v1",
+            Self::Thompson => "thompson-mp8-ysu-mm5-noah-rrtmg-legacy-v1",
+            Self::Morrison2Mom => "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
+            Self::Wsm6 => "wsm6-ysu-mm5-noah-no-radiation-v1",
         }
     }
 }
 
-/// Active ArWen simulation engine backend.
+/// Initialization / reanalysis atmospheric data source supported by ArWen (`gpuwm fetch --source`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+pub enum ArwenInitSource {
+    #[default]
+    Hrrr,
+    Gfs,
+    Era5,
+    Rap,
+    Rrfs,
+}
+
+impl ArwenInitSource {
+    pub const ALL: &'static [Self] = &[Self::Hrrr, Self::Gfs, Self::Era5, Self::Rap, Self::Rrfs];
+
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Hrrr => "hrrr",
+            Self::Gfs => "gfs",
+            Self::Era5 => "era5",
+            Self::Rap => "rap",
+            Self::Rrfs => "rrfs",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hrrr => "HRRR (3 km CONUS · Hourly)",
+            Self::Gfs => "GFS (0.25° Global)",
+            Self::Era5 => "ERA5 Reanalysis (Global Archive)",
+            Self::Rap => "RAP (13 km North America)",
+            Self::Rrfs => "RRFS (3 km CONUS)",
+        }
+    }
+}
+
+/// First-class real ArWen operational launch mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+pub enum ArwenLaunchMode {
+    /// Live real-time HRRR -> 1 km NSSL2 forecast & live mesoanalysis.
+    #[default]
+    Hrrr1kmLive,
+    /// Historical reanalysis launch from archived HRRR / GFS / ERA5 cycle for arbitrary duration.
+    ReanalysisHistorical,
+    /// Live WoFS-RDA cycling GPU LETKF radar data assimilation (NEXRAD + HRRR 1 km).
+    WofsRdaRadarDa,
+    /// Watch an existing ArWen / WRF `wrfout_d0*` directory live.
+    WatchWrfoutDir,
+}
+
+impl ArwenLaunchMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hrrr1kmLive => "Live HRRR 1 km + NSSL2",
+            Self::ReanalysisHistorical => "Historical Reanalysis",
+            Self::WofsRdaRadarDa => "WoFS-RDA Radar DA",
+            Self::WatchWrfoutDir => "Watch wrfout Dir",
+        }
+    }
+}
+
+/// Active ArWen simulation engine backend (retained for engine/bridge compatibility).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum ArwenSimBackend {
-    /// Zero-install built-in real-time 3D convective storm physics + radar forward simulator.
-    #[default]
+    /// Legacy zero-install fallback (superseded by real ArWen HRRR / WoFS-RDA).
     BuiltInLiveStormSim,
-    /// External ArWen (`gpuwm`) CUDA WRF-ARW model supervised live on Windows or Linux.
+    /// Real ArWen (`gpuwm`) CUDA WRF-ARW / HRRR / WoFS-RDA supervised live on Windows or Linux.
+    #[default]
     ExternalArwenGpuwm,
     /// Watch an existing ArWen `wrfout_d0*` output directory live as forecast steps land.
     WatchWrfinOutDir,
 }
 
-/// Full configuration for running a live ArWen weather simulation + radar forward operator.
+/// Full configuration for running real ArWen (HRRR 1 km Live, Reanalysis, WoFS-RDA Radar DA)
+/// + real-time mesoanalysis + 14-tilt radar forward simulation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArwenRunConfig {
+    pub launch_mode: ArwenLaunchMode,
+    pub init_source: ArwenInitSource,
     pub backend: ArwenSimBackend,
     pub site_id: String,
     pub center_lat: f64,
     pub center_lon: f64,
+    /// Cycle UTC for historical reanalysis (`YYYY-MM-DD HH:00Z`) or `"latest"` for live HRRR.
+    pub reanalysis_cycle_utc: String,
+    /// Forecast horizon in hours (`0.5..=48.0`, configurable to however long the user wants).
+    pub duration_hours: f32,
     /// Horizontal grid spacing in meters (`3000`, `1000`, `500`).
     pub dx_m: u32,
     pub domain_nx: u32,
     pub domain_ny: u32,
     pub physics: ArwenPhysicsSuite,
     pub tiles: ArwenTileConfig,
-    /// Scenario preset for built-in live convective storm simulator (`0=Classic EF5 Supercell`, `1=Splitting Supercell Pair`, `2=Derecho Bow Echo`).
+    /// Legacy scenario index (unused in real HRRR/Reanalysis/WoFS-RDA modes).
     pub scenario_idx: usize,
-    /// Simulated minutes elapsed per generated radar volume scan (`1.0..=5.0`).
+    /// History output interval in simulated minutes (`1.0..=60.0`).
     pub scan_interval_min: f32,
-    /// Real-time wall-clock seconds between emitted scans (`0.2..=5.0`).
+    /// Polling/cadence seconds for directory/stream updates (`0.2..=5.0`).
     pub wall_cadence_sec: f32,
-    /// Write generated radar frames to disk as `.vrio` / CfRadial-compatible files as the simulation runs.
+    /// Write simulated radar volumes to disk as CfRadial `.nc` / `.vrio` as scans arrive.
     pub export_radar_files: bool,
     pub export_dir: String,
-    /// Optional path to `gpuwm` / `python` executable or existing ArWen run directory.
+    /// Optional path to `gpuwm` / `python` executable or watched `wrfout` directory.
     pub arwen_python_or_dir: String,
+    /// Optional custom `WPS_GEOG` static geography tree path.
+    pub geog_root: String,
+    /// WoFS-RDA ensemble size (`4..=36`, default `10`).
+    pub rda_members: u32,
+    /// WoFS-RDA free forecast legs after analysis (`1..=12`, default `6`).
+    pub rda_free_legs: u32,
+    /// WoFS-RDA free-forecast leg duration in seconds (default `900` = 15 min).
+    pub rda_leg_seconds: u32,
+    /// WoFS-RDA auto-discover overlapping NEXRAD sites (`--discover-sites`).
+    pub rda_multi_radar: bool,
+    /// WoFS-RDA radial velocity dealiasing (`--dealias`).
+    pub rda_dealias: bool,
 }
 
 impl Default for ArwenRunConfig {
     fn default() -> Self {
         Self {
-            backend: ArwenSimBackend::BuiltInLiveStormSim,
+            launch_mode: ArwenLaunchMode::Hrrr1kmLive,
+            init_source: ArwenInitSource::Hrrr,
+            backend: ArwenSimBackend::ExternalArwenGpuwm,
             site_id: "KTLX".to_owned(),
             center_lat: 35.3331,
             center_lon: -97.2778,
+            reanalysis_cycle_utc: "latest".to_owned(),
+            duration_hours: 3.0,
             dx_m: 1000,
-            domain_nx: 320,
-            domain_ny: 320,
-            physics: ArwenPhysicsSuite::Thompson,
+            domain_nx: 240,
+            domain_ny: 240,
+            physics: ArwenPhysicsSuite::Nssl2Mom,
             tiles: ArwenTileConfig::default(),
             scenario_idx: 0,
-            scan_interval_min: 2.0,
-            wall_cadence_sec: 0.45,
+            scan_interval_min: 5.0,
+            wall_cadence_sec: 0.5,
             export_radar_files: false,
             export_dir: String::new(),
             arwen_python_or_dir: String::new(),
+            geog_root: String::new(),
+            rda_members: 10,
+            rda_free_legs: 6,
+            rda_leg_seconds: 900,
+            rda_multi_radar: true,
+            rda_dealias: true,
         }
     }
 }
 
-/// Live runtime status of the ArWen weather model / radar simulator.
+/// First-time ArWen installation & runtime health telemetry (`gpuwm doctor` + `WPS_GEOG`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArwenBootstrapStatus {
+    pub probed: bool,
+    pub python_ok: bool,
+    pub python_info: String,
+    pub gpuwm_ok: bool,
+    pub gpuwm_info: String,
+    pub cupy_ok: bool,
+    pub cuda_major: u32,
+    pub bridges_ok: bool,
+    pub tables_ok: bool,
+    pub geog_ok: bool,
+    pub geog_path: String,
+    pub recommended_pip_cmd: String,
+    pub installing: bool,
+    pub install_stage: String,
+    pub install_progress: f32,
+    pub install_log: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+impl ArwenBootstrapStatus {
+    /// True when ArWen has everything needed to launch real HRRR/Reanalysis/WoFS-RDA forecasts immediately.
+    pub fn ready_for_real_runs(&self) -> bool {
+        self.gpuwm_ok && self.cupy_ok && self.bridges_ok && self.tables_ok && self.geog_ok
+    }
+}
+
+/// Live runtime status of the ArWen real-time weather model, WoFS-RDA & mesoanalysis engine.
 #[derive(Clone, Debug, Default)]
 pub struct ArwenStatus {
     pub running: bool,
@@ -352,5 +480,10 @@ pub struct ArwenStatus {
     pub sim_lead_minutes: f32,
     pub frames_generated: usize,
     pub files_exported: usize,
+    pub stage: String,
+    pub rda_cycle: u32,
+    pub rda_members_done: u32,
+    pub meso_ready: bool,
     pub last_message: String,
+    pub bootstrap: ArwenBootstrapStatus,
 }
