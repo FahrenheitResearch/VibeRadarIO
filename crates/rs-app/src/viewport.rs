@@ -9,7 +9,8 @@ use egui::{
     UiBuilder, Vec2, pos2, vec2,
 };
 use rs_core::{
-    CompactFrame, DetectionMarker, MercatorCamera, Product, ViewportBounds,
+    CompactFrame, CrossSectionLine, DetectionMarker, MercatorCamera, MpingReport, Product,
+    RotationTrackPoint, ViewportBounds,
 };
 use rs_map::{
     BasemapStyle, TileKey, TileManager, VectorTileManager, WeatherAlert, hit_test_alerts,
@@ -17,9 +18,10 @@ use rs_map::{
 
 use crate::colorbar::draw_colorbar_strip;
 use crate::overlays::{
-    draw_cities, draw_crosshair, draw_cursor_inspector, draw_detections, draw_nws_warnings,
-    draw_radar_sites, draw_range_rings, draw_ruler, draw_us_states, draw_vector_basemap_overlay,
-    draw_vector_basemap_underlay, merc_to_screen, rect_bounds,
+    draw_cities, draw_crosshair, draw_cursor_inspector, draw_detections, draw_mping_reports,
+    draw_nws_warnings, draw_radar_sites, draw_range_rings, draw_rhi_baseline, draw_rotation_tracks,
+    draw_ruler, draw_us_states, draw_vector_basemap_overlay, draw_vector_basemap_underlay,
+    merc_to_screen, rect_bounds,
 };
 use crate::state::{PaneLayout, UiCommand, UiState};
 use crate::theme::{
@@ -53,6 +55,8 @@ pub struct PaneRenderInput<'a> {
     pub vector_tile_manager: &'a VectorTileManager,
     pub alerts: &'a [WeatherAlert],
     pub detections: &'a [DetectionMarker],
+    pub rotation_tracks: &'a [RotationTrackPoint],
+    pub mping_reports: &'a [MpingReport],
     pub current_frame: Option<&'a CompactFrame>,
     pub site_lat_lon: (f64, f64),
 }
@@ -336,6 +340,40 @@ pub fn draw_multi_pane_viewport(
             }
         }
 
+        if state.rhi_drawing {
+            let released = resp.drag_stopped_by(PointerButton::Primary);
+            if resp.dragged_by(PointerButton::Primary) || released {
+                state.active_pane = pane_idx;
+                state.rhi_open = true;
+                let project = |pos: Pos2| {
+                    let offset = pane_rect.clamp(pos) - pane_rect.min;
+                    state
+                        .camera
+                        .screen_to_lat_lon(offset.x.into(), offset.y.into(), w, h)
+                };
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    let (end_lat, end_lon) = project(pos);
+                    if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+                        let (start_lat, start_lon) = project(origin);
+                        state.rhi_line = Some(CrossSectionLine {
+                            start_lat,
+                            start_lon,
+                            end_lat,
+                            end_lon,
+                        });
+                    } else if let Some(line) = &mut state.rhi_line {
+                        line.end_lat = end_lat;
+                        line.end_lon = end_lon;
+                    }
+                }
+                if released {
+                    state.rhi_drawing = false;
+                }
+            }
+            pane_responses.push(resp);
+            continue;
+        }
+
         // Left-drag: pan camera smoothly, or drag ruler endpoints when ruler tool is active
         if resp.drag_started_by(PointerButton::Primary) {
             state.active_pane = pane_idx;
@@ -510,6 +548,16 @@ pub fn draw_multi_pane_viewport(
             draw_cities(&pane_painter, pane_rect, &state.camera);
         }
 
+        if state.overlays.show_rotation_tracks {
+            draw_rotation_tracks(
+                &pane_painter,
+                pane_rect,
+                &state.camera,
+                input.rotation_tracks,
+                state.current_frame_idx,
+            );
+        }
+
         // 7. Storm signature detection markers (TDS / MESO / HAIL 65+)
         if state.overlays.show_detections {
             draw_detections(&pane_painter, pane_rect, &state.camera, input.detections);
@@ -528,6 +576,15 @@ pub fn draw_multi_pane_viewport(
             None
         };
 
+        if state.overlays.show_mping {
+            draw_mping_reports(&pane_painter, resp, &state.camera, input.mping_reports);
+        }
+        if state.rhi_open
+            && let Some(line) = state.rhi_line
+        {
+            draw_rhi_baseline(&pane_painter, pane_rect, &state.camera, line);
+        }
+
         // 9. Great-circle distance & bearing ruler
         if state.ruler.start.is_some() {
             draw_ruler(&pane_painter, pane_rect, &state.camera, &state.ruler);
@@ -540,13 +597,13 @@ pub fn draw_multi_pane_viewport(
 
         // Contextual pointer cursor feedback
         if resp.dragged_by(PointerButton::Primary) {
-            ctx.set_cursor_icon(if state.ruler.active {
+            ctx.set_cursor_icon(if state.ruler.active || state.rhi_drawing {
                 CursorIcon::Crosshair
             } else {
                 CursorIcon::Grabbing
             });
         } else if resp.hovered() {
-            if state.ruler.active {
+            if state.ruler.active || state.rhi_drawing {
                 ctx.set_cursor_icon(CursorIcon::Crosshair);
             } else if hovered_site_id.is_some() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
@@ -554,7 +611,7 @@ pub fn draw_multi_pane_viewport(
         }
 
         // Single primary click on canvas (site switch, ruler point placement, or NWS alert selection)
-        if resp.clicked_by(PointerButton::Primary) && !resp.double_clicked() {
+        if !state.rhi_drawing && resp.clicked_by(PointerButton::Primary) && !resp.double_clicked() {
             state.active_pane = pane_idx;
             if let Some(pos) = resp.interact_pointer_pos() {
                 let w = f64::from(pane_rect.width().max(1.0));
@@ -655,7 +712,7 @@ pub(crate) fn radar_destination_rect(
 }
 
 /// Top-left floating obsidian HUD capsule inside each pane:
-/// Product short-code selector (`REF`, `VEL`, `SRV`, `CC`, `ZDR`, `PHI`, `SW`, `AZS`) + Tilt (`0.5°`).
+/// Product selector with tilt or volume metadata.
 fn draw_pane_header_pill(
     ui: &mut egui::Ui,
     pane_rect: Rect,
@@ -679,8 +736,8 @@ fn draw_pane_header_pill(
     let current_product = state.pane_products[slot];
     let tilt_deg = pane_data.sweep_tilt_deg.unwrap_or(state.target_tilt_deg);
 
-    // Inline 8-product pills when the pane is wide enough (Single / wide Dual); dropdown when compact (Quad)
-    let use_inline_pills = pane_rect.width() >= 540.0;
+    // Inline 12-product pills when the pane is wide enough (Single / wide Dual); dropdown when compact (Quad)
+    let use_inline_pills = pane_rect.width() >= 670.0;
 
     let border_col = if is_active {
         Color32::from_rgba_unmultiplied(ACCENT_CYAN.r(), ACCENT_CYAN.g(), ACCENT_CYAN.b(), 165)
@@ -770,10 +827,14 @@ fn draw_pane_header_pill(
 
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("{tilt_deg:.1}°"))
-                                .font(FontId::monospace(10.5))
-                                .strong()
-                                .color(TEXT_PRIMARY),
+                            RichText::new(if current_product.is_multi_tilt_derived() {
+                                "All tilts".to_owned()
+                            } else {
+                                format!("{tilt_deg:.1}°")
+                            })
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(TEXT_PRIMARY),
                         );
 
                         if let Some(nyq) = pane_data.sweep_nyquist_mps

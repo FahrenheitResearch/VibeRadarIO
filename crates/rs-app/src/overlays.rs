@@ -10,9 +10,9 @@ use egui::{
 };
 use rs_core::colortable::sample_stops;
 use rs_core::{
-    CursorProbe, DetectionKind, DetectionMarker, GateSample, MercatorCamera, Product,
-    ViewportBounds, destination_lat_lon, haversine_bearing_km, lat_lon_to_merc_norm,
-    merc_norm_to_lat_lon, range_folded_color,
+    CrossSectionLine, CursorProbe, DetectionKind, DetectionMarker, GateSample, MercatorCamera,
+    MpingCategory, MpingReport, Product, RotationTrackPoint, ViewportBounds, destination_lat_lon,
+    haversine_bearing_km, lat_lon_to_merc_norm, merc_norm_to_lat_lon, range_folded_color,
 };
 use rs_ingest::{SiteNetwork, all_radar_sites};
 use rs_map::{
@@ -1273,8 +1273,158 @@ pub fn draw_detections(
     }
 }
 
-/// Draw the interactive great-circle distance & bearing ruler with dashed cyan line
-/// and a floating midpoint readout pill (`km / mi / nm + bearing°`).
+/// Match peaks across successive scans, never connecting separate cells within one scan.
+pub fn draw_rotation_tracks(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &MercatorCamera,
+    tracks: &[RotationTrackPoint],
+    frame_index: usize,
+) {
+    let bounds = rect_bounds(rect, camera);
+    // The ring is chronological. Never reveal future rotation during replay.
+    let end = tracks.partition_point(|p| p.frame_index <= frame_index);
+    let recent = tracks[..end]
+        .chunk_by(|a, b| a.frame_index == b.frame_index)
+        .rev()
+        .take(12);
+    let mut newer: &[RotationTrackPoint] = &[];
+    for (age, scan) in recent.enumerate() {
+        let fade = 1.0 - age as f32 / 14.0;
+        for point in scan {
+            let pos = lat_lon_to_pos(rect, &bounds, point.lat, point.lon);
+            if !rect.expand(18.0).contains(pos) {
+                continue;
+            }
+            let color = if point.shear_1e3 >= 12.0 {
+                Color32::from_rgb(255, 64, 198)
+            } else {
+                Color32::from_rgb(255, 178, 53)
+            };
+            let radius = (point.shear_1e3 * 0.32).clamp(3.0, 6.0);
+            painter.circle_filled(pos, radius * 1.7, color.gamma_multiply(0.08 * fade));
+            painter.circle_filled(pos, radius, color.gamma_multiply(0.18 * fade));
+
+            let lon_scale = point.lat.to_radians().cos();
+            let nearest = newer
+                .iter()
+                .map(|p| {
+                    let dx = (p.lon - point.lon) * lon_scale;
+                    let dy = p.lat - point.lat;
+                    (dx * dx + dy * dy, p)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            // Avoid drawing spurious long tracks between unrelated storms.
+            if let Some((distance_sq, p)) = nearest
+                && distance_sq < (18.0_f64 / 111.0).powi(2)
+            {
+                let start = lat_lon_to_pos(rect, &bounds, p.lat, p.lon);
+                painter.line_segment(
+                    [start, pos],
+                    Stroke::new(1.5, color.gamma_multiply(0.72 * fade)),
+                );
+            }
+            painter.circle_filled(pos, 1.6, color.gamma_multiply(fade));
+        }
+        newer = scan;
+    }
+}
+
+pub fn draw_mping_reports(
+    painter: &egui::Painter,
+    response: &egui::Response,
+    camera: &MercatorCamera,
+    reports: &[MpingReport],
+) {
+    let rect = response.rect;
+    let bounds = rect_bounds(rect, camera);
+    let mut hovered = None;
+    for report in reports {
+        let pos = lat_lon_to_pos(rect, &bounds, report.lat, report.lon);
+        if !rect.expand(10.0).contains(pos) {
+            continue;
+        }
+        let (letter, color) = match report.category {
+            MpingCategory::Tornado => ("T", Color32::from_rgb(255, 78, 88)),
+            MpingCategory::Hail => ("H", ACCENT_CYAN),
+            MpingCategory::WindDamage => ("W", Color32::YELLOW),
+            MpingCategory::Flooding => ("F", Color32::from_rgb(58, 230, 138)),
+            MpingCategory::WinterPrecip => ("S", Color32::LIGHT_BLUE),
+            MpingCategory::Other => ("•", Color32::WHITE),
+        };
+        let hit = response
+            .hover_pos()
+            .is_some_and(|p| pos.distance_sq(p) <= 100.0);
+        if hit {
+            hovered = Some(report);
+        }
+        painter.circle(
+            pos,
+            if hit { 10.0 } else { 8.0 },
+            BG_CANVAS,
+            Stroke::new(1.5, color),
+        );
+        painter.text(
+            pos,
+            Align2::CENTER_CENTER,
+            letter,
+            FontId::monospace(12.0),
+            color,
+        );
+    }
+    if let Some(report) = hovered {
+        let time = report
+            .time_utc
+            .map(|t| t.format(" · %Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_default();
+        response
+            .clone()
+            .on_hover_text(format!("mPING{time}\n{}", report.description));
+    }
+}
+
+pub fn draw_rhi_baseline(
+    painter: &egui::Painter,
+    rect: Rect,
+    camera: &MercatorCamera,
+    line: CrossSectionLine,
+) {
+    let bounds = rect_bounds(rect, camera);
+    let a = lat_lon_to_pos(rect, &bounds, line.start_lat, line.start_lon);
+    let b = lat_lon_to_pos(rect, &bounds, line.end_lat, line.end_lon);
+    let amber = Color32::from_rgb(255, 190, 62);
+    // Limit dash generation to the visible area even when zooming far into a long section.
+    let delta = b - a;
+    let length = delta.length();
+    if length > 0.5 {
+        let dir = delta / length;
+        let center = (rect.center() - a).dot(dir);
+        let span = rect.size().length() * 0.5;
+        let start = a + dir * (center - span).clamp(0.0, length);
+        let end = a + dir * (center + span).clamp(0.0, length);
+        painter.line_segment([start, end], Stroke::new(4.0, BG_CANVAS));
+        draw_dashed_line(
+            painter,
+            start,
+            end,
+            10.0,
+            6.0,
+            Stroke::new(2.2, ACCENT_CYAN),
+        );
+    }
+    for (pos, letter, color) in [(a, "A", ACCENT_CYAN), (b, "B", amber)] {
+        painter.circle(pos, 10.0, color, Stroke::new(1.5, BG_CANVAS));
+        painter.text(
+            pos,
+            Align2::CENTER_CENTER,
+            letter,
+            FontId::monospace(13.0),
+            BG_CANVAS,
+        );
+    }
+}
+
+/// Draw the great-circle ruler with a midpoint distance and bearing readout.
 pub fn draw_ruler(
     painter: &egui::Painter,
     rect: Rect,
@@ -1787,6 +1937,50 @@ fn point_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2, orient: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storm_overlays_show_mping_categories_and_exclude_future_rotation() {
+        use MpingCategory::{Flooding, Hail, Tornado, WindDamage};
+
+        let camera = MercatorCamera::default();
+        let reports = [Tornado, Hail, WindDamage, Flooding].map(|category| MpingReport {
+            category,
+            id: format!("{category:?}"),
+            lat: camera.center_lat,
+            lon: camera.center_lon,
+            description: format!("{category:?}"),
+            time_utc: None,
+        });
+        let points = [1, 2, 3].map(|frame_index| RotationTrackPoint {
+            lat: camera.center_lat,
+            lon: camera.center_lon + frame_index as f64 * 0.01,
+            shear_1e3: 14.0,
+            ref_dbz: 45.0,
+            frame_index,
+        });
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (rect, response) = ui.allocate_exact_size(vec2(600.0, 400.0), egui::Sense::hover());
+            draw_rotation_tracks(ui.painter(), rect, &camera, &points, 2);
+            draw_mping_reports(ui.painter(), &response, &camera, &reports);
+        });
+        let icons: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(icons, ["T", "H", "W", "F"]);
+        assert_eq!(
+            out.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, Shape::LineSegment { .. }))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn ear_clipping_handles_concave_polygon() {

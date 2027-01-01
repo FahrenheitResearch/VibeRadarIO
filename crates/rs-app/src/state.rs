@@ -1,7 +1,18 @@
 //! Shared UI state, overlay toggles, modals, and command queue for RecastScope Pro.
 
-use rs_core::{MercatorCamera, Product, RenderMode, StormMotion, haversine_bearing_km};
+use rs_core::{
+    ArwenRunConfig, Camera3D, CrossSectionLine, CrossSectionParams, MercatorCamera, Product,
+    RenderMode, StormMotion, Volume3DParams, haversine_bearing_km,
+};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ViewMode {
+    #[default]
+    Map2D,
+    Volume3D,
+    Split2D3D,
+}
 
 /// Multi-pane synchronized viewport arrangement (RadarScope Pro Single / Dual / Quad).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -58,6 +69,7 @@ pub enum DataFeedMode {
     Archive,
     Local,
     StressDemo,
+    ArwenSim,
 }
 
 impl DataFeedMode {
@@ -67,6 +79,7 @@ impl DataFeedMode {
             DataFeedMode::Archive => "ARCHIVE",
             DataFeedMode::Local => "LOCAL",
             DataFeedMode::StressDemo => "STRESS",
+            DataFeedMode::ArwenSim => "ArWen Sim",
         }
     }
 }
@@ -105,6 +118,8 @@ pub struct OverlaySettings {
     pub show_warnings: bool,
     pub show_range_rings: bool,
     pub show_detections: bool,
+    pub show_rotation_tracks: bool,
+    pub show_mping: bool,
     pub show_inspector: bool,
     pub show_colorbar: bool,
 }
@@ -119,6 +134,8 @@ impl Default for OverlaySettings {
             show_warnings: true,
             show_range_rings: true,
             show_detections: true,
+            show_rotation_tracks: true,
+            show_mping: true,
             show_inspector: true,
             show_colorbar: true,
         }
@@ -173,6 +190,15 @@ pub struct UiState {
     pub radar_opacity: f32,
     pub storm_motion: StormMotion,
     pub camera: MercatorCamera,
+    pub view_mode: ViewMode,
+    pub camera_3d: Camera3D,
+    pub volume_3d_params: Volume3DParams,
+    pub rhi_open: bool,
+    pub rhi_drawing: bool,
+    pub rhi_line: Option<CrossSectionLine>,
+    pub rhi_params: CrossSectionParams,
+    pub arwen_modal_open: bool,
+    pub arwen_config: ArwenRunConfig,
     pub playing: bool,
     pub loop_mode: LoopMode,
     pub loop_dir_forward: bool,
@@ -206,6 +232,15 @@ impl Default for UiState {
             radar_opacity: 0.90,
             storm_motion: StormMotion::default(),
             camera: MercatorCamera::default(),
+            view_mode: ViewMode::Map2D,
+            camera_3d: Camera3D::default(),
+            volume_3d_params: Volume3DParams::default(),
+            rhi_open: false,
+            rhi_drawing: false,
+            rhi_line: None,
+            rhi_params: CrossSectionParams::default(),
+            arwen_modal_open: false,
+            arwen_config: ArwenRunConfig::default(),
             playing: false,
             loop_mode: LoopMode::Forward,
             loop_dir_forward: true,
@@ -229,6 +264,28 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn begin_rhi_line(&mut self) {
+        self.rhi_open = true;
+        self.rhi_drawing = true;
+        self.ruler = RulerState::default();
+        if self.view_mode == ViewMode::Volume3D {
+            self.view_mode = ViewMode::Split2D3D;
+        }
+    }
+
+    pub fn close_rhi(&mut self) {
+        self.rhi_open = false;
+        self.rhi_drawing = false;
+    }
+
+    pub fn toggle_ruler(&mut self) {
+        self.rhi_drawing = false;
+        self.ruler.active = !self.ruler.active;
+        if !self.ruler.active {
+            self.ruler.clear();
+        }
+    }
+
     /// Product currently selected in the focused pane.
     #[inline]
     pub fn active_product(&self) -> Product {
@@ -322,6 +379,12 @@ pub enum UiCommand {
     LoadStressFrames(usize),
     CancelLoading,
     RefreshWarnings,
+    StartArwenSim,
+    StopArwenSim,
+    ProbeArwenEnv,
+    ExportCurrentFrameNc,
+    RefreshMping,
+    CopyText(String),
     PreloadAllToVram,
     ClearVramCache,
     RecenterOnSite,

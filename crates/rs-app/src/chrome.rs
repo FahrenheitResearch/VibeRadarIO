@@ -9,7 +9,7 @@ use rs_core::{BackendTelemetry, CompactFrame, Product, RenderMode};
 use rs_ingest::find_site;
 use rs_map::BasemapStyle;
 
-use crate::state::{DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState};
+use crate::state::{DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
 use crate::theme::{
     ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS,
     BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame, kv_row,
@@ -26,6 +26,8 @@ pub struct ChromeContext<'a> {
     pub alert_count: usize,
     pub detection_count: usize,
     pub alerts_updating: bool,
+    pub arwen_running: bool,
+    pub mping: &'a rs_map::MpingManager,
 }
 
 const STRESS_PRESETS: &[usize] = &[500, 1000, 2000, 4000];
@@ -52,10 +54,17 @@ pub fn draw_top_bar(
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 // ── Left: Brand mark + Site Pill + VCP / Tilt badge ────────────────────
-                draw_brand_mark(ui);
-                toolbar_divider(ui);
+                let width = ui.available_width();
+                if width >= 1080.0 {
+                    draw_brand_mark(ui);
+                    toolbar_divider(ui);
+                }
 
-                let site_display = format_site_pill(&state.current_site_id);
+                let site_display = if width >= 1360.0 {
+                    format_site_pill(&state.current_site_id)
+                } else {
+                    format!("📡 {}", state.current_site_id)
+                };
                 let site_btn = egui::Button::new(
                     RichText::new(site_display)
                         .font(FontId::new(12.0, FontFamily::Proportional))
@@ -76,22 +85,24 @@ pub fn draw_top_bar(
                 }
 
                 // Current VCP & active tilt badge
-                let tilt_val = cctx
-                    .frame
-                    .and_then(|f| f.sweep_for(state.active_product(), state.target_tilt_deg))
-                    .map(|s| s.elevation_deg)
-                    .unwrap_or(state.target_tilt_deg);
-                let vcp_badge = match cctx.frame.and_then(|f| f.vcp) {
-                    Some(vcp) => format!("VCP {vcp} · {tilt_val:.1}°"),
-                    None => format!("{tilt_val:.1}°"),
-                };
-                pill_badge(
-                    ui,
-                    &vcp_badge,
-                    Color32::from_rgba_unmultiplied(0x16, 0x34, 0x4D, 180),
-                    ACCENT_CYAN,
-                );
-
+                if width >= 1240.0 {
+                    let tilt_val = cctx
+                        .frame
+                        .and_then(|f| f.sweep_for(state.active_product(), state.target_tilt_deg))
+                        .map(|s| s.elevation_deg)
+                        .unwrap_or(state.target_tilt_deg);
+                    let vcp_badge = match cctx.frame.and_then(|f| f.vcp) {
+                        _ if state.active_product().is_multi_tilt_derived() => "All tilts".into(),
+                        Some(vcp) => format!("VCP {vcp} · {tilt_val:.1}°"),
+                        None => format!("{tilt_val:.1}°"),
+                    };
+                    pill_badge(
+                        ui,
+                        &vcp_badge,
+                        Color32::from_rgba_unmultiplied(0x16, 0x34, 0x4D, 180),
+                        ACCENT_CYAN,
+                    );
+                }
                 toolbar_divider(ui);
 
                 // ── Center-Left: Feed mode buttons ────────────────────────────────────
@@ -123,7 +134,6 @@ pub fn draw_top_bar(
                     .on_hover_text("Stream latest live NEXRAD Level II volume")
                     .clicked()
                 {
-                    state.feed_mode = DataFeedMode::Live;
                     commands.push(UiCommand::FetchLiveNow);
                 }
 
@@ -132,7 +142,6 @@ pub fn draw_top_bar(
                     .on_hover_text("Fetch the 12 most recent volumes for the active site")
                     .clicked()
                 {
-                    state.feed_mode = DataFeedMode::Live;
                     commands.push(UiCommand::FetchRecentLoop(12));
                 }
 
@@ -148,7 +157,7 @@ pub fn draw_top_bar(
 
                 let stress_active = state.feed_mode == DataFeedMode::StressDemo;
                 let stress_label = format!("⚡ {}-Frame Demo", state.stress_frame_count);
-                if ui
+                if width >= 1240.0 && ui
                     .add(compact_button(&stress_label, stress_active, ACCENT_CUDA))
                     .on_hover_text("Generate VRAM-resident synthetic supercell sequence to test 2,000+ frame scrubbing")
                     .clicked()
@@ -158,6 +167,45 @@ pub fn draw_top_bar(
                 }
 
                 toolbar_divider(ui);
+
+                if ui.add(compact_button("🌋 ArWen Sim", cctx.arwen_running, crate::theme::ACCENT_WARN_FFW))
+                    .on_hover_text("Open ArWen simulation studio")
+                    .clicked()
+                {
+                    state.arwen_modal_open = true;
+                }
+
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .corner_radius(6)
+                    .inner_margin(2)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        for (mode, label) in [
+                            (ViewMode::Map2D, "2D"),
+                            (ViewMode::Volume3D, "3D"),
+                            (ViewMode::Split2D3D, "2D+3D"),
+                        ] {
+                            if ui.add(compact_button(label, state.view_mode == mode, ACCENT_CYAN))
+                                .on_hover_text("Cycle views (3)").clicked()
+                            {
+                                state.view_mode = mode;
+                            }
+                        }
+                    });
+
+                if ui.add(compact_button("✂ RHI", state.rhi_open, ACCENT_CYAN))
+                    .on_hover_text("Vertical cross-section · Press X and drag on the map")
+                    .clicked()
+                {
+                    if state.rhi_open {
+                        state.close_rhi();
+                    } else if state.rhi_line.is_none() {
+                        state.begin_rhi_line();
+                    } else {
+                        state.rhi_open = true;
+                    }
+                }
 
                 // ── Center-Right: Pane layout switcher (1 | 2 | 4) + Ruler toggle ─────
                 Frame::new()
@@ -207,10 +255,7 @@ pub fn draw_top_bar(
                     .on_hover_text("Great-circle distance & bearing measurement ruler")
                     .clicked()
                 {
-                    state.ruler.active = !state.ruler.active;
-                    if !state.ruler.active {
-                        state.ruler.clear();
-                    }
+                    state.toggle_ruler();
                 }
 
                 // ── Right: Drawer Toggle + VRAM Pill + HERO CUDA PTX TOGGLE ───────────
@@ -227,7 +272,7 @@ pub fn draw_top_bar(
                     }
 
                     // Compact VRAM ring pill when CUDA is available
-                    if cctx.telemetry.cuda_available {
+                    if cctx.telemetry.cuda_available && ui.available_width() >= 365.0 {
                         let used_gb = cctx.telemetry.vram_ring_used_mb / 1024.0;
                         let total_gb = (cctx.telemetry.vram_total_mb as f64) / 1024.0;
                         let vram_label = format!(
@@ -366,6 +411,17 @@ pub fn draw_bottom_transport(
     Panel::bottom("recast_bottom_transport")
         .frame(panel_frame)
         .show_inside(ui, |ui| {
+            if !state.status_banner.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&state.status_banner)
+                            .small()
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&state.status_banner);
+            }
             // Optional slim cyan ingest progress strip
             let mut cancel_clicked = false;
             if let Some((done, total, msg)) = &state.loading_progress {
@@ -628,6 +684,16 @@ pub fn draw_right_drawer(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
 
+                    if ui
+                        .add_enabled(
+                            cctx.frame.is_some(),
+                            compact_button("💾 Export Scan (.nc)", false, ACCENT_CYAN),
+                        )
+                        .on_hover_text("Save the current volume as CfRadial NetCDF")
+                        .clicked()
+                    {
+                        commands.push(UiCommand::ExportCurrentFrameNc);
+                    }
                     draw_products_section(ui, state);
                     draw_tilts_section(ui, state, cctx.frame);
                     draw_rendering_section(ui, state);
@@ -715,6 +781,10 @@ fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
 }
 
 fn draw_tilts_section(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFrame>) {
+    if state.active_product().is_multi_tilt_derived() {
+        ui.small("Uses all reflectivity tilts");
+        return;
+    }
     section_header(ui, "ELEVATION TILT");
     card_frame().show(ui, |ui| {
         let tilts = frame
@@ -948,12 +1018,35 @@ fn draw_overlays_section(
                 ui.checkbox(&mut state.overlays.show_colorbar, "Colorbar");
                 ui.end_row();
 
+                ui.checkbox(&mut state.overlays.show_rotation_tracks, "Rotation Tracks")
+                    .on_hover_text("Show up to 12 recent sampled scans with rotation through the selected frame");
                 ui.checkbox(&mut state.overlays.show_basemap, "Map Tiles");
-                ui.label("");
                 ui.end_row();
             });
 
         ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut state.overlays.show_mping, "mPING Reports");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = cctx.mping.is_refreshing();
+                let error = cctx.mping.last_error().map(|message| {
+                    if message.contains("401") || message.contains("403") {
+                        format!("{message}. Set MPING_API_KEY for authorized access and restart the app.")
+                    } else {
+                        message
+                    }
+                });
+                let label = if busy { "…" } else if error.is_some() { "⚠ ⟳" } else { "⟳" };
+                if ui.add_enabled(!busy, compact_button(label, false, ACCENT_CYAN))
+                    .on_hover_text(error.unwrap_or_else(|| "Refresh live mPING reports".into()))
+                    .clicked()
+                {
+                    commands.push(UiCommand::RefreshMping);
+                }
+                pill_badge(ui, &cctx.mping.reports().len().to_string(), BG_CANVAS, ACCENT_CYAN);
+            });
+        });
 
         // NWS Warnings row with live count + Refresh button
         ui.horizontal(|ui| {
@@ -1306,8 +1399,8 @@ fn product_brief_label(product: Product) -> &'static str {
         Product::AzimuthalShear => "Az Shear",
         Product::CompositeReflectivity => "Comp Refl",
         Product::EchoTops => "Echo Tops",
-        Product::Vil => "VIL",
-        Product::Mesh => "MESH Hail",
+        Product::Vil => "Liquid",
+        Product::Mesh => "Max Hail",
     }
 }
 
@@ -1332,7 +1425,9 @@ fn compact_gpu_name(raw: &str) -> String {
 
 fn source_badge_colors(source: &str, mode: DataFeedMode) -> (Color32, Color32) {
     let upper = source.to_ascii_uppercase();
-    if upper.contains("LIVE") || mode == DataFeedMode::Live {
+    if mode == DataFeedMode::ArwenSim {
+        (BG_ACTIVE, crate::theme::ACCENT_WARN_FFW)
+    } else if upper.contains("LIVE") || mode == DataFeedMode::Live {
         (Color32::from_rgb(0x33, 0x13, 0x18), ACCENT_LIVE)
     } else if upper.contains("STRESS") || upper.contains("SYNTH") || mode == DataFeedMode::StressDemo
     {
@@ -1418,6 +1513,8 @@ mod tests {
                 alert_count: 0,
                 detection_count: 0,
                 alerts_updating: true,
+                arwen_running: false,
+                mping: &rs_map::MpingManager::new(),
             };
             draw_top_bar(ui, &mut state, &mut cctx, &mut cmds);
             draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
@@ -1473,6 +1570,8 @@ mod tests {
                 alert_count: 4,
                 detection_count: 2,
                 alerts_updating: false,
+                arwen_running: true,
+                mping: &rs_map::MpingManager::new(),
             };
             draw_top_bar(ui, &mut state, &mut cctx, &mut cmds);
             draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);

@@ -2,7 +2,8 @@
 //! live CUDA PTX / CPU Rayon backend switching, per-pane GPU texture caching,
 //! async background data ingest, RTX VRAM preloading, and signature detection.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rs_core::{
-    BackendTelemetry, CompactFrame, DetectionMarker, FrameRing, Product, RenderMode, RenderParams,
-    ViewportBounds,
+    ArwenRunConfig, ArwenSimBackend, ArwenStatus, BackendTelemetry, Camera3D, CompactFrame,
+    CrossSectionLine, CrossSectionParams, DetectionMarker, FrameRing, Product, RenderMode,
+    RenderParams, RotationTrackPoint, ViewportBounds, Volume3DParams,
 };
 use rs_cuda::CudaEngine;
 use rs_ingest::{IngestError, SiteNetwork};
@@ -81,6 +83,44 @@ pub enum EngineEvent {
         status: String,
     },
     Error(String),
+    ArwenEnvironment(rs_arwen::ArwenEnvironment),
+    ArwenScan {
+        lead: f32,
+        exported: usize,
+    },
+    ArwenMessage(String),
+    ArwenStopped(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TrackKey {
+    count: usize,
+    first: u64,
+    last: u64,
+    tilt: f32,
+}
+
+// These jobs are independent of feed changes and have their own event channel.
+enum BackgroundResult {
+    Tracks(TrackKey, Vec<RotationTrackPoint>),
+    Probe(String, rs_arwen::ArwenEnvironment),
+    Export(Result<PathBuf, String>),
+}
+
+fn update_texture(
+    ctx: &egui::Context,
+    texture: &mut Option<egui::TextureHandle>,
+    name: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+    if let Some(handle) = texture {
+        handle.set(image, egui::TextureOptions::LINEAR);
+    } else {
+        *texture = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+    }
 }
 
 struct AtomicFlagGuard(Arc<AtomicBool>);
@@ -100,8 +140,27 @@ pub struct RadarEngine {
     pub tile_manager: Arc<TileManager>,
     pub vector_tile_manager: Arc<VectorTileManager>,
     pub alert_manager: Arc<AlertManager>,
+    pub mping_manager: Arc<rs_map::MpingManager>,
+    pub rotation_tracks: Vec<RotationTrackPoint>,
+    track_key: Option<TrackKey>,
+    tracks_pending: bool,
+    pub arwen_status: ArwenStatus,
+    arwen_cancel: Option<Arc<AtomicBool>>,
+    arwen_worker: Option<thread::JoinHandle<()>>,
+    arwen_env: Option<rs_arwen::ArwenEnvironment>,
+    background_tx: Sender<BackgroundResult>,
+    background_rx: Receiver<BackgroundResult>,
     pub basemap_style: BasemapStyle,
     pub pane_slots: [Option<PaneTextureSlot>; 4],
+    cpu_vol3d_cache: rs_cpu::CpuVolume3dCache,
+    vol3d_texture: Option<egui::TextureHandle>,
+    vol3d_cache_key: Option<(u64, RenderMode, Camera3D, Volume3DParams)>,
+    pub last_vol3d_us: f64,
+    pub last_vol3d_cuda: bool,
+    rhi_texture: Option<egui::TextureHandle>,
+    rhi_cache_key: Option<(u64, RenderMode, CrossSectionLine, CrossSectionParams)>,
+    pub last_rhi_us: f64,
+    pub last_rhi_cuda: bool,
     pub detections: Vec<DetectionMarker>,
     detection_cache_key: Option<(u64, i32, RenderMode)>,
     last_cpu_render_us: f64,
@@ -215,7 +274,18 @@ impl RadarEngine {
 
         let (tx_events, rx_events) = mpsc::channel();
 
-        Self {
+        let (background_tx, background_rx) = mpsc::channel();
+        let engine = Self {
+            mping_manager: Arc::new(rs_map::MpingManager::new()),
+            rotation_tracks: Vec::new(),
+            track_key: None,
+            tracks_pending: false,
+            arwen_status: ArwenStatus::default(),
+            arwen_cancel: None,
+            arwen_worker: None,
+            arwen_env: None,
+            background_tx,
+            background_rx,
             ring,
             cuda,
             cuda_init_error,
@@ -224,6 +294,15 @@ impl RadarEngine {
             alert_manager,
             basemap_style: BasemapStyle::OpenFreeMapVector,
             pane_slots: [None, None, None, None],
+            cpu_vol3d_cache: rs_cpu::CpuVolume3dCache::new(),
+            vol3d_texture: None,
+            vol3d_cache_key: None,
+            last_vol3d_us: 0.0,
+            last_vol3d_cuda: false,
+            rhi_texture: None,
+            rhi_cache_key: None,
+            last_rhi_us: 0.0,
+            last_rhi_cuda: false,
             detections: Vec::new(),
             detection_cache_key: None,
             last_cpu_render_us: 0.0,
@@ -236,7 +315,10 @@ impl RadarEngine {
             live_poll_in_flight: Arc::new(AtomicBool::new(false)),
             auto_play_armed: false,
             repaint_ctx,
-        }
+        };
+        engine.refresh_mping();
+        engine.probe_arwen(&state.arwen_config);
+        engine
     }
 
     /// Automatically stream ~160+ real NEXRAD Level II volumes from the Moore, OK EF5 Tornado
@@ -352,6 +434,12 @@ impl RadarEngine {
         for slot in &mut self.pane_slots {
             *slot = None;
         }
+        self.vol3d_cache_key = None;
+        self.vol3d_texture = None;
+        self.rhi_cache_key = None;
+        self.rhi_texture = None;
+        self.rotation_tracks.clear();
+        self.track_key = None;
         self.detections.clear();
         self.detection_cache_key = None;
     }
@@ -361,6 +449,24 @@ impl RadarEngine {
     pub fn poll_events(&mut self, state: &mut UiState) {
         while let Ok(event) = self.rx_events.try_recv() {
             match event {
+                EngineEvent::ArwenEnvironment(env) => self.set_arwen_environment(env),
+                EngineEvent::ArwenScan { lead, exported } => {
+                    self.arwen_status.sim_lead_minutes = lead;
+                    self.arwen_status.frames_generated += 1;
+                    self.arwen_status.files_exported += exported;
+                }
+                EngineEvent::ArwenMessage(message) => {
+                    if self.arwen_status.frames_generated == 0 {
+                        state.status_banner.clone_from(&message);
+                    }
+                    self.arwen_status.last_message = message;
+                }
+                EngineEvent::ArwenStopped(message) => {
+                    self.arwen_status.running = false;
+                    self.arwen_cancel = None;
+                    self.arwen_status.last_message.clone_from(&message);
+                    state.status_banner = message;
+                }
                 EngineEvent::ReplaceFrames {
                     frames,
                     status,
@@ -413,6 +519,11 @@ impl RadarEngine {
                     } else if state.current_frame_idx >= self.ring.len() {
                         state.current_frame_idx = self.ring.len().saturating_sub(1);
                     }
+                    if self.arwen_status.running
+                        && let Some(scan) = self.ring.get(idx)
+                    {
+                        state.current_site_id.clone_from(&scan.site_id);
+                    }
                     if self.auto_play_armed && self.ring.len() >= 8 {
                         state.playing = true;
                         self.auto_play_armed = false;
@@ -441,6 +552,29 @@ impl RadarEngine {
             state.current_frame_idx = self.ring.len() - 1;
         }
 
+        while let Ok(result) = self.background_rx.try_recv() {
+            match result {
+                BackgroundResult::Tracks(key, points) => {
+                    self.tracks_pending = false;
+                    if self.track_key == Some(key) {
+                        self.rotation_tracks = points;
+                    }
+                }
+                BackgroundResult::Probe(hint, env) => {
+                    if hint == state.arwen_config.arwen_python_or_dir {
+                        self.set_arwen_environment(env);
+                    }
+                }
+                BackgroundResult::Export(result) => {
+                    state.status_banner = match result {
+                        Ok(path) => format!("Saved scan to {}", path.display()),
+                        Err(err) => format!("Scan export failed: {err}"),
+                    };
+                }
+            }
+        }
+        self.refresh_tracks(state);
+
         // Quietly poll LIVE chunks every 20 seconds when in Live mode and idle.
         if state.feed_mode == DataFeedMode::Live
             && state.loading_progress.is_none()
@@ -458,6 +592,33 @@ impl RadarEngine {
     /// Execute a UI command without ever blocking the main render loop.
     pub fn execute_command(&mut self, cmd: UiCommand, state: &mut UiState, ctx: &egui::Context) {
         match cmd {
+            UiCommand::StartArwenSim => self.start_arwen(state),
+            UiCommand::StopArwenSim => {
+                if self.arwen_status.running {
+                    self.cancel_active_job();
+                    state
+                        .status_banner
+                        .clone_from(&self.arwen_status.last_message);
+                }
+            }
+            UiCommand::ProbeArwenEnv => self.probe_arwen(&state.arwen_config),
+            UiCommand::ExportCurrentFrameNc => {
+                let Some(frame) = self.current_frame(state).cloned() else {
+                    state.status_banner = "No scan loaded to export".into();
+                    return;
+                };
+                let dir = export_directory(&state.arwen_config);
+                let tx = self.background_tx.clone();
+                let ctx = ctx.clone();
+                state.status_banner = "Exporting CfRadial scan…".into();
+                thread::spawn(move || {
+                    let result = rs_arwen::write_cfradial_nc(&frame, &dir);
+                    let _ = tx.send(BackgroundResult::Export(result));
+                    ctx.request_repaint();
+                });
+            }
+            UiCommand::RefreshMping => self.refresh_mping(),
+            UiCommand::CopyText(text) => ctx.copy_text(text),
             UiCommand::SelectSite(site_id) => {
                 let trimmed = site_id.trim();
                 if trimmed.is_empty() {
@@ -880,6 +1041,10 @@ impl RadarEngine {
             }
 
             UiCommand::PreloadAllToVram => {
+                if self.arwen_status.running {
+                    state.status_banner = "ArWen preloads each scan into VRAM automatically".into();
+                    return;
+                }
                 let Some(cuda_arc) = self.cuda.clone() else {
                     state.status_banner = "CUDA PTX unavailable — VRAM preload skipped".to_owned();
                     return;
@@ -951,6 +1116,9 @@ impl RadarEngine {
             UiCommand::ClearVramCache => {
                 if let Some(ref cuda) = self.cuda {
                     cuda.clear_vram_ring();
+                    cuda.invalidate_3d();
+                    self.vol3d_cache_key = None;
+                    self.rhi_cache_key = None;
                     state.status_banner = "Cleared GPU VRAM polar sweep ring".to_owned();
                 } else {
                     state.status_banner = "CUDA VRAM ring is not active".to_owned();
@@ -1007,7 +1175,10 @@ impl RadarEngine {
             let height = raw_h.clamp(64, 1600);
             let product = state.pane_products[pane_idx];
 
-            let Some(sweep_idx) = frame.sweep_index_for(product, state.target_tilt_deg) else {
+            // A column product uses every REF tilt. Keep its cache independent of tilt selection.
+            let derived = product.is_multi_tilt_derived();
+            let tilt = if derived { 0.0 } else { state.target_tilt_deg };
+            let Some(sweep_idx) = frame.sweep_index_for(product, tilt) else {
                 self.pane_slots[pane_idx] = None;
                 continue;
             };
@@ -1059,26 +1230,44 @@ impl RadarEngine {
             let rendered_with_cuda = if effective_mode == RenderMode::CudaPtx
                 && let Some(ref cuda) = self.cuda
             {
-                cuda.render_sweep(
-                    &frame,
-                    sweep_idx,
-                    &state.camera,
-                    &params,
-                    &mut self.reusable_rgba,
-                )
+                if derived {
+                    cuda.render_derived_mercator(
+                        &frame,
+                        &state.camera,
+                        &params,
+                        &mut self.reusable_rgba,
+                    )
+                } else {
+                    cuda.render_sweep(
+                        &frame,
+                        sweep_idx,
+                        &state.camera,
+                        &params,
+                        &mut self.reusable_rgba,
+                    )
+                }
                 .is_ok()
             } else {
                 false
             };
 
             if !rendered_with_cuda {
-                self.last_cpu_render_us = rs_cpu::render_sweep_cpu(
-                    &frame,
-                    sweep,
-                    &state.camera,
-                    &params,
-                    &mut self.reusable_rgba,
-                );
+                self.last_cpu_render_us = if derived {
+                    rs_cpu::render_derived_mercator_cpu(
+                        &frame,
+                        &state.camera,
+                        &params,
+                        &mut self.reusable_rgba,
+                    )
+                } else {
+                    rs_cpu::render_sweep_cpu(
+                        &frame,
+                        sweep,
+                        &state.camera,
+                        &params,
+                        &mut self.reusable_rgba,
+                    )
+                };
             }
 
             let expected_bytes = (width as usize)
@@ -1099,7 +1288,7 @@ impl RadarEngine {
             };
 
             let bounds = state.camera.viewport_bounds(width as f64, height as f64);
-            let sweep_tilt_deg = Some(sweep.elevation_deg);
+            let sweep_tilt_deg = (!derived).then_some(sweep.elevation_deg);
             let sweep_nyquist_mps = if sweep.nyquist_mps > 0.0 {
                 Some(sweep.nyquist_mps)
             } else {
@@ -1126,6 +1315,103 @@ impl RadarEngine {
         }
 
         self.ensure_detections(&frame, state);
+    }
+
+    pub fn ensure_volume_3d_texture(
+        &mut self,
+        ctx: &egui::Context,
+        state: &UiState,
+        size: (u32, u32),
+    ) {
+        let Some(frame) = self.current_frame(state).cloned() else {
+            self.vol3d_texture = None;
+            self.vol3d_cache_key = None;
+            return;
+        };
+        let params = Volume3DParams {
+            width: size.0.clamp(1, 2560),
+            height: size.1.clamp(1, 1600),
+            ..state.volume_3d_params
+        };
+        let mode = self.effective_render_mode(state);
+        let key = (frame.id, mode, state.camera_3d, params);
+        if self.vol3d_cache_key == Some(key) {
+            return;
+        }
+        let gpu_us = self
+            .cuda
+            .as_ref()
+            .filter(|_| mode == RenderMode::CudaPtx)
+            .and_then(|cuda| {
+                cuda.render_volume_3d(&frame, &state.camera_3d, &params, &mut self.reusable_rgba)
+                    .ok()
+            });
+        self.last_vol3d_cuda = gpu_us.is_some();
+        self.last_vol3d_us = gpu_us.unwrap_or_else(|| {
+            rs_cpu::render_volume_3d_cpu(
+                &mut self.cpu_vol3d_cache,
+                &frame,
+                &state.camera_3d,
+                &params,
+                &mut self.reusable_rgba,
+            )
+        });
+        update_texture(
+            ctx,
+            &mut self.vol3d_texture,
+            "storm_volume",
+            params.width,
+            params.height,
+            &self.reusable_rgba,
+        );
+        self.vol3d_cache_key = Some(key);
+    }
+
+    pub fn vol3d_texture_id(&self) -> Option<egui::TextureId> {
+        self.vol3d_texture.as_ref().map(egui::TextureHandle::id)
+    }
+
+    pub fn ensure_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
+        let (Some(frame), Some(line)) = (self.current_frame(state).cloned(), state.rhi_line) else {
+            self.rhi_texture = None;
+            self.rhi_cache_key = None;
+            return;
+        };
+        let params = CrossSectionParams {
+            width: size.0.clamp(1, 2560),
+            height: size.1.clamp(1, 1600),
+            ..state.rhi_params
+        };
+        let mode = self.effective_render_mode(state);
+        let key = (frame.id, mode, line, params);
+        if self.rhi_cache_key == Some(key) {
+            return;
+        }
+        let gpu_us = self
+            .cuda
+            .as_ref()
+            .filter(|_| mode == RenderMode::CudaPtx)
+            .and_then(|cuda| {
+                cuda.render_cross_section(&frame, &line, &params, &mut self.reusable_rgba)
+                    .ok()
+            });
+        self.last_rhi_cuda = gpu_us.is_some();
+        self.last_rhi_us = gpu_us.unwrap_or_else(|| {
+            rs_cpu::render_cross_section_cpu(&frame, &line, &params, &mut self.reusable_rgba)
+        });
+        update_texture(
+            ctx,
+            &mut self.rhi_texture,
+            "vertical_slice",
+            params.width,
+            params.height,
+            &self.reusable_rgba,
+        );
+        self.rhi_cache_key = Some(key);
+    }
+
+    pub fn rhi_texture_id(&self) -> Option<egui::TextureId> {
+        self.rhi_texture.as_ref().map(egui::TextureHandle::id)
     }
 
     /// Snapshot live GPU/CPU telemetry for the top HUD badge and acceleration drawer.
@@ -1200,11 +1486,142 @@ impl RadarEngine {
         self.detection_cache_key = Some(key);
     }
 
+    fn refresh_mping(&self) {
+        let ctx = self.repaint_ctx.clone();
+        self.mping_manager
+            .refresh_async(Some(Arc::new(move || ctx.request_repaint())));
+    }
+
+    fn refresh_tracks(&mut self, state: &UiState) {
+        let frames = self.ring.frames();
+        let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
+            self.track_key = None;
+            self.rotation_tracks.clear();
+            return;
+        };
+        let key = TrackKey {
+            count: frames.len(),
+            first: first.id,
+            last: last.id,
+            tilt: state.target_tilt_deg,
+        };
+        if self.track_key == Some(key)
+            || self.tracks_pending
+            || !state.overlays.show_rotation_tracks
+        {
+            return;
+        }
+        // Coalesce rapid archive arrivals into a single subsequent Rayon pass.
+        if self
+            .track_key
+            .is_some_and(|old| old.tilt != key.tilt || old.first != key.first)
+        {
+            self.rotation_tracks.clear();
+        }
+        self.tracks_pending = true;
+        self.track_key = Some(key);
+        let frames = frames.to_vec();
+        let ctx = self.repaint_ctx.clone();
+        let tx = self.background_tx.clone();
+        thread::spawn(move || {
+            let points = rs_cpu::compute_rotation_tracks(&frames, key.tilt);
+            let _ = tx.send(BackgroundResult::Tracks(key, points));
+            ctx.request_repaint();
+        });
+    }
+
+    fn probe_arwen(&self, cfg: &ArwenRunConfig) {
+        let hint = cfg.arwen_python_or_dir.clone();
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        thread::spawn(move || {
+            let env = rs_arwen::detect_arwen_environment(&hint);
+            let _ = tx.send(BackgroundResult::Probe(hint, env));
+            ctx.request_repaint();
+        });
+    }
+
+    fn set_arwen_environment(&mut self, env: rs_arwen::ArwenEnvironment) {
+        self.arwen_status.external_gpuwm_detected = env.available;
+        self.arwen_status
+            .external_gpuwm_info
+            .clone_from(&env.summary);
+        self.arwen_env = Some(env);
+    }
+
+    fn start_arwen(&mut self, state: &mut UiState) {
+        self.cancel_active_job();
+        self.auto_play_armed = false;
+        state.loading_progress = None;
+        state.playing = false;
+        let cfg = state.arwen_config.clone();
+        state.feed_mode = DataFeedMode::ArwenSim;
+        state.current_site_id.clone_from(&cfg.site_id);
+        state.camera.focus_site(cfg.center_lat, cfg.center_lon, 7.6);
+        if cfg.backend == ArwenSimBackend::BuiltInLiveStormSim
+            && state.camera_3d == Camera3D::default()
+        {
+            // Keep the storm in the split viewport as it traverses the simulated domain.
+            state.camera_3d.distance_km = 350.0;
+        }
+        state.status_banner = "Starting ArWen…".into();
+        let vram = self.telemetry(state).vram_total_mb as f32 / 1024.0;
+        let plan = rs_arwen::plan_arwen_tiles(&cfg, vram);
+        self.arwen_status = ArwenStatus {
+            running: true,
+            last_message: state.status_banner.clone(),
+            tile_streaming_active: plan.will_stream,
+            estimated_vram_gb: if plan.will_stream {
+                plan.tile_vram_gb
+            } else {
+                plan.resident_vram_gb
+            },
+            ..Default::default()
+        };
+        if let Some(env) = self.arwen_env.clone() {
+            self.set_arwen_environment(env);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.arwen_cancel = Some(cancel.clone());
+        let previous = self.arwen_worker.take();
+        let mut worker = ArwenWorker {
+            cancel,
+            tx: self.tx_events.clone(),
+            ctx: self.repaint_ctx.clone(),
+            cuda: self.cuda.clone(),
+            export_dir: cfg.export_radar_files.then(|| export_directory(&cfg)),
+            first_scan: true,
+        };
+        self.arwen_worker = Some(thread::spawn(move || {
+            // Reap the previous gpuwm process before launching another, off the UI thread.
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            if !worker.cancelled() {
+                let result = worker.run(&cfg);
+                if !worker.cancelled() {
+                    let message = result.err().unwrap_or_else(|| "ArWen run completed".into());
+                    worker.send(EngineEvent::ArwenStopped(message));
+                }
+            }
+        }));
+    }
+
     fn cancel_active_job(&mut self) {
         if let Some(flag) = self.active_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
-        while self.rx_events.try_recv().is_ok() {}
+        if let Some(cancel) = self.arwen_cancel.take() {
+            cancel.store(true, Ordering::Release);
+            if let Some(worker) = &self.arwen_worker {
+                worker.thread().unpark();
+            }
+            self.arwen_status.running = false;
+            self.arwen_status.last_message = "ArWen simulation stopped".into();
+        }
+        // Disconnect old senders, including a quiet LIVE poll already in flight.
+        (self.tx_events, self.rx_events) = mpsc::channel();
     }
 
     fn begin_job(&mut self) -> Arc<AtomicBool> {
@@ -1341,6 +1758,265 @@ impl RadarEngine {
     }
 }
 
+impl Drop for RadarEngine {
+    fn drop(&mut self) {
+        self.cancel_active_job();
+        if let Some(worker) = self.arwen_worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn export_directory(cfg: &ArwenRunConfig) -> PathBuf {
+    let dir = cfg.export_dir.trim().trim_matches('"');
+    if dir.is_empty() {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("VibeRadarIO")
+            .join("exports")
+    } else {
+        PathBuf::from(dir)
+    }
+}
+
+struct ArwenWorker {
+    cancel: Arc<AtomicBool>,
+    tx: Sender<EngineEvent>,
+    ctx: egui::Context,
+    cuda: Option<Arc<CudaEngine>>,
+    export_dir: Option<PathBuf>,
+    first_scan: bool,
+}
+
+impl ArwenWorker {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn send(&self, event: EngineEvent) {
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn publish(&mut self, frame: Arc<CompactFrame>, lead: f32, save_vrio: bool) {
+        if self.cancelled() {
+            return;
+        }
+        if let Some(cuda) = &self.cuda
+            && let Err(err) = cuda.preload_frame(&frame)
+        {
+            self.send(EngineEvent::ArwenMessage(format!(
+                "VRAM preload failed: {err}"
+            )));
+        }
+        if self.cancelled() {
+            return;
+        }
+        self.send(EngineEvent::PushFrame {
+            frame: frame.clone(),
+            progress: None,
+            jump_to_new: true,
+            clear_ring_first: self.first_scan,
+        });
+        self.first_scan = false;
+
+        let mut exported = 0;
+        if let Some(dir) = &self.export_dir {
+            let mut record = |result: Result<PathBuf, String>| match result {
+                Ok(_) => exported += 1,
+                Err(err) => self.send(EngineEvent::ArwenMessage(format!("Export failed: {err}"))),
+            };
+            record(rs_arwen::write_cfradial_nc(&frame, dir));
+            if save_vrio {
+                record(rs_arwen::write_vrio_file(&frame, dir));
+            }
+        }
+        self.send(EngineEvent::ArwenScan { lead, exported });
+    }
+
+    fn run(&mut self, cfg: &ArwenRunConfig) -> Result<(), String> {
+        match cfg.backend {
+            ArwenSimBackend::BuiltInLiveStormSim => {
+                let mut sim = rs_arwen::LiveWeatherSimulator::new(cfg);
+                let cadence = Duration::from_secs_f32(cfg.wall_cadence_sec.clamp(0.2, 5.0));
+                self.send(EngineEvent::ArwenMessage(
+                    "Live storm simulation running".into(),
+                ));
+                while !self.cancelled() {
+                    let start = Instant::now();
+                    self.publish(sim.step_and_scan(), sim.lead_minutes(), true);
+                    thread::park_timeout(cadence.saturating_sub(start.elapsed()));
+                }
+                Ok(())
+            }
+            ArwenSimBackend::ExternalArwenGpuwm => {
+                let env = rs_arwen::detect_arwen_environment(&cfg.arwen_python_or_dir);
+                self.send(EngineEvent::ArwenEnvironment(env.clone()));
+                if !env.available {
+                    return Err(format!(
+                        "{} Install with: pip install gpuwm[all-cu13]",
+                        env.summary
+                    ));
+                }
+                if self.cancelled() {
+                    return Ok(());
+                }
+                let dir = rs_ingest::default_cache_dir().join("arwen").join(format!(
+                    "run-{}-{}",
+                    std::process::id(),
+                    Utc::now().format("%Y%m%dT%H%M%S%f")
+                ));
+                // Give the external model room for its initial device allocations.
+                if let Some(cuda) = &self.cuda {
+                    cuda.clear_vram_ring();
+                    cuda.invalidate_3d();
+                }
+                let run = rs_arwen::spawn_arwen_run(&env, cfg, &dir)?;
+                self.watch(cfg, &dir, Some(run))
+            }
+            ArwenSimBackend::WatchWrfinOutDir => {
+                let dir = Path::new(cfg.arwen_python_or_dir.trim().trim_matches('"'));
+                if !dir.is_dir() {
+                    return Err(format!(
+                        "Select an existing model output folder: {}",
+                        dir.display()
+                    ));
+                }
+                self.watch(cfg, dir, None)
+            }
+        }
+    }
+
+    fn watch(
+        &mut self,
+        cfg: &ArwenRunConfig,
+        dir: &Path,
+        mut run: Option<rs_arwen::ArwenSupervisedRun>,
+    ) -> Result<(), String> {
+        self.send(EngineEvent::ArwenMessage(format!(
+            "Watching {}",
+            dir.display()
+        )));
+        let mut seen = HashSet::new();
+        let mut first_time = None;
+        while !self.cancelled() {
+            // Check exit before draining outputs so the final publication is never lost.
+            let mut exit = None;
+            let paths = if let Some(child) = &mut run {
+                exit = child.try_wait().map_err(|e| e.to_string())?;
+                let events = child.poll_events().map_err(|e| e.to_string())?;
+                if let Some(line) = events.last() {
+                    let event = serde_json::from_str::<serde_json::Value>(line).ok();
+                    let message = event
+                        .as_ref()
+                        .and_then(|v| v["message"].as_str())
+                        .unwrap_or(line);
+                    self.send(EngineEvent::ArwenMessage(
+                        message.chars().take(500).collect(),
+                    ));
+                }
+                child.poll_outputs()
+            } else {
+                let mut paths = rs_arwen::scan_new_model_outputs(dir, &mut seen);
+                // The model scanner covers grids. A watched directory may also receive snapshots.
+                for item in dir.read_dir().map_err(|e| e.to_string())?.flatten() {
+                    let path = item.path();
+                    if has_extension(&path, "vrio") && path.is_file() && seen.insert(path.clone()) {
+                        paths.push(path);
+                    }
+                }
+                paths.sort();
+                paths
+            };
+            let mut final_error = None;
+            for path in paths {
+                if self.cancelled() {
+                    return Ok(());
+                }
+                // Ignore unrelated NetCDFs, including our own CfRadial exports.
+                if !has_extension(&path, "arwgrid")
+                    && !has_extension(&path, "vrio")
+                    && !path.file_name().is_some_and(|s| {
+                        s.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with("wrfout_d0")
+                    })
+                {
+                    continue;
+                }
+                match read_arwen_scan(&path, cfg) {
+                    Ok(frame) => {
+                        let first = *first_time.get_or_insert(frame.timestamp_utc);
+                        let lead = (frame.timestamp_utc - first).num_seconds() as f32 / 60.0;
+                        self.publish(Arc::new(frame), lead, false);
+                    }
+                    Err(err) => {
+                        // A producer may still be writing to its final filename.
+                        if exit.is_some() {
+                            final_error = Some(err);
+                            continue;
+                        }
+                        if let Some(child) = &mut run {
+                            child.retry_output(&path);
+                        } else {
+                            seen.remove(&path);
+                        }
+                        self.send(EngineEvent::ArwenMessage(format!(
+                            "Retrying model output: {err}"
+                        )));
+                    }
+                }
+            }
+            if let Some(status) = exit {
+                if status.success() {
+                    return final_error.map_or(Ok(()), Err);
+                }
+                return Err(format!(
+                    "gpuwm exited with {status}. See {}",
+                    dir.join("gpuwm.stderr.log").display()
+                ));
+            }
+            thread::park_timeout(Duration::from_millis(400));
+        }
+        // ArwenSupervisedRun drops here, terminating and reaping the process tree.
+        Ok(())
+    }
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+}
+
+fn read_arwen_scan(path: &Path, cfg: &ArwenRunConfig) -> Result<CompactFrame, String> {
+    if has_extension(path, "vrio") {
+        let mut frame = rs_arwen::read_vrio_file(path)?;
+        // Snapshot IDs originated in another process and may alias resident CUDA data.
+        frame.id = rs_core::frame::next_frame_id();
+        return Ok(frame);
+    }
+    let grid = if has_extension(path, "arwgrid") {
+        rs_arwen::read_arwgrid_file(path)?
+    } else {
+        rs_arwen::read_netcdf3_wrfout(path)?
+    };
+    let frame = rs_arwen::simulate_model_grid(
+        &grid,
+        &cfg.site_id,
+        cfg.center_lat,
+        cfg.center_lon,
+        0.0,
+        "ArWen WRF",
+    );
+    if frame.sweeps.is_empty() {
+        return Err(format!("Invalid model grid in {}", path.display()));
+    }
+    Ok(frame)
+}
+
 /// Parse an archive modal UTC date (`YYYY-MM-DD`) and `[start_hhmm, end_hhmm]` window.
 /// Automatically rolls `end` into the next UTC day when `end <= start` (cross-midnight storms).
 pub fn parse_archive_window_utc(
@@ -1439,6 +2115,159 @@ mod tests {
         assert_eq!(state.current_frame_idx, 0);
         engine.execute_command(UiCommand::ResetZoom, &mut state, &ctx);
         assert!((state.camera.zoom - 7.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn derived_volume_and_slice_caches_follow_render_inputs() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        state.pane_products = [
+            Product::CompositeReflectivity,
+            Product::EchoTops,
+            Product::Vil,
+            Product::Mesh,
+        ];
+        state.rhi_line = Some(CrossSectionLine {
+            start_lat: 35.3,
+            start_lon: -97.8,
+            end_lat: 35.5,
+            end_lon: -97.1,
+        });
+        let sizes = [
+            (0, (128, 96)),
+            (1, (128, 96)),
+            (2, (128, 96)),
+            (3, (128, 96)),
+        ];
+        let size = (160, 96);
+        for mode in [RenderMode::CpuRayon, RenderMode::CudaPtx] {
+            state.render_mode = mode;
+            engine.ensure_pane_textures(&ctx, &state, &sizes);
+            for (i, product) in state.pane_products.iter().enumerate() {
+                let slot = engine.pane_slot(i).unwrap();
+                assert_eq!(slot.cache_key.product, *product);
+                assert_eq!(slot.sweep_tilt_deg, None);
+            }
+            engine.ensure_volume_3d_texture(&ctx, &state, size);
+            engine.ensure_rhi_texture(&ctx, &state, size);
+            assert!(engine.vol3d_texture_id().is_some() && engine.rhi_texture_id().is_some());
+            let cuda = engine.effective_render_mode(&state) == RenderMode::CudaPtx;
+            assert_eq!((engine.last_vol3d_cuda, engine.last_rhi_cuda), (cuda, cuda));
+
+            // A cache hit must leave timings untouched, even on the CPU backend.
+            engine.last_vol3d_us = -1.0;
+            engine.last_rhi_us = -1.0;
+            engine.ensure_volume_3d_texture(&ctx, &state, size);
+            engine.ensure_rhi_texture(&ctx, &state, size);
+            assert_eq!((engine.last_vol3d_us, engine.last_rhi_us), (-1.0, -1.0));
+            state.camera_3d.orbit(10.0, 0.0);
+            state.rhi_line.as_mut().unwrap().end_lon += 0.1;
+            engine.ensure_volume_3d_texture(&ctx, &state, size);
+            engine.ensure_rhi_texture(&ctx, &state, size);
+            assert!(engine.last_vol3d_us >= 0.0 && engine.last_rhi_us >= 0.0);
+        }
+        state.rhi_line = None;
+        engine.ensure_rhi_texture(&ctx, &state, size);
+        assert!(engine.rhi_texture_id().is_none());
+    }
+
+    #[test]
+    fn arwen_streams_exports_and_watches_scans_without_stale_ingest() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        let dir = std::env::temp_dir().join(format!(
+            "rs-app-arwen-{}-{}",
+            std::process::id(),
+            Utc::now().format("%Y%m%d%H%M%S%f")
+        ));
+        state.arwen_config.export_dir = dir.to_string_lossy().into_owned();
+        state.arwen_config.export_radar_files = true;
+        state.arwen_config.wall_cadence_sec = 5.0;
+        let old_tx = engine.tx_events.clone();
+        engine.execute_command(UiCommand::StartArwenSim, &mut state, &ctx);
+        assert!(old_tx.send(EngineEvent::Error("stale".into())).is_err());
+        assert_eq!(state.feed_mode, DataFeedMode::ArwenSim);
+        assert!(engine.arwen_status.running);
+
+        let wait_for = |engine: &mut RadarEngine,
+                        state: &mut UiState,
+                        done: fn(&RadarEngine, &UiState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(engine, state) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?} {}",
+                    engine.arwen_status,
+                    state.status_banner
+                );
+                thread::sleep(Duration::from_millis(10));
+                engine.poll_events(state);
+            }
+        };
+        wait_for(&mut engine, &mut state, |e, _| {
+            e.arwen_status.files_exported == 2
+        });
+        engine.execute_command(UiCommand::StopArwenSim, &mut state, &ctx);
+        assert!(!engine.arwen_status.running);
+        assert_eq!(
+            engine.arwen_status.sim_lead_minutes,
+            state.arwen_config.scan_interval_min
+        );
+        let original = engine.current_frame(&state).unwrap().clone();
+        assert_eq!(original.available_tilts(Product::Reflectivity).len(), 12);
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+
+        state.arwen_config.backend = ArwenSimBackend::WatchWrfinOutDir;
+        state.arwen_config.arwen_python_or_dir = state.arwen_config.export_dir.clone();
+        state.arwen_config.export_radar_files = false;
+        engine.execute_command(UiCommand::StartArwenSim, &mut state, &ctx);
+        wait_for(&mut engine, &mut state, |e, _| {
+            e.arwen_status.frames_generated == 1
+        });
+        let restored = engine.current_frame(&state).unwrap();
+        assert_eq!(restored.timestamp_utc, original.timestamp_utc);
+        assert_ne!(restored.id, original.id);
+        assert_eq!(engine.ring.len(), 1);
+
+        let grid = rs_arwen::ModelGrid3D {
+            nx: 2,
+            ny: 2,
+            nz: 2,
+            center_lat: original.site_lat,
+            center_lon: original.site_lon,
+            dx_m: 1000.0,
+            timestamp_utc: original.timestamp_utc + chrono::Duration::minutes(1),
+            refl_dbz: vec![45.0; 8],
+            u_mps: vec![2.0; 8],
+            v_mps: vec![1.0; 8],
+            w_mps: vec![0.0; 8],
+            z_levels_m: vec![0.0, 2000.0],
+            zdr_db: None,
+            cc: None,
+        };
+        rs_arwen::write_arwgrid_file(&dir.join("step.arwgrid"), &grid).unwrap();
+        wait_for(&mut engine, &mut state, |e, _| {
+            e.arwen_status.frames_generated == 2
+        });
+        engine.execute_command(UiCommand::StopArwenSim, &mut state, &ctx);
+        assert_eq!(state.current_frame_idx, 1);
+        assert_eq!(
+            engine
+                .current_frame(&state)
+                .unwrap()
+                .available_tilts(Product::Reflectivity)
+                .len(),
+            14
+        );
+        engine.execute_command(UiCommand::ExportCurrentFrameNc, &mut state, &ctx);
+        wait_for(&mut engine, &mut state, |_, s| {
+            s.status_banner.starts_with("Saved scan to ")
+        });
+        assert!(Path::new(state.status_banner.trim_start_matches("Saved scan to ")).is_file());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

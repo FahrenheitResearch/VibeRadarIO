@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arwen_modal;
 mod chrome;
 mod colorbar;
 mod engine;
 mod modals;
 mod overlays;
+mod rhi_panel;
 mod state;
 mod theme;
+mod view3d;
 mod viewport;
 
 use std::time::{Duration, Instant};
@@ -14,13 +17,12 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use rs_core::RenderMode;
 
+use crate::arwen_modal::ArwenModalAction;
 use crate::chrome::{ChromeContext, draw_bottom_transport, draw_right_drawer, draw_top_bar};
 use crate::engine::RadarEngine;
 use crate::modals::{draw_alert_inspector_modal, draw_archive_modal, draw_site_picker_modal};
-use crate::state::{PaneLayout, UiCommand, UiState};
-use crate::viewport::{
-    PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport,
-};
+use crate::state::{PaneLayout, UiCommand, UiState, ViewMode};
+use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
 
 struct RecastScopeApp {
     state: UiState,
@@ -48,6 +50,9 @@ impl RecastScopeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.state.arwen_modal_open {
+            return;
+        }
         let typing = ctx.egui_wants_keyboard_input();
 
         // Ctrl+K works anywhere to jump to any of the 467 global radar sites.
@@ -63,6 +68,8 @@ impl RecastScopeApp {
                 self.state.archive_modal.open = false;
             } else if self.state.selected_alert_id.is_some() {
                 self.state.selected_alert_id = None;
+            } else if self.state.rhi_drawing {
+                self.state.rhi_drawing = false;
             } else if self.state.ruler.active {
                 self.state.ruler.active = false;
                 self.state.ruler.clear();
@@ -74,6 +81,9 @@ impl RecastScopeApp {
             return;
         }
 
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::X)) {
+            self.state.begin_rhi_line();
+        }
         let frame_count = self.engine.ring.len();
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) && frame_count > 1 {
@@ -100,6 +110,13 @@ impl RecastScopeApp {
             if i.key_pressed(egui::Key::Num2) {
                 self.state.layout = PaneLayout::Dual;
             }
+            if i.key_pressed(egui::Key::Num3) {
+                self.state.view_mode = match self.state.view_mode {
+                    ViewMode::Map2D => ViewMode::Split2D3D,
+                    ViewMode::Split2D3D => ViewMode::Volume3D,
+                    ViewMode::Volume3D => ViewMode::Map2D,
+                };
+            }
             if i.key_pressed(egui::Key::Num4) {
                 self.state.layout = PaneLayout::Quad;
             }
@@ -110,10 +127,7 @@ impl RecastScopeApp {
                 };
             }
             if i.key_pressed(egui::Key::R) {
-                self.state.ruler.active = !self.state.ruler.active;
-                if !self.state.ruler.active {
-                    self.state.ruler.clear();
-                }
+                self.state.toggle_ruler();
             }
             if i.key_pressed(egui::Key::C) {
                 self.commands.push(UiCommand::RecenterOnSite);
@@ -129,6 +143,9 @@ impl RecastScopeApp {
             return;
         };
         let product = self.state.active_product();
+        if product.is_multi_tilt_derived() {
+            return;
+        }
         let tilts = frame.available_tilts(product);
         if tilts.len() <= 1 {
             return;
@@ -177,14 +194,10 @@ impl eframe::App for RecastScopeApp {
         self.handle_shortcuts(&ctx);
         self.tick_playback(&ctx);
 
-        // 2. Render radar sweep textures (CUDA PTX or CPU Rayon) for currently visible panes.
-        let desired_sizes = if self.last_pane_sizes.is_empty() {
-            vec![(0, (1280, 720))]
-        } else {
-            self.last_pane_sizes.clone()
-        };
-        self.engine
-            .ensure_pane_textures(&ctx, &self.state, &desired_sizes);
+        if self.state.view_mode != ViewMode::Volume3D {
+            self.engine
+                .ensure_pane_textures(&ctx, &self.state, &self.last_pane_sizes);
+        }
 
         // 3. Snapshot shared state for chrome & overlays.
         let telemetry = self.engine.telemetry(&self.state);
@@ -206,13 +219,32 @@ impl eframe::App for RecastScopeApp {
                 alert_count: alerts.len(),
                 detection_count,
                 alerts_updating,
+                arwen_running: self.engine.arwen_status.running,
+                mping: &self.engine.mping_manager,
             };
             draw_top_bar(ui, &mut self.state, &mut cctx, &mut self.commands);
             draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
             draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
         }
 
-        // 5. Central synchronized 1 / 2 / 4-pane slippy-map viewport + GIS overlays.
+        let rhi = self.state.rhi_open.then(|| {
+            let action = rhi_panel::draw_rhi_dock(
+                ui,
+                self.state.rhi_line,
+                &mut self.state.rhi_params,
+                self.engine.rhi_texture_id(),
+                self.engine.last_rhi_us,
+                self.engine.last_rhi_cuda,
+            );
+            if action.close_requested {
+                self.state.close_rhi();
+            } else if action.redraw_line_requested {
+                self.state.begin_rhi_line();
+            }
+            action
+        });
+
+        // 5. Lay out the map and volume in independent, clipped viewports.
         let pane_count = self.state.layout.pane_count();
         let mut panes_data = Vec::with_capacity(pane_count);
         for idx in 0..pane_count {
@@ -240,33 +272,114 @@ impl eframe::App for RecastScopeApp {
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show_inside(ui, |ui| {
-                let render_input = PaneRenderInput {
-                    panes: &panes_data,
-                    basemap_style: self.engine.basemap_style,
-                    tile_manager: &self.engine.tile_manager,
-                    vector_tile_manager: &self.engine.vector_tile_manager,
-                    alerts: &alerts,
-                    detections: &self.engine.detections,
-                    current_frame: current_frame_arc.as_deref(),
-                    site_lat_lon,
+                let mut draw_map = |ui: &mut egui::Ui, state: &mut UiState| {
+                    let reports = self.engine.mping_manager.reports();
+                    let render_input = PaneRenderInput {
+                        panes: &panes_data,
+                        basemap_style: self.engine.basemap_style,
+                        tile_manager: &self.engine.tile_manager,
+                        vector_tile_manager: &self.engine.vector_tile_manager,
+                        alerts: &alerts,
+                        detections: &self.engine.detections,
+                        rotation_tracks: &self.engine.rotation_tracks,
+                        mping_reports: &reports,
+                        current_frame: current_frame_arc.as_deref(),
+                        site_lat_lon,
+                    };
+                    let new_sizes = draw_multi_pane_viewport(
+                        ui,
+                        state,
+                        &mut self.tile_cache,
+                        &render_input,
+                        &mut self.commands,
+                    );
+                    if !new_sizes.is_empty() && new_sizes != self.last_pane_sizes {
+                        self.last_pane_sizes = new_sizes;
+                        ctx.request_repaint();
+                    }
                 };
-                let new_sizes = draw_multi_pane_viewport(
-                    ui,
-                    &mut self.state,
-                    &mut self.tile_cache,
-                    &render_input,
-                    &mut self.commands,
+                let rect = ui.available_rect_before_wrap();
+                let mut volume_rect = rect;
+                match self.state.view_mode {
+                    ViewMode::Map2D => return draw_map(ui, &mut self.state),
+                    ViewMode::Volume3D => self.state.hover_lat_lon = None,
+                    ViewMode::Split2D3D => {
+                        let split = rect.left() + rect.width() * 0.52;
+                        let mut left = rect;
+                        left.max.x = split;
+                        volume_rect.min.x = split;
+                        let mut map =
+                            ui.new_child(egui::UiBuilder::new().id_salt("map").max_rect(left));
+                        map.shrink_clip_rect(left);
+                        draw_map(&mut map, &mut self.state);
+                    }
+                }
+                let mut volume = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("volume")
+                        .max_rect(volume_rect),
                 );
-                if !new_sizes.is_empty() && new_sizes != self.last_pane_sizes {
-                    self.last_pane_sizes = new_sizes;
+                volume.shrink_clip_rect(volume_rect);
+                let label = current_frame_arc.as_ref().map_or_else(
+                    || "No scan loaded".into(),
+                    |f| format!("{} · {}", f.site_id, f.timestamp_utc.format("%H:%M:%S UTC")),
+                );
+                let texture = self.engine.vol3d_texture_id();
+                let out = view3d::draw_volume_3d_panel(
+                    &mut volume,
+                    &mut self.state.camera_3d,
+                    &mut self.state.volume_3d_params,
+                    texture,
+                    self.engine.last_vol3d_us,
+                    self.engine.last_vol3d_cuda,
+                    &label,
+                );
+                self.engine
+                    .ensure_volume_3d_texture(&ctx, &self.state, out.desired_size);
+                if texture != self.engine.vol3d_texture_id()
+                    || out.camera_changed
+                    || out.params_changed
+                {
                     ctx.request_repaint();
                 }
             });
+
+        // The map may have updated the baseline this frame. Update the dock's
+        // existing texture before egui submits the paint commands.
+        if let Some(action) = rhi
+            && self.state.rhi_open
+        {
+            let texture = self.engine.rhi_texture_id();
+            self.engine
+                .ensure_rhi_texture(&ctx, &self.state, action.desired_size);
+            if texture != self.engine.rhi_texture_id() || action.params_changed {
+                ctx.request_repaint();
+            }
+        }
 
         // 6. Modals (Ctrl+K Global Site Picker, Historical Archive Bulk Loader, NWS Alert Bulletin).
         draw_site_picker_modal(&ctx, &mut self.state, &mut self.commands);
         draw_archive_modal(&ctx, &mut self.state, &mut self.commands);
         draw_alert_inspector_modal(&ctx, &mut self.state, &alerts);
+
+        if let Some(action) = arwen_modal::draw_arwen_studio_modal(
+            &ctx,
+            &mut self.state.arwen_modal_open,
+            &mut self.state.arwen_config,
+            &self.engine.arwen_status,
+            telemetry.vram_total_mb as f32 / 1024.0,
+        ) {
+            self.commands.push(match action {
+                ArwenModalAction::StartSim => UiCommand::StartArwenSim,
+                ArwenModalAction::StopSim => UiCommand::StopArwenSim,
+                ArwenModalAction::SwitchToLiveRadar => {
+                    self.state.arwen_modal_open = false;
+                    UiCommand::FetchLiveNow
+                }
+                ArwenModalAction::ProbeExternalArwen => UiCommand::ProbeArwenEnv,
+                ArwenModalAction::CopyTilesToml(text) => UiCommand::CopyText(text),
+            });
+        }
 
         // 7. Execute any queued commands asynchronously.
         let cmds: Vec<UiCommand> = self.commands.drain(..).collect();
@@ -297,4 +410,71 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(RecastScopeApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+
+    #[test]
+    fn shortcuts_switch_views_and_rhi_drag_uses_the_second_pane() {
+        let ctx = egui::Context::default();
+        theme::apply_radarscope_theme(&ctx);
+        let mut state = UiState::default();
+        let engine = RadarEngine::new(&mut state, ctx.clone());
+        state.overlays.show_basemap = false;
+        state.show_right_drawer = false;
+        state.layout = PaneLayout::Dual;
+        let mut app = RecastScopeApp {
+            engine,
+            state,
+            tile_cache: TileTextureCache::new(),
+            last_pane_sizes: vec![(0, (480, 520)), (1, (480, 520))],
+            last_step_at: Instant::now(),
+            commands: Vec::new(),
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut tick = |app: &mut RecastScopeApp, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        };
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        tick(&mut app, vec![]);
+        for expected in [ViewMode::Split2D3D, ViewMode::Volume3D, ViewMode::Map2D] {
+            tick(&mut app, vec![key(Key::Num3, true), key(Key::Num3, false)]);
+            assert_eq!(app.state.view_mode, expected);
+            assert!(app.engine.vol3d_texture_id().is_some());
+        }
+        tick(&mut app, vec![key(Key::X, true), key(Key::X, false)]);
+        assert!(app.state.rhi_open && app.state.rhi_drawing);
+        let camera = app.state.camera;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (a, b) = (pos2(600.0, 160.0), pos2(810.0, 250.0));
+        tick(&mut app, vec![Event::PointerMoved(a), button(a, true)]);
+        tick(&mut app, vec![Event::PointerMoved(b)]);
+        tick(&mut app, vec![button(b, false)]);
+        assert_eq!(app.state.active_pane, 1);
+        assert_eq!(app.state.camera, camera);
+        assert!(app.state.rhi_open && !app.state.rhi_drawing);
+        let line = app.state.rhi_line.unwrap();
+        assert!(line.start_lon < line.end_lon && line.start_lat > line.end_lat);
+        assert!(app.engine.rhi_texture_id().is_some());
+    }
 }
