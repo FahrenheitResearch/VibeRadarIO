@@ -1,0 +1,457 @@
+//! SPC-style controls and domain maxima for a live ArWen snapshot.
+
+use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
+use rs_core::{MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset};
+
+use crate::theme::{
+    ACCENT_CYAN, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_ACTIVE, BG_PANEL, BG_SURFACE, TEXT_MUTED,
+    TEXT_PRIMARY, pill_badge,
+};
+
+#[derive(Debug, Default)]
+pub struct MesoPanelAction {
+    pub changed: bool,
+    pub open_arwen_studio: bool,
+    pub clear_sounding: bool,
+}
+
+const SOUNDING_HINT: &str = "Click anywhere on map for live ArWen Skew-T & Hodograph";
+const LAUNCH: &str = "Launch HRRR 1 km / WoFS-RDA";
+
+/// Draw before the central map. A live grid keeps the controls available in radar-only mode.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Entry point for the host map UI")
+)]
+pub fn draw_meso_toolbar(
+    ui: &mut egui::Ui,
+    settings: &mut MesoOverlaySettings,
+    grid: Option<&MesoGrid2D>,
+    has_sounding: bool,
+) -> MesoPanelAction {
+    let mut action = MesoPanelAction::default();
+    if !settings.enabled && grid.is_none() {
+        return action;
+    }
+
+    let before = *settings;
+    egui::Panel::top("meso_analysis_bar")
+        .min_size(34.0)
+        .frame(
+            Frame::new()
+                .fill(BG_PANEL)
+                .inner_margin(Margin::symmetric(8, 6)),
+        )
+        .show_inside(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+            ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.horizontal_wrapped(|ui| {
+                for &preset in MesoPreset::ALL {
+                    let label = match preset {
+                        MesoPreset::SupercellStp => "Supercell",
+                        MesoPreset::InstabilityCape => "MLCAPE",
+                        MesoPreset::KinematicsShear => "Shear/SRH",
+                        MesoPreset::SurfaceTempTd => "Surface",
+                        MesoPreset::UpdraftHelicity => "UH",
+                        MesoPreset::RadarOnly => "Off",
+                    };
+                    // Derive the highlight from the same rules as the click, including barbs.
+                    let mut candidate = before;
+                    preset.apply(&mut candidate);
+                    if pill(ui, label, candidate == before)
+                        .on_hover_text(preset.label())
+                        .clicked()
+                    {
+                        *settings = candidate;
+                    }
+                }
+                ui.separator();
+                let fill_changed = field_combo(ui, "Fill", &mut settings.fill_field);
+                let contour_changed = field_combo(ui, "Contour", &mut settings.contour_field);
+                if fill_changed || contour_changed {
+                    settings.enabled = true;
+                }
+                if pill(ui, "Wind Barbs", settings.show_wind_barbs).clicked() {
+                    settings.show_wind_barbs = !settings.show_wind_barbs;
+                    settings.enabled = true;
+                }
+                opacity_slider(ui, &mut settings.opacity);
+                ui.separator();
+                if pill(ui, "📍 Sounding", settings.sounding_click_mode)
+                    .on_hover_text(SOUNDING_HINT)
+                    .clicked()
+                {
+                    settings.sounding_click_mode = !settings.sounding_click_mode;
+                }
+                if has_sounding {
+                    action.clear_sounding = pill(ui, "Clear", false)
+                        .on_hover_text("Clear sounding")
+                        .clicked();
+                }
+                if let Some(grid) = grid {
+                    draw_maxima(ui, grid);
+                } else {
+                    ui.label(
+                        RichText::new("No live ArWen mesoanalysis grid yet —")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    action.open_arwen_studio = ui
+                        .add(
+                            egui::Button::new(RichText::new(LAUNCH).size(11.5).color(ACCENT_CYAN))
+                                .fill(BG_ACTIVE)
+                                .corner_radius(11),
+                        )
+                        .clicked();
+                }
+            });
+            // The first pass after wrapping is clipped to the previous panel height.
+            if ui.min_rect().bottom() > ui.clip_rect().bottom() {
+                ui.ctx().request_discard("mesoanalysis toolbar wrapped");
+            }
+        });
+    action.changed = *settings != before;
+    action
+}
+
+fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
+    let text =
+        RichText::new(label)
+            .size(11.5)
+            .color(if active { ACCENT_CYAN } else { TEXT_PRIMARY });
+    let mut button = egui::Button::new(text).selected(active).corner_radius(11);
+    if active {
+        button = button.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
+    }
+    ui.add(button)
+}
+
+// Keep the label and its widget together when wrapping to the next row.
+fn field_combo(ui: &mut Ui, label: &str, field: &mut Option<MesoField>) -> bool {
+    let before = *field;
+    ui.allocate_ui_with_layout(
+        vec2(130.0, ui.spacing().interact_size.y),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(label).small().color(TEXT_MUTED));
+            egui::ComboBox::from_id_salt(label)
+                .width(80.0)
+                .height(340.0)
+                .selected_text(RichText::new(field.map_or("None", MesoField::code)).size(11.5))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(field, None, "None");
+                    for &choice in MesoField::ALL {
+                        ui.selectable_value(field, Some(choice), choice.code())
+                            .on_hover_text(choice.label());
+                    }
+                });
+        },
+    );
+    *field != before
+}
+
+fn opacity_slider(ui: &mut Ui, opacity: &mut f32) {
+    ui.allocate_ui_with_layout(
+        vec2(160.0, ui.spacing().interact_size.y),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new("Opacity").small().color(TEXT_MUTED));
+            ui.spacing_mut().slider_width = 64.0;
+            let mut percent = *opacity * 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut percent, 20.0..=100.0)
+                        .fixed_decimals(0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                *opacity = percent / 100.0;
+            }
+        },
+    );
+}
+
+// Amber, red and magenta display breaks in each field's native units.
+const BADGES: [(MesoField, &str, [f32; 3]); 4] = [
+    (MesoField::SbCape, "CAPE", [2000.0, 4000.0, 5000.0]),
+    (MesoField::Srh01, "SRH", [150.0, 300.0, 450.0]),
+    (MesoField::Stp, "STP", [1.0, 3.0, 6.0]),
+    (MesoField::Uh25, "UH", [50.0, 100.0, 200.0]),
+];
+const MAGENTA: Color32 = Color32::from_rgb(232, 121, 249);
+
+fn draw_maxima(ui: &mut Ui, grid: &MesoGrid2D) {
+    // A snapshot can contain millions of cells. Scan once per grid, outside the UI data lock.
+    let cache_id = ui.id().with("domain_maxima");
+    let cached = ui.data(|data| data.get_temp::<(u64, [f32; 4])>(cache_id));
+    let maxima = match cached {
+        Some((id, values)) if id == grid.id => values,
+        _ => {
+            let values = BADGES.map(|(field, ..)| grid.max_value(field));
+            ui.data_mut(|data| data.insert_temp(cache_id, (grid.id, values)));
+            values
+        }
+    };
+    for ((field, label, [amber, red, magenta]), value) in BADGES.into_iter().zip(maxima) {
+        let color = if !value.is_finite() {
+            TEXT_MUTED
+        } else if value >= magenta {
+            MAGENTA
+        } else if value >= red {
+            ACCENT_WARN_TOR
+        } else if value >= amber {
+            ACCENT_WARN_SVR
+        } else {
+            TEXT_PRIMARY
+        };
+        let text = if !value.is_finite() {
+            format!("MAX {label} —")
+        } else if field == MesoField::Stp {
+            format!("MAX {label} {value:.1}")
+        } else {
+            format!("MAX {label} {value:.0}")
+        };
+        ui.allocate_ui_with_layout(
+            vec2(100.0, ui.spacing().interact_size.y),
+            Layout::left_to_right(Align::Center),
+            |ui| pill_badge(ui, &text, BG_SURFACE, color),
+        )
+        .response
+        .on_hover_text(format!("{} {}", field.label(), field.unit()).trim_end());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    fn grid() -> MesoGrid2D {
+        MesoGrid2D {
+            id: 1,
+            nx: 2,
+            ny: 1,
+            dx_m: 1000.0,
+            timestamp_utc: chrono::DateTime::UNIX_EPOCH,
+            source_label: "test".into(),
+            lats: vec![35.0; 2],
+            lons: vec![-97.0, -96.99],
+            lat_min: 35.0,
+            lat_max: 35.0,
+            lon_min: -97.0,
+            lon_max: -96.99,
+            u10_mps: vec![0.0; 2],
+            v10_mps: vec![0.0; 2],
+            u500_mps: vec![0.0; 2],
+            v500_mps: vec![0.0; 2],
+            refl_comp_dbz: vec![0.0; 2],
+            sbcape: vec![f32::NAN, 2750.0],
+            mlcape: vec![1500.0; 2],
+            sbcin: vec![0.0; 2],
+            srh01: vec![320.0, 100.0],
+            srh03: vec![400.0; 2],
+            shear06_kt: vec![0.0; 2],
+            stp: vec![1.0, 6.26],
+            uh25: vec![43.0, -100.0],
+            t2_f: vec![0.0; 2],
+            td2_f: vec![0.0; 2],
+            mslp_hpa: vec![1000.0; 2],
+            wind10_kt: vec![0.0; 2],
+        }
+    }
+
+    struct Toolbar {
+        ctx: egui::Context,
+        settings: MesoOverlaySettings,
+        grid: Option<MesoGrid2D>,
+        has_sounding: bool,
+        width: f32,
+        height: f32,
+    }
+
+    impl Toolbar {
+        fn new(width: f32) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::apply_radarscope_theme(&ctx);
+            Self {
+                ctx,
+                settings: MesoOverlaySettings::default(),
+                grid: Some(grid()),
+                has_sounding: false,
+                width,
+                height: 0.0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> (FullOutput, MesoPanelAction) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut action = MesoPanelAction::default();
+            let output = self.ctx.run_ui(input, |ui| {
+                let top = ui.cursor().top();
+                action = draw_meso_toolbar(
+                    ui,
+                    &mut self.settings,
+                    self.grid.as_ref(),
+                    self.has_sounding,
+                );
+                self.height = ui.cursor().top() - top;
+            });
+            (output, action)
+        }
+
+        fn click(&mut self, label: &str) -> MesoPanelAction {
+            let output = self.frame(vec![]).0;
+            let pos = text(&output, label).visual_bounding_rect().center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(pos), button(true), button(false)])
+                .1
+        }
+    }
+
+    fn text<'a>(output: &'a FullOutput, label: &str) -> &'a egui::epaint::TextShape {
+        for shape in &output.shapes {
+            if let Shape::Text(t) = &shape.shape
+                && t.galley.text() == label
+            {
+                assert!(
+                    shape.clip_rect.contains_rect(t.visual_bounding_rect()),
+                    "clipped {label}"
+                );
+                return t;
+            }
+        }
+        panic!("missing {label}");
+    }
+
+    #[test]
+    fn every_preset_applies_and_highlights_its_overlay() {
+        let mut bar = Toolbar::new(1600.0);
+        for (label, preset) in [
+            ("Supercell", MesoPreset::SupercellStp),
+            ("MLCAPE", MesoPreset::InstabilityCape),
+            ("Shear/SRH", MesoPreset::KinematicsShear),
+            ("Surface", MesoPreset::SurfaceTempTd),
+            ("UH", MesoPreset::UpdraftHelicity),
+            ("Off", MesoPreset::RadarOnly),
+        ] {
+            let mut expected = bar.settings;
+            preset.apply(&mut expected);
+            assert!(bar.click(label).changed, "{label}");
+            assert_eq!(bar.settings, expected);
+            let (output, idle) = bar.frame(vec![]);
+            assert!(!idle.changed);
+            assert_eq!(
+                text(&output, label).galley.job.sections[0].format.color,
+                ACCENT_CYAN
+            );
+        }
+    }
+
+    #[test]
+    fn badges_show_finite_domain_maxima_and_refresh_on_new_grid() {
+        let mut bar = Toolbar::new(1600.0);
+        let (output, _) = bar.frame(vec![]);
+        assert_eq!(bar.height, 34.0);
+        for (label, color) in [
+            ("MAX CAPE 2750", ACCENT_WARN_SVR),
+            ("MAX SRH 320", ACCENT_WARN_TOR),
+            ("MAX STP 6.3", MAGENTA),
+            ("MAX UH 43", TEXT_PRIMARY),
+        ] {
+            assert_eq!(
+                text(&output, label).galley.job.sections[0].format.color,
+                color
+            );
+        }
+        let next = bar.grid.as_mut().unwrap();
+        next.id += 1;
+        next.sbcape.fill(f32::NAN);
+        next.uh25[1] = 265.0;
+        bar.width = 360.0;
+        let (wrapped, _) = bar.frame(vec![]);
+        assert!(bar.height > 34.0);
+        text(&wrapped, "MAX CAPE —");
+        text(&wrapped, "MAX UH 265");
+    }
+
+    #[test]
+    fn empty_grid_is_hidden_until_enabled_then_launches_studio() {
+        let mut bar = Toolbar::new(480.0);
+        bar.grid = None;
+        let (_, idle) = bar.frame(vec![]);
+        assert_eq!(bar.height, 0.0);
+        assert!(!idle.open_arwen_studio);
+        bar.settings.enabled = true;
+        let (out, idle) = bar.frame(vec![]);
+        text(&out, "No live ArWen mesoanalysis grid yet —");
+        assert!(!idle.open_arwen_studio);
+        let action = bar.click(LAUNCH);
+        assert!(action.open_arwen_studio);
+        assert!(!action.changed && !action.clear_sounding);
+    }
+
+    #[test]
+    fn opacity_drag_stops_at_twenty_and_one_hundred_percent() {
+        let mut bar = Toolbar::new(800.0);
+        let output = bar.frame(vec![]).0;
+        let handle = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(circle) => Some(circle.center),
+                _ => None,
+            })
+            .expect("slider handle");
+        bar.frame(vec![
+            Event::PointerMoved(handle),
+            Event::PointerButton {
+                pos: handle,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        for (offset, expected) in [(-100.0, 0.2), (100.0, 1.0)] {
+            let (_, action) = bar.frame(vec![Event::PointerMoved(handle + vec2(offset, 0.0))]);
+            assert!(action.changed);
+            assert_eq!(bar.settings.opacity, expected);
+        }
+    }
+
+    #[test]
+    fn custom_fields_barbs_and_sounding_actions_are_independent() {
+        let mut bar = Toolbar::new(800.0);
+        bar.click("STP");
+        let menu = bar.frame(vec![]).0;
+        text(&menu, "None");
+        for field in MesoField::ALL {
+            text(&menu, field.code());
+        }
+        assert!(bar.click("T2M").changed);
+        assert_eq!(bar.settings.fill_field, Some(MesoField::Temp2m));
+        assert!(bar.settings.enabled);
+        bar.click("SRH01");
+        assert!(bar.click("None").changed);
+        assert_eq!(bar.settings.contour_field, None);
+        assert!(bar.click("Wind Barbs").changed);
+        assert!(!bar.settings.show_wind_barbs);
+        assert!(bar.click("📍 Sounding").changed);
+        assert!(bar.settings.sounding_click_mode);
+        bar.has_sounding = true;
+        let action = bar.click("Clear");
+        assert!(action.clear_sounding && !action.changed);
+        assert!(bar.click("📍 Sounding").changed);
+        assert!(!bar.settings.sounding_click_mode);
+    }
+}

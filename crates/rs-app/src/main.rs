@@ -5,6 +5,7 @@ mod chrome;
 mod colorbar;
 mod engine;
 mod meso_overlay;
+mod meso_panel;
 mod modals;
 mod overlays;
 mod rhi_panel;
