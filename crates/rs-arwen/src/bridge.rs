@@ -650,11 +650,11 @@ mod tests {
     fn launch_contract() {
         let cfg = ArwenRunConfig::default();
         let [(_, toml), (_, wps), (_, plan)] = launch_files(&cfg);
-        assert!(toml.contains("mp_physics = 8"));
-        assert!(toml.contains("history_interval_s = 120"));
+        assert!(toml.contains("mp_physics = 18"));
+        assert!(toml.contains("history_interval_s = 300"));
         assert!(toml.contains("[tiles]\nmode = \"auto\""));
         assert!(toml.contains("REFL_10CM"));
-        assert!(wps.contains("e_we = 321"));
+        assert!(wps.contains("e_we = 241"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&plan).unwrap()["config"]["path"],
             CONFIG

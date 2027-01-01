@@ -45,6 +45,35 @@ pub struct WrfFullState3D {
 }
 
 impl WrfFullState3D {
+    /// Borrow this decoded 3D WRF state directly as a zero-copy [`crate::meso_compute::ThermoColumnGrid`]
+    /// for Rayon real-time mesoanalysis and point sounding extraction.
+    pub fn as_thermo_view(&self) -> crate::meso_compute::ThermoColumnGrid<'_> {
+        crate::meso_compute::ThermoColumnGrid {
+            nx: self.nx,
+            ny: self.ny,
+            nz: self.nz,
+            dx_m: self.dx_m,
+            timestamp_utc: self.timestamp_utc,
+            source_label: &self.source_label,
+            lats: &self.lats,
+            lons: &self.lons,
+            hgt_m: &self.hgt_m,
+            t2_k: &self.t2_k,
+            q2_kgkg: &self.q2_kgkg,
+            psfc_pa: &self.psfc_pa,
+            u10_mps: &self.u10_mps,
+            v10_mps: &self.v10_mps,
+            z_agl_m: &self.z_agl_m,
+            p_pa: &self.p_pa,
+            t_k: &self.t_k,
+            qv_kgkg: &self.qv_kgkg,
+            u_mps: &self.u_mps,
+            v_mps: &self.v_mps,
+            w_mps: &self.w_mps,
+            refl_dbz: &self.refl_dbz,
+        }
+    }
+
     /// The forward operator uses one MSL altitude per level and places the
     /// origin halfway between the outermost samples (including even grids).
     pub fn to_radar_model_grid(&self) -> ModelGrid3D {

@@ -13,8 +13,9 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use rs_core::{
     BackendTelemetry, Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams,
-    DetectionKind, DetectionMarker, MercatorCamera, Product, RenderParams, Volume3DParams,
-    destination_lat_lon, haversine_bearing_km, lut_for_product, merc_norm_to_lat_lon,
+    DetectionKind, DetectionMarker, MercatorCamera, MesoField, MesoGrid2D, Product, RenderParams,
+    Volume3DParams, destination_lat_lon, haversine_bearing_km, lut_for_product,
+    merc_norm_to_lat_lon,
 };
 
 pub use driver::CudaError;
@@ -100,6 +101,7 @@ struct CudaEngineInner {
 
     volume3d: Option<volume3d::Volume3dGpu>,
     derived: Option<derived::DerivedGpu>,
+    meso: Option<meso::MesoGpu>,
 
     ptx_kernel_launches: u64,
     last_render_us: f64,
@@ -115,6 +117,9 @@ impl Drop for CudaEngineInner {
         }
         if let Some(mut der) = self.derived.take() {
             der.destroy(&self.driver);
+        }
+        if let Some(mut meso) = self.meso.take() {
+            meso.destroy(&self.driver);
         }
         self.vram_ring.clear(&self.driver);
         let _ = self.driver.mem_free(self.d_out_rgba);
@@ -487,6 +492,7 @@ impl CudaEngine {
 
         let volume3d = volume3d::Volume3dGpu::new(&driver).ok();
         let derived = derived::DerivedGpu::new(&driver).ok();
+        let meso = meso::MesoGpu::new(&driver).ok();
 
         Ok(Self {
             inner: Mutex::new(CudaEngineInner {
@@ -525,6 +531,7 @@ impl CudaEngine {
                 detect_buf_cap: 0,
                 volume3d,
                 derived,
+                meso,
                 ptx_kernel_launches: 0,
                 last_render_us: 0.0,
                 last_detect_us: 0.0,
@@ -1256,6 +1263,49 @@ impl CudaEngine {
         let mut inner = self.inner.lock();
         if let Some(v3d) = inner.volume3d.as_mut() {
             v3d.invalidate();
+        }
+        if let Some(meso) = inner.meso.as_mut() {
+            meso.invalidate();
+        }
+    }
+
+    /// Render a real-time ArWen mesoanalysis field (`MesoGrid2D`) in Mercator on CUDA PTX.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_meso_mercator(
+        &self,
+        grid: &MesoGrid2D,
+        field: MesoField,
+        camera: &MercatorCamera,
+        width: u32,
+        height: u32,
+        opacity: f32,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<f64, CudaError> {
+        let mut inner = self.inner.lock();
+        inner.bind_ctx()?;
+        let CudaEngineInner {
+            driver,
+            meso,
+            ptx_kernel_launches,
+            last_error,
+            ..
+        } = &mut *inner;
+        let Some(m) = meso.as_mut() else {
+            return Err(CudaError::InvalidArgument(
+                "mesoanalysis PTX module unavailable".to_owned(),
+            ));
+        };
+        match m.render_meso_mercator(driver, grid, field, camera, width, height, opacity, out_rgba)
+        {
+            Ok((us, launches)) => {
+                *ptx_kernel_launches += launches;
+                *last_error = None;
+                Ok(us)
+            }
+            Err(e) => {
+                *last_error = Some(e.to_string());
+                Err(e)
+            }
         }
     }
 }

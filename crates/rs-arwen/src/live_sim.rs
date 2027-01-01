@@ -362,6 +362,7 @@ mod tests {
     fn simulator(scenario_idx: usize) -> LiveWeatherSimulator {
         LiveWeatherSimulator::new(&ArwenRunConfig {
             scenario_idx,
+            scan_interval_min: 2.0,
             ..Default::default()
         })
     }
