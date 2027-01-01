@@ -1,9 +1,10 @@
 //! One WRF history frame for both mesoanalysis and the radar forward operator.
-//! Only the requested frame of each variable is read, even for interleaved records.
+//! Classic records are sought directly. NetCDF-4 fields are inflated in parallel.
 
 use crate::wrfout_reader::ModelGrid3D;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rayon::prelude::*;
+use recast_radar_hdf5::{H5File, Values};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -120,11 +121,31 @@ impl WrfFullState3D {
     }
 }
 
-/// Count the declared WRF Time samples without reading field data.
+/// Dispatch once, retaining seek-based access for classic histories.
+pub(crate) fn with_history<T>(
+    path: &Path,
+    classic: impl FnOnce(File) -> io::Result<T>,
+    hdf: impl FnOnce(&H5File<'_>) -> io::Result<T>,
+) -> Result<T, String> {
+    let read = || {
+        let mut file = File::open(path)?;
+        let magic = bytes::<8>(&mut file)?;
+        file.rewind()?;
+        if &magic == b"\x89HDF\r\n\x1a\n" {
+            let mut buf = Vec::with_capacity(file.metadata()?.len() as usize);
+            file.read_to_end(&mut buf)?;
+            let h = H5File::open(&buf).map_err(|e| invalid(e.to_string()))?;
+            hdf(&h)
+        } else {
+            classic(file)
+        }
+    };
+    read().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Count the declared WRF Time samples without inflating field data.
 pub fn wrfout_num_times(path: &Path) -> Result<usize, String> {
-    History::open(path)
-        .map(|h| h.times)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    with_history(path, |f| Ok(History::open(f)?.times), hdf_times)
 }
 
 /// Select a zero-based Time sample, defaulting to the last record. Missing
@@ -133,9 +154,119 @@ pub fn read_wrfout_full_state(
     path: &Path,
     time_index: Option<usize>,
 ) -> Result<WrfFullState3D, String> {
-    History::open(path)
-        .and_then(|h| h.decode(path, time_index))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    with_history(
+        path,
+        |file| {
+            let mut h = History::open(file)?;
+            h.frame = select_frame(h.times, time_index)?;
+            let timestamp = h.timestamp()?;
+            let dx = h.dx;
+            h.decode(path, timestamp, dx)
+        },
+        |file| decode_hdf(file, path, time_index),
+    )
+}
+
+fn select_frame(times: usize, index: Option<usize>) -> io::Result<usize> {
+    let i = index.unwrap_or_else(|| times.saturating_sub(1));
+    if i >= times {
+        return Err(invalid(format!("time index {i} outside 0..{times}")));
+    }
+    Ok(i)
+}
+
+fn timestamp(buf: &[u8]) -> io::Result<DateTime<Utc>> {
+    let value = std::str::from_utf8(buf).map_err(|_| invalid("invalid Times text"))?;
+    NaiveDateTime::parse_from_str(value.trim_end_matches(['\0', ' ']), "%Y-%m-%d_%H:%M:%S")
+        .map(|t| t.and_utc())
+        .map_err(|_| invalid(format!("invalid WRF timestamp {value:?}")))
+}
+
+fn hdf_times(file: &H5File<'_>) -> io::Result<usize> {
+    let info = file
+        .dataset_info("/Times")
+        .map_err(|e| invalid(format!("Times: {e}")))?;
+    match info.dims.as_slice() {
+        &[n, 1..=128] | &[n] => Ok(n),
+        _ => Err(invalid("expected Times[Time, DateStrLen]")),
+    }
+}
+
+pub(crate) fn decode_hdf(
+    file: &H5File<'_>,
+    path: &Path,
+    index: Option<usize>,
+) -> io::Result<WrfFullState3D> {
+    let times = hdf_times(file)?;
+    let frame = select_frame(times, index)?;
+    let data = file
+        .dataset("/Times")
+        .map_err(|e| invalid(format!("Times: {e}")))?;
+    let date = match data.values {
+        Values::FixedStrings { bytes, .. } | Values::U8(bytes) => {
+            let width = bytes.len() / times;
+            if !(1..=128).contains(&width) {
+                return Err(invalid("invalid WRF Times"));
+            }
+            timestamp(&bytes[frame * width..(frame + 1) * width])?
+        }
+        Values::VarStrings(values) if values.len() == times => timestamp(values[frame].as_bytes())?,
+        _ => return Err(invalid("invalid WRF Times")),
+    };
+    let dx = file
+        .attr("/", "DX")
+        .and_then(|a| a.as_f64())
+        .map(|v| v as f32);
+    // Read only the requested meteorological fields, never the hundreds of
+    // unrelated diagnostics. Move single-frame f32 buffers directly into the state.
+    let mut fields: HdfFields = crate::meso_history_vars()
+        .par_iter()
+        .filter(|key| file.has_object(&format!("/{key}")))
+        .map(|&key| {
+            let data = file
+                .dataset(&format!("/{key}"))
+                .map_err(|e| invalid(format!("{key}: {e}")))?;
+            let rank = match key {
+                "XLAT" | "XLONG" | "HGT" | "T2" | "Q2" | "PSFC" | "U10" | "V10" => 2,
+                _ => 3,
+            };
+            let (shape, i) = match data.dims.as_slice() {
+                shape if shape.len() == rank => (shape, 0),
+                [n, shape @ ..] if *n == times && shape.len() == rank => (shape, frame),
+                _ => return Err(invalid(format!("unexpected {key} shape {:?}", data.dims))),
+            };
+            let n = shape.iter().product::<usize>();
+            let range = i * n..(i + 1) * n;
+            let values = match data.values {
+                Values::F32(v) if v.len() == n => v,
+                Values::F32(v) => v[range].to_vec(),
+                v if v.is_numeric() => range
+                    .map(|j| {
+                        v.get_f64(j)
+                            .map(|x| x as f32)
+                            .ok_or_else(|| invalid(format!("incomplete {key}")))
+                    })
+                    .collect::<io::Result<_>>()?,
+                _ => return Err(invalid(format!("expected a numeric {key} field"))),
+            };
+            Ok((key, (shape.to_vec(), values)))
+        })
+        .collect::<io::Result<_>>()?;
+    fields.decode(path, date, dx)
+}
+
+type HdfFields = HashMap<&'static str, (Vec<usize>, Vec<f32>)>;
+
+impl Fields for HdfFields {
+    fn shape(&self, key: &str) -> Option<&[usize]> {
+        self.get(key).map(|(shape, _)| shape.as_slice())
+    }
+
+    fn read(&mut self, key: &str, _: usize) -> io::Result<Vec<f32>> {
+        self.remove(key)
+            .map(|(_, v)| v)
+            .ok_or_else(|| invalid(format!("missing {key}")))
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -223,8 +354,7 @@ struct History {
 }
 
 impl History {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+    fn open(file: File) -> io::Result<Self> {
         let len = file.metadata()?.len();
         let mut r = BufReader::new(file);
         let wide = match &bytes(&mut r)? {
@@ -368,22 +498,17 @@ impl History {
         self.locate("Times")?;
         let mut buf = [0; 128];
         self.r.read_exact(&mut buf[..len])?;
-        let value = std::str::from_utf8(&buf[..len]).map_err(|_| invalid("invalid Times text"))?;
-        NaiveDateTime::parse_from_str(value.trim_end_matches(['\0', ' ']), "%Y-%m-%d_%H:%M:%S")
-            .map(|t| t.and_utc())
-            .map_err(|_| invalid(format!("invalid WRF timestamp {value:?}")))
+        timestamp(&buf[..len])
+    }
+}
+
+impl Fields for History {
+    fn shape(&self, key: &str) -> Option<&[usize]> {
+        self.vars.get(key).map(|var| var.shape.as_slice())
     }
 
-    fn field(&mut self, key: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
-        let var = self.variable(key)?;
-        if var.shape != shape {
-            return Err(invalid(format!(
-                "expected {key}{shape:?}, found {:?}",
-                var.shape
-            )));
-        }
+    fn read(&mut self, key: &str, n: usize) -> io::Result<Vec<f32>> {
         let ty = self.locate(key)?;
-        let n = shape.iter().product();
         match ty {
             1 => values(&mut self.r, n, |b| i8::from_be_bytes(b) as f32),
             3 => values(&mut self.r, n, |b| i16::from_be_bytes(b) as f32),
@@ -393,16 +518,34 @@ impl History {
             _ => Err(invalid(format!("expected a numeric {key} field"))),
         }
     }
+}
+
+/// Everything downstream of record selection is identical for both containers.
+trait Fields {
+    fn shape(&self, key: &str) -> Option<&[usize]>;
+    fn read(&mut self, key: &str, n: usize) -> io::Result<Vec<f32>>;
+
+    fn field(&mut self, key: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
+        let actual = self
+            .shape(key)
+            .ok_or_else(|| invalid(format!("missing {key}")))?;
+        if actual != shape {
+            return Err(invalid(format!(
+                "expected {key}{shape:?}, found {actual:?}"
+            )));
+        }
+        self.read(key, shape.iter().product())
+    }
 
     fn optional(&mut self, key: &str, shape: &[usize]) -> io::Result<Option<Vec<f32>>> {
-        self.vars
-            .contains_key(key)
+        self.shape(key)
+            .is_some()
             .then(|| self.field(key, shape))
             .transpose()
     }
 
     fn wind(&mut self, key: &str, shape: [usize; 3], axis: usize) -> io::Result<Vec<f32>> {
-        if self.variable(key)?.shape == shape {
+        if self.shape(key) == Some(&shape) {
             return self.field(key, &shape);
         }
         let mut faces = shape;
@@ -420,22 +563,21 @@ impl History {
             .collect())
     }
 
-    fn decode(mut self, path: &Path, time_index: Option<usize>) -> io::Result<WrfFullState3D> {
-        self.frame = time_index.unwrap_or_else(|| self.times.saturating_sub(1));
-        if self.frame >= self.times {
-            return Err(invalid(format!(
-                "time index {} outside 0..{}",
-                self.frame, self.times
-            )));
-        }
-        let timestamp_utc = self.timestamp()?;
-        let dx_m = self
-            .dx
+    fn decode(
+        &mut self,
+        path: &Path,
+        timestamp_utc: DateTime<Utc>,
+        dx: Option<f32>,
+    ) -> io::Result<WrfFullState3D> {
+        let dx_m = dx
             .filter(|dx| dx.is_finite() && *dx > 0.0)
             .ok_or_else(|| invalid("missing or invalid DX"))?;
-        let &[nz, ny, nx] = self.variable("T")?.shape.as_slice() else {
+        let Some(&[nz, ny, nx]) = self.shape("T") else {
             return Err(invalid("expected T[z, y, x]"));
         };
+        if nz == 0 || ny == 0 || nx == 0 {
+            return Err(invalid("empty WRF grid"));
+        }
         let shape = [nz, ny, nx];
         let surface = [ny, nx];
         let plane = nx * ny;
@@ -632,6 +774,90 @@ mod tests {
     }
 
     use super::wrfout_fixture::{DATES, fixture};
+
+    // Write identical classic and HDF5 fields, including static HGT, real
+    // NC_CHAR timestamps, multiple times, face dimensions and optional data.
+    fn as_hdf(path: &Path) -> Vec<u8> {
+        use recast_radar_hdf5::{
+            CharSet, StringPadding,
+            write::{Data, Layout, NewDataset, Value, Writer},
+        };
+        let mut h = History::open(File::open(path).unwrap()).unwrap();
+        let mut writer = Writer::new();
+        let root = writer.root();
+        writer
+            .add_attribute(root, "DX", Value::scalar(Data::F32(vec![750.])))
+            .unwrap();
+        let chars = Data::FixedStrings {
+            bytes: DATES.concat().into_bytes(),
+            size: 1,
+            padding: StringPadding::NullPad,
+            charset: CharSet::Ascii,
+        };
+        writer
+            .add_dataset(
+                root,
+                "Times",
+                NewDataset::new(Value::array(chars, vec![3, 19]), Layout::Contiguous),
+            )
+            .unwrap();
+        for &key in crate::meso_history_vars() {
+            let Some(var) = h.vars.get(key) else { continue };
+            let shape = var.shape.clone();
+            let times = if var.timed { h.times } else { 1 };
+            let mut dims: Vec<_> = shape.iter().map(|&n| n as u64).collect();
+            let layout = if var.timed {
+                dims.insert(0, times as u64);
+                let mut chunk = dims.clone();
+                chunk[0] = 1;
+                Layout::Chunked {
+                    chunk,
+                    shuffle: true,
+                    deflate: Some(4),
+                }
+            } else {
+                Layout::Contiguous
+            };
+            let mut v = Vec::new();
+            for i in 0..times {
+                h.frame = i;
+                v.extend(h.field(key, &shape).unwrap());
+            }
+            writer
+                .add_dataset(
+                    root,
+                    key,
+                    NewDataset::new(Value::array(Data::F32(v), dims), layout),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn netcdf4_matches_classic_for_every_frame_and_fallback() {
+        for extras in [
+            &["QRAIN", "QGRAUP", "QHAIL"][..],
+            &["T2", "Q2", "PSFC", "U10", "V10", "REFL_10CM", "QRAIN"],
+            &[],
+        ] {
+            let TempFile(ref path) = TempFile::new("hdf", &fixture(true, true, extras));
+            let expected: Vec<_> = (0..3)
+                .map(|i| read_wrfout_full_state(path, Some(i)).unwrap())
+                .collect();
+            fs::write(path, as_hdf(path)).unwrap();
+            assert_eq!(wrfout_num_times(path).unwrap(), 3);
+            for (i, state) in expected.iter().enumerate() {
+                assert_eq!(&read_wrfout_full_state(path, Some(i)).unwrap(), state);
+            }
+            assert_eq!(read_wrfout_full_state(path, None).unwrap(), expected[2]);
+            assert_eq!(
+                crate::read_netcdf3_wrfout(path).unwrap(),
+                expected[2].to_radar_model_grid()
+            );
+            assert!(read_wrfout_full_state(path, Some(3)).is_err());
+        }
+    }
 
     #[test]
     fn all_frames_classic_and_64_bit_offset() {

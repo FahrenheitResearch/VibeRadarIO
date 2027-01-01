@@ -309,6 +309,7 @@ impl ArwenPhysicsSuite {
 pub enum ArwenInitSource {
     #[default]
     Hrrr,
+    HrrrPrs,
     Gfs,
     Era5,
     Rap,
@@ -316,11 +317,19 @@ pub enum ArwenInitSource {
 }
 
 impl ArwenInitSource {
-    pub const ALL: &'static [Self] = &[Self::Hrrr, Self::Gfs, Self::Era5, Self::Rap, Self::Rrfs];
+    pub const ALL: &'static [Self] = &[
+        Self::Hrrr,
+        Self::HrrrPrs,
+        Self::Gfs,
+        Self::Era5,
+        Self::Rap,
+        Self::Rrfs,
+    ];
 
     pub const fn as_cli_str(self) -> &'static str {
         match self {
             Self::Hrrr => "hrrr",
+            Self::HrrrPrs => "hrrr-prs",
             Self::Gfs => "gfs",
             Self::Era5 => "era5",
             Self::Rap => "rap",
@@ -331,6 +340,7 @@ impl ArwenInitSource {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Hrrr => "HRRR (3 km CONUS · Hourly)",
+            Self::HrrrPrs => "HRRR Pressure (Fast · 5× smaller)",
             Self::Gfs => "GFS (0.25° Global)",
             Self::Era5 => "ERA5 Reanalysis (Global Archive)",
             Self::Rap => "RAP (13 km North America)",

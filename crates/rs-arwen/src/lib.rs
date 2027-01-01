@@ -27,7 +27,8 @@ pub use meso_compute::*;
 pub use radar_da::*;
 pub use tile_plan::{TilePlanReport, plan_arwen_tiles, render_arwen_tiles_toml};
 pub use wrfout_reader::{
-    ModelGrid3D, read_arwgrid_file, read_netcdf3_wrfout, scan_new_model_outputs, write_arwgrid_file,
+    ModelGrid3D, is_wrfout_path, read_arwgrid_file, read_netcdf3_wrfout, scan_new_model_outputs,
+    write_arwgrid_file,
 };
 pub use wrfout_thermo::*;
 
@@ -38,7 +39,7 @@ pub const DEFAULT_NEXRAD_TILTS: &[f32] = &[
     0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0, 12.5, 15.6, 19.5,
 ];
 
-/// Sample an owned [`ModelGrid3D`] (from `.arwgrid` or NetCDF-3 `wrfout_d0*`) into a multi-tilt
+/// Sample an owned [`ModelGrid3D`] (from `.arwgrid` or NetCDF-3/4 `wrfout_d0*`) into a multi-tilt
 /// dual-pol polar [`CompactFrame`] using 4/3-Earth beam geometry and Sun & Crook fall speeds.
 pub fn simulate_model_grid(
     grid: &ModelGrid3D,

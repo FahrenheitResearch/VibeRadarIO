@@ -35,11 +35,14 @@ struct RecastScopeApp {
 }
 
 impl RecastScopeApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        cache: std::thread::JoinHandle<engine::ShowcaseCache>,
+    ) -> Self {
         theme::apply_radarscope_theme(&cc.egui_ctx);
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, cc.egui_ctx.clone());
-        engine.start_startup_showcase(&mut state, &cc.egui_ctx);
+        engine.start_startup_showcase(&mut state, &cc.egui_ctx, cache);
         Self {
             state,
             engine,
@@ -495,7 +498,25 @@ impl eframe::App for RecastScopeApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // On Windows avoid probing all WGPU adapters before the first paint.
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        match launch(eframe::Renderer::Glow) {
+            Err(
+                eframe::Error::Glutin(_)
+                | eframe::Error::NoGlutinConfigs(..)
+                | eframe::Error::OpenGL(_),
+            ) => {}
+            result => return result,
+        }
+    }
+    launch(eframe::Renderer::Wgpu)
+}
+
+fn launch(renderer: eframe::Renderer) -> eframe::Result<()> {
+    let cache = engine::ShowcaseCache::prefetch();
     let options = eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("VibeRadarIO — Real-Time Radar & CUDA PTX Workstation")
             .with_inner_size([1600.0, 960.0])
@@ -505,7 +526,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "VibeRadarIO",
         options,
-        Box::new(|cc| Ok(Box::new(RecastScopeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RecastScopeApp::new(cc, cache)))),
     )
 }
 

@@ -251,8 +251,7 @@ impl History {
         Ok(())
     }
 
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+    fn open(file: File) -> io::Result<Self> {
         let len = file.metadata()?.len();
         let mut h = Self {
             r: BufReader::new(file),
@@ -488,15 +487,30 @@ impl History {
     }
 }
 
-/// Read the last WRF history frame. Missing spatial metadata is represented
-/// by NaN. Without Times, use START_DATE or finally the file modification time.
+/// Read the last WRF history frame in classic NetCDF or NetCDF-4.
+/// Classic radar-only histories can omit thermodynamic fields.
 pub fn read_netcdf3_wrfout(path: &Path) -> Result<ModelGrid3D, String> {
-    History::open(path)
-        .and_then(History::grid)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    crate::wrfout_thermo::with_history(
+        path,
+        |file| History::open(file)?.grid(),
+        |file| Ok(crate::wrfout_thermo::decode_hdf(file, path, None)?.to_radar_model_grid()),
+    )
 }
 
-/// Poll a single publication directory. gpuwm publishes by atomic rename.
+/// WRF publishes extensionless files as well as explicitly named NetCDFs.
+/// A sidecar can share the entire basename, including a NetCDF suffix.
+pub fn is_wrfout_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("wrfout_d0")
+        && lower
+            .split_once('.')
+            .is_none_or(|(_, ext)| matches!(ext, "nc" | "nc4" | "h5" | "hdf5"))
+}
+
+/// Poll a publication directory and gpuwm's stamped runs and storm nests. gpuwm publishes by atomic rename.
 /// For writers that stream directly to a final name, remove a path from
 /// 'seen' after a short read to retry it on the next poll.
 pub fn scan_new_model_outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
@@ -506,27 +520,27 @@ pub fn scan_new_model_outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<Pa
     };
     for item in entries.flatten() {
         let name = item.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with('.')
-            || [".part", ".tmp", ".partial", ".lock", ".json"]
-                .iter()
-                .any(|s| name.ends_with(s))
-        {
-            continue;
-        }
-        if !(name.starts_with("wrfout_d0")
-            || name.ends_with(".nc")
-            || name.ends_with(".bin")
-            || name.ends_with(".arwgrid"))
-        {
-            continue;
-        }
         let path = item.path();
+        let supported = if name.starts_with("wrfout_d0") {
+            is_wrfout_path(&path)
+        } else {
+            name.ends_with(".nc") || name.ends_with(".bin") || name.ends_with(".arwgrid")
+        };
+        if name.starts_with('.') || !supported {
+            continue;
+        }
         if !seen.contains(&path) && item.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             seen.insert(path.clone());
             paths.push(path);
         }
     }
     paths.sort();
+    for subdir in ["run", "hunt", "forecast"] {
+        paths.extend(crate::hrrr_runner::scan_forecast_outputs(
+            &dir.join(subdir),
+            seen,
+        ));
+    }
     paths
 }
 
@@ -568,6 +582,9 @@ mod tests {
             "a.nc",
             "b.bin",
             "wrfout_d01_01.tmp",
+            "wrfout_d01_01.part",
+            "wrfout_d01_01.json",
+            "wrfout_d01_01.nc.JSON",
             "events.jsonl",
         ] {
             fs::write(dir.join(file), b"data").unwrap();

@@ -361,7 +361,15 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
         ui.set_width(ui.available_width());
         match cfg.launch_mode {
             Hrrr1kmLive => {
-                cfg.init_source = ArwenInitSource::Hrrr;
+                use ArwenInitSource::{Hrrr, HrrrPrs};
+                if !matches!(cfg.init_source, Hrrr | HrrrPrs) {
+                    cfg.init_source = Hrrr;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Source");
+                    ui.selectable_value(&mut cfg.init_source, Hrrr, Hrrr.label());
+                    ui.selectable_value(&mut cfg.init_source, HrrrPrs, HrrrPrs.label());
+                });
                 if cfg.reanalysis_cycle_utc != "latest" {
                     cfg.reanalysis_cycle_utc = "latest".into();
                 }
@@ -435,17 +443,20 @@ const OUTBREAKS: [(&str, &str, &str, ArwenInitSource); 4] = [
     ("Moore", "2013-05-20 18:00Z", "KTLX", ArwenInitSource::Era5),
 ];
 
-const FORECAST_SOURCES: [ArwenInitSource; 3] = [
+const FORECAST_SOURCES: [ArwenInitSource; 4] = [
     ArwenInitSource::Hrrr,
+    ArwenInitSource::HrrrPrs,
     ArwenInitSource::Gfs,
     ArwenInitSource::Era5,
 ];
 
 fn hunt_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
-    use ArwenInitSource::{Gfs, Hrrr};
+    use ArwenInitSource::{Gfs, Hrrr, HrrrPrs};
     ui.horizontal(|ui| {
         ui.label("Source");
         ui.selectable_value(&mut cfg.init_source, Hrrr, "HRRR");
+        ui.selectable_value(&mut cfg.init_source, HrrrPrs, "HRRR-PRS")
+            .on_hover_text(HrrrPrs.label());
         ui.selectable_value(&mut cfg.init_source, Gfs, "GFS");
         ui.separator();
         ui.label("Cycle");
@@ -1173,6 +1184,10 @@ mod tests {
         assert_eq!(app.cfg.init_source, ArwenInitSource::Hrrr);
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
         assert_eq!(app.cfg.physics, ArwenPhysicsSuite::Nssl2Mom);
+        app.click(ArwenInitSource::HrrrPrs.label());
+        app.frame(vec![]);
+        assert_eq!(app.cfg.init_source, ArwenInitSource::HrrrPrs);
+        app.click(ArwenInitSource::Hrrr.label());
         for h in [6, 12, 18, 36, 3] {
             app.click(&format!("{h}h"));
             assert_eq!(app.cfg.duration_hours, h as f32);

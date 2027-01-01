@@ -1,4 +1,4 @@
-# VibeRadarIO v0.2.1
+# VibeRadarIO v0.2.2
 
 Compare live and archived radar, inspect storms in 3D, or run ArWen forecasts on Windows and Linux. The workstation supports 467 radar sites, synchronized maps, vertical cross-sections and GPU-accelerated rendering.
 
@@ -17,7 +17,7 @@ chmod +x VibeRadarIO-linux-x64 &&
 ./VibeRadarIO-linux-x64
 ```
 
-VibeRadarIO runs on the CPU with Rayon. On NVIDIA systems it loads the CUDA driver dynamically (`nvcuda.dll` or `libcuda.so.1`). The radar renderer needs no CUDA toolkit. Press **`G`** to compare the two renderers.
+VibeRadarIO starts on the CPU with Rayon and decodes the first cached KTLX volume while the window opens. On NVIDIA systems it loads the CUDA driver dynamically (`nvcuda.dll` or `libcuda.so.1`). The radar renderer needs no CUDA toolkit. Press **`G`** to compare the two renderers.
 
 On launch, the app streams up to 180 archived KTLX volumes from the **May 20, 2013 Moore, Oklahoma EF5 outbreak**. Press **`Space`** to pause, **`4`** to compare four products, or **`Ctrl+K`** to pick a live radar.
 
@@ -55,15 +55,17 @@ Choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. Studio creates a pr
 
 Leave the gpuwm path blank to prefer this environment over PATH and local source trees. An explicit path takes priority. **Upgrade to ArWen 3.1.5** installs into the managed environment and leaves system Python and existing checkouts alone. **Run gpuwm setup** and **Download WRF Geog** are available separately. Studio shows progress, supports cancellation and checks readiness again after each task.
 
-For HRRR, reanalysis and Hunt, Studio resolves the cycle and calls `gpuwm domain` to write `forecast.toml` with your physics, output cadence and tile settings. It runs `gpuwm go` for ordinary forecasts or `gpuwm hunt` for moving nests, then reads nested WRF history as it arrives. The public forecast modes need no MPAS static archive.
+For HRRR, reanalysis and Hunt, Studio resolves the cycle and calls `gpuwm domain` to write `forecast.toml` with your physics, output cadence and tile settings. It runs `gpuwm go` for the parent forecast and `gpuwm hunt` for moving nests, then reads nested WRF history as it arrives. The public forecast modes need no MPAS static archive.
+
+Downloads are shared under `cache/arwen-data`. gpuwm 3.1.5 reserves `--prepared-store` for ensembles, so Studio uses `--prepare-only` and `--prepared-root` to reuse matching boundaries under `cache/arwen-prepared`. Uncompressed history trades disk space for faster streaming. The runtime check runs when you first open Studio.
 
 | Mode | Inputs and output |
 | --- | --- |
-| **HRRR 1 km** | Start from the latest HRRR cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
+| **HRRR 1 km** | Start from the latest native HRRR or HRRR Pressure cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
 | **Hunt Storm (300 m / 100 m moving nests)** | With `gpuwm 3.1.5`, track up to three rotating storms from an HRRR or GFS forecast for a set duration or their full lifetime. |
-| **Reanalysis** | Select HRRR, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
+| **Reanalysis** | Select HRRR, HRRR Pressure, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
 | **Radar DA** | Optional WOOF-RDA 4D-Var or the LETKF tools from a selected ArWen checkout. Launch stays disabled when neither is available. |
-| **Watch Dir** | Follow an existing output folder without running a forecast. NetCDF-3 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
+| **Watch Dir** | Follow an existing output folder without running a forecast. NetCDF-3 and NetCDF-4/HDF5 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
 
 Choose **HRRR-Next (TEMPO wet hail)** in the Physics suite dropdown to use experimental TEMPO microphysics with MYNN-EDMF, RUC and RRTMG.
 
@@ -178,6 +180,8 @@ On a CUDA-capable NVIDIA system, run the workspace suite and the additional GPU 
 cargo test --workspace --release -- --test-threads=1
 cargo test -p rs-cuda --release -- --include-ignored --test-threads=1
 ```
+
+To time decoding, mesoanalysis and radar simulation on one local WRF file, run `cargo run --release -p rs-arwen --example verify_wrfout -- "path/to/wrfout_d01_file"`.
 
 ## License
 

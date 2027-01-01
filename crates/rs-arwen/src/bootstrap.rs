@@ -571,6 +571,25 @@ fn gpuwm_version(runtime: &ArwenEnvironment, py: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Filesystem hints only. Leave probed=false until the doctor verifies the runtime.
+pub fn quick_probe_arwen_bootstrap(geog_hint: &str) -> ArwenBootstrapStatus {
+    let python = managed_python();
+    let gpuwm = managed_bin().join(format!("gpuwm{}", env::consts::EXE_SUFFIX));
+    let geog = find_wps_geog(geog_hint);
+    let (woof_rda_detected, woof_rda_info) = detect_woof_rda();
+    ArwenBootstrapStatus {
+        python_ok: python.is_file(),
+        python_info: python.display().to_string(),
+        gpuwm_ok: gpuwm.is_file(),
+        gpuwm_info: gpuwm.display().to_string(),
+        geog_ok: geog.as_deref().is_some_and(wrf_indexed),
+        geog_path: geog.map(|p| p.display().to_string()).unwrap_or_default(),
+        woof_rda_detected,
+        woof_rda_info,
+        ..Default::default()
+    }
+}
+
 /// Probe without installing or downloading anything.
 pub fn probe_arwen_bootstrap(
     custom_python_or_dir: &str,

@@ -184,6 +184,7 @@ pub struct UiState {
     pub active_pane: usize,
     pub target_tilt_deg: f32,
     pub render_mode: RenderMode,
+    pub renderer_user_selected: bool,
     pub smooth_bilinear: bool,
     pub dealias_enabled: bool,
     pub radar_opacity: f32,
@@ -229,6 +230,7 @@ impl Default for UiState {
             active_pane: 0,
             target_tilt_deg: 0.5,
             render_mode: RenderMode::CudaPtx,
+            renderer_user_selected: false,
             smooth_bilinear: false,
             dealias_enabled: false,
             radar_opacity: 0.90,
@@ -270,6 +272,7 @@ impl Default for UiState {
 
 impl UiState {
     pub fn toggle_renderer(&mut self) {
+        self.renderer_user_selected = true;
         self.render_mode = match self.render_mode {
             RenderMode::CudaPtx => RenderMode::CpuRayon,
             RenderMode::CpuRayon => RenderMode::CudaPtx,

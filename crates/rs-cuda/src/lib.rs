@@ -54,6 +54,27 @@ pub struct CudaEngine {
 unsafe impl Send for CudaEngine {}
 unsafe impl Sync for CudaEngine {}
 
+// The engine mutex already provides exclusive access. Cache failed JITs
+// as well, so a missing optional module never retries on every paint.
+#[derive(Debug)]
+struct LazyModule<T>(Option<Result<T, String>>);
+
+impl<T> LazyModule<T> {
+    fn get_or_init(
+        &mut self,
+        init: impl FnOnce() -> Result<T, CudaError>,
+    ) -> Result<&mut T, CudaError> {
+        self.0
+            .get_or_insert_with(|| init().map_err(|e| e.to_string()))
+            .as_mut()
+            .map_err(|msg| CudaError::InvalidArgument(msg.clone()))
+    }
+
+    fn loaded(&mut self) -> Option<&mut T> {
+        self.0.as_mut()?.as_mut().ok()
+    }
+}
+
 struct CudaEngineInner {
     driver: CudaDriver,
     ctx: CUcontext,
@@ -99,9 +120,9 @@ struct CudaEngineInner {
     d_detect_buf: CUdeviceptr,
     detect_buf_cap: usize,
 
-    volume3d: Option<volume3d::Volume3dGpu>,
-    derived: Option<derived::DerivedGpu>,
-    meso: Option<meso::MesoGpu>,
+    volume3d: LazyModule<volume3d::Volume3dGpu>,
+    derived: LazyModule<derived::DerivedGpu>,
+    meso: LazyModule<meso::MesoGpu>,
 
     ptx_kernel_launches: u64,
     last_render_us: f64,
@@ -112,13 +133,13 @@ struct CudaEngineInner {
 impl Drop for CudaEngineInner {
     fn drop(&mut self) {
         let _ = self.driver.ctx_set_current(self.ctx);
-        if let Some(mut v3d) = self.volume3d.take() {
+        if let Some(v3d) = self.volume3d.loaded() {
             v3d.destroy(&self.driver);
         }
-        if let Some(mut der) = self.derived.take() {
+        if let Some(der) = self.derived.loaded() {
             der.destroy(&self.driver);
         }
-        if let Some(mut meso) = self.meso.take() {
+        if let Some(meso) = self.meso.loaded() {
             meso.destroy(&self.driver);
         }
         self.vram_ring.clear(&self.driver);
@@ -490,10 +511,6 @@ impl CudaEngine {
             }
         };
 
-        let volume3d = volume3d::Volume3dGpu::new(&driver).ok();
-        let derived = derived::DerivedGpu::new(&driver).ok();
-        let meso = meso::MesoGpu::new(&driver).ok();
-
         Ok(Self {
             inner: Mutex::new(CudaEngineInner {
                 driver,
@@ -529,9 +546,9 @@ impl CudaEngine {
                 d_detect_count,
                 d_detect_buf: 0,
                 detect_buf_cap: 0,
-                volume3d,
-                derived,
-                meso,
+                volume3d: LazyModule(None),
+                derived: LazyModule(None),
+                meso: LazyModule(None),
                 ptx_kernel_launches: 0,
                 last_render_us: 0.0,
                 last_detect_us: 0.0,
@@ -1121,9 +1138,7 @@ impl CudaEngine {
             last_error,
             ..
         } = &mut *inner;
-        let Some(v3d) = volume3d.as_mut() else {
-            return Err(CudaError::InvalidArgument("3D volumetric PTX module unavailable".to_owned()));
-        };
+        let v3d = volume3d.get_or_init(|| volume3d::Volume3dGpu::new(driver))?;
         match v3d.render_volume_3d(driver, vram_ring, frame, camera, params, out_rgba) {
             Ok((us, launches)) => {
                 *ptx_kernel_launches += launches;
@@ -1156,9 +1171,7 @@ impl CudaEngine {
             last_error,
             ..
         } = &mut *inner;
-        let Some(v3d) = volume3d.as_mut() else {
-            return Err(CudaError::InvalidArgument("3D/RHI PTX module unavailable".to_owned()));
-        };
+        let v3d = volume3d.get_or_init(|| volume3d::Volume3dGpu::new(driver))?;
         match v3d.render_cross_section(driver, vram_ring, frame, line, params, out_rgba) {
             Ok((us, launches)) => {
                 *ptx_kernel_launches += launches;
@@ -1191,9 +1204,7 @@ impl CudaEngine {
             last_error,
             ..
         } = &mut *inner;
-        let Some(der) = derived.as_mut() else {
-            return Err(CudaError::InvalidArgument("derived PTX module unavailable".to_owned()));
-        };
+        let der = derived.get_or_init(|| derived::DerivedGpu::new(driver))?;
         match der.render_derived_mercator(driver, vram_ring, frame, camera, params, out_rgba) {
             Ok((us, launches)) => {
                 *ptx_kernel_launches += launches;
@@ -1211,10 +1222,10 @@ impl CudaEngine {
     /// Invalidate cached 3D voxel grids (e.g. after clearing VRAM).
     pub fn invalidate_3d(&self) {
         let mut inner = self.inner.lock();
-        if let Some(v3d) = inner.volume3d.as_mut() {
+        if let Some(v3d) = inner.volume3d.loaded() {
             v3d.invalidate();
         }
-        if let Some(meso) = inner.meso.as_mut() {
+        if let Some(meso) = inner.meso.loaded() {
             meso.invalidate();
         }
     }
@@ -1240,11 +1251,7 @@ impl CudaEngine {
             last_error,
             ..
         } = &mut *inner;
-        let Some(m) = meso.as_mut() else {
-            return Err(CudaError::InvalidArgument(
-                "mesoanalysis PTX module unavailable".to_owned(),
-            ));
-        };
+        let m = meso.get_or_init(|| meso::MesoGpu::new(driver))?;
         match m.render_meso_mercator(driver, grid, field, camera, width, height, opacity, out_rgba)
         {
             Ok((us, launches)) => {
@@ -1317,6 +1324,13 @@ mod tests {
     #[test]
     fn test_init_and_telemetry_rtx3080() {
         let engine = CudaEngine::try_init().expect("CUDA PTX engine must initialize on RTX 3080");
+        engine.invalidate_3d();
+        {
+            let inner = engine.inner.lock();
+            assert!(
+                inner.volume3d.0.is_none() && inner.derived.0.is_none() && inner.meso.0.is_none()
+            );
+        }
         let t = engine.telemetry();
         println!(
             "[CUDA INIT] device='{}', cc={}.{}, vram_total={} MB, vram_free={} MB, est_max_sweeps={}",

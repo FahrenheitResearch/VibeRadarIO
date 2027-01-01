@@ -107,6 +107,7 @@ struct TrackKey {
 
 // These jobs are independent of feed changes and have their own event channel.
 enum BackgroundResult {
+    CudaReady(Result<Arc<CudaEngine>, String>),
     Tracks(TrackKey, Vec<RotationTrackPoint>),
     Probe(u64, Box<ArwenBootstrapStatus>),
     InstallProgress(String, f32),
@@ -205,19 +206,65 @@ pub struct RadarEngine {
     repaint_ctx: egui::Context,
 }
 
+/// Overlap cached Level II decoding with native window and graphics setup.
+#[derive(Default)]
+pub struct ShowcaseCache {
+    first: Option<Arc<CompactFrame>>,
+    remaining: std::vec::IntoIter<PathBuf>,
+}
+
+impl ShowcaseCache {
+    pub fn prefetch() -> thread::JoinHandle<Self> {
+        thread::spawn(|| {
+            let cache = rs_ingest::default_cache_dir().join("level2/KTLX");
+            let mut paths: Vec<_> = cache
+                .read_dir()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("KTLX20130520_"))
+                })
+                .collect();
+            paths.sort();
+            let mut remaining = paths.into_iter();
+            let first = remaining.find_map(|path| Self::load(&path));
+            Self { first, remaining }
+        })
+    }
+
+    fn window() -> (DateTime<Utc>, DateTime<Utc>) {
+        parse_archive_window_utc("2013-05-20", "14:00", "23:59")
+            .expect("fixed Moore archive window")
+    }
+
+    fn load(path: &Path) -> Option<Arc<CompactFrame>> {
+        let frame = rs_ingest::load_local_file(path).ok()?;
+        let (start, end) = Self::window();
+        (frame.site_id == "KTLX" && (start..=end).contains(&frame.timestamp_utc)).then_some(frame)
+    }
+}
+
 impl RadarEngine {
     /// Start with a real local volume if configured, otherwise wait for archive ingest.
     pub fn new(state: &mut UiState, repaint_ctx: egui::Context) -> Self {
-        let (cuda, cuda_init_error) = match CudaEngine::try_init() {
-            Ok(engine) => (Some(Arc::new(engine)), None),
-            Err(err) => (None, Some(err.to_string())),
-        };
-
-        state.render_mode = if cuda.is_some() {
-            RenderMode::CudaPtx
-        } else {
-            RenderMode::CpuRayon
-        };
+        state.render_mode = RenderMode::CpuRayon;
+        let (background_tx, background_rx) = mpsc::channel();
+        let tx = background_tx.clone();
+        let ctx = repaint_ctx.clone();
+        let cuda_init_error = thread::Builder::new()
+            .name("rs-cuda-init".into())
+            .spawn(move || {
+                let result = CudaEngine::try_init()
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BackgroundResult::CudaReady(result));
+                ctx.request_repaint();
+            })
+            .err()
+            .map(|e| e.to_string());
 
         let tiles_cache_dir = rs_ingest::default_cache_dir().join("tiles");
         let tile_manager = Arc::new(TileManager::new(tiles_cache_dir.clone()));
@@ -254,21 +301,10 @@ impl RadarEngine {
             state.feed_mode = DataFeedMode::Local;
             state.camera.focus_site(frame.site_lat, frame.site_lon, 7.8);
             state.status_banner = format!(
-                "Loaded local seed ({} {}) — {}",
+                "Loaded local seed ({} {})",
                 frame.site_id,
                 frame.timestamp_utc.format("%Y-%m-%d %H:%MZ"),
-                if cuda.is_some() {
-                    "CUDA PTX Ready"
-                } else {
-                    "CPU Rayon Ready"
-                }
             );
-            if let Some(cuda) = cuda.clone() {
-                let seed = frame.clone();
-                thread::spawn(move || {
-                    let _ = cuda.preload_frame(&seed);
-                });
-            }
             ring.push_chronological(frame);
         } else {
             state.current_site_id = DEFAULT_SITE_ID.into();
@@ -282,13 +318,18 @@ impl RadarEngine {
 
         let (tx_events, rx_events) = mpsc::channel();
 
-        let (background_tx, background_rx) = mpsc::channel();
-        let mut engine = Self {
+        let bootstrap = rs_arwen::quick_probe_arwen_bootstrap(&state.arwen_config.geog_root);
+        let engine = Self {
             mping_manager: Arc::new(rs_map::MpingManager::new()),
             rotation_tracks: Vec::new(),
             track_key: None,
             tracks_pending: false,
-            arwen_status: ArwenStatus::default(),
+            arwen_status: ArwenStatus {
+                external_gpuwm_detected: bootstrap.gpuwm_ok,
+                external_gpuwm_info: bootstrap.gpuwm_info.clone(),
+                bootstrap,
+                ..Default::default()
+            },
             arwen_cancel: None,
             arwen_worker: None,
             bootstrap_cancel: None,
@@ -304,7 +345,7 @@ impl RadarEngine {
             background_tx,
             background_rx,
             ring,
-            cuda,
+            cuda: None,
             cuda_init_error,
             tile_manager,
             vector_tile_manager,
@@ -334,17 +375,17 @@ impl RadarEngine {
             repaint_ctx,
         };
         engine.refresh_mping();
-        engine.probe_arwen(&state.arwen_config);
         engine
     }
 
     /// Stream archived KTLX volumes and reuse the local Level II cache when offline.
-    pub fn start_startup_showcase(&mut self, state: &mut UiState, ctx: &egui::Context) {
-        let Ok((start_utc, end_utc)) = parse_archive_window_utc("2013-05-20", "14:00", "23:59")
-        else {
-            return;
-        };
-
+    pub fn start_startup_showcase(
+        &mut self,
+        state: &mut UiState,
+        ctx: &egui::Context,
+        cache: thread::JoinHandle<ShowcaseCache>,
+    ) {
+        let (start_utc, end_utc) = ShowcaseCache::window();
         self.cancel_active_job();
         state.current_site_id = "KTLX".to_owned();
         state.feed_mode = DataFeedMode::Archive;
@@ -363,7 +404,6 @@ impl RadarEngine {
 
         let cancel = self.begin_job();
         let tx = self.tx_events.clone();
-        let cuda = self.cuda.clone();
         let ctx_bg = ctx.clone();
 
         let _ = thread::Builder::new()
@@ -373,7 +413,6 @@ impl RadarEngine {
                 let t0 = Instant::now();
                 let publish = |frame: Arc<CompactFrame>, done, total, status| {
                     if cancel.load(Ordering::Relaxed) { return; }
-                    if let Some(cuda) = &cuda { let _ = cuda.preload_frame(&frame); }
                     let first = !first_pushed.swap(true, Ordering::AcqRel);
                     let _ = tx.send(EngineEvent::PushFrame {
                         frame,
@@ -383,6 +422,15 @@ impl RadarEngine {
                     });
                     ctx_bg.request_repaint();
                 };
+                // Publish from disk before S3 listing. Keep this frame's id
+                // stable if the archive returns the same scan again.
+                let cached = cache.join().unwrap_or_default();
+                let first_time = cached.first.map(|frame| {
+                    let timestamp = frame.timestamp_utc;
+                    publish(frame, 1, max_frames, "KTLX · Disk cache".into());
+                    timestamp
+                });
+                if cancel.load(Ordering::Relaxed) { return; }
                 let res = rs_ingest::fetch_archive_window_parallel(
                     "KTLX",
                     start_utc,
@@ -390,7 +438,11 @@ impl RadarEngine {
                     max_frames,
                     None,
                     &cancel,
-                    |frame, prog| publish(frame, prog.completed, prog.total, prog.status),
+                    |frame, prog| {
+                        if Some(frame.timestamp_utc) != first_time {
+                            publish(frame, prog.completed, prog.total, prog.status);
+                        }
+                    },
                 );
 
                 if !cancel.load(Ordering::Relaxed) {
@@ -408,18 +460,13 @@ impl RadarEngine {
                         Err(IngestError::Cancelled) => {}
                         Err(err) => {
                             // The S3 listing can fail even with a complete local cache.
-                            let cache = rs_ingest::default_cache_dir().join("level2/KTLX");
-                            let mut paths: Vec<_> = cache.read_dir().into_iter().flatten().flatten()
-                                .map(|e| e.path()).filter(|p| p.file_name().is_some_and(|name|
-                                    name.to_string_lossy().starts_with("KTLX20130520_"))).collect();
-                            paths.sort();
-                            let mut loaded = 0;
-                            for path in &paths {
+                            let mut loaded = usize::from(first_time.is_some());
+                            let total = (loaded + cached.remaining.len()).min(max_frames);
+                            for path in cached.remaining {
                                 if cancel.load(Ordering::Relaxed) { return; }
-                                if let Ok(frame) = rs_ingest::load_local_file(path)
-                                    && (start_utc..=end_utc).contains(&frame.timestamp_utc) {
+                                if let Some(frame) = ShowcaseCache::load(&path) {
                                     loaded += 1;
-                                    publish(frame, loaded, paths.len(), "KTLX · Disk cache".into());
+                                    publish(frame, loaded, total, "KTLX · Disk cache".into());
                                     if loaded == max_frames { break; }
                                 }
                             }
@@ -592,6 +639,27 @@ impl RadarEngine {
 
         while let Ok(result) = self.background_rx.try_recv() {
             match result {
+                BackgroundResult::CudaReady(Err(err)) => self.cuda_init_error = Some(err),
+                BackgroundResult::CudaReady(Ok(cuda)) => {
+                    self.cuda = Some(cuda.clone());
+                    if !state.renderer_user_selected {
+                        state.render_mode = RenderMode::CudaPtx;
+                    }
+                    if state.render_mode == RenderMode::CudaPtx {
+                        self.invalidate_render_caches();
+                        self.meso_cache_key = None;
+                        if let Some(frame) = self.current_frame(state).cloned()
+                            && let Some(i) = frame.sweep_index_for(
+                                state.pane_products[state.active_pane],
+                                state.target_tilt_deg,
+                            )
+                        {
+                            thread::spawn(move || {
+                                let _ = cuda.preload_sweep(frame.id, i, &frame.sweeps[i]);
+                            });
+                        }
+                    }
+                }
                 BackgroundResult::Tracks(key, points) => {
                     self.tracks_pending = false;
                     if self.track_key == Some(key) {
@@ -642,6 +710,9 @@ impl RadarEngine {
                     };
                 }
             }
+        }
+        if state.arwen_modal_open && self.probe_generation == 0 {
+            self.probe_arwen(&state.arwen_config);
         }
         self.refresh_tracks(state);
 
@@ -1653,7 +1724,8 @@ impl RadarEngine {
             last: last.id,
             tilt: state.target_tilt_deg,
         };
-        if self.track_key == Some(key)
+        if state.loading_progress.is_some()
+            || self.track_key == Some(key)
             || self.tracks_pending
             || !state.overlays.show_rotation_tracks
         {
@@ -1699,7 +1771,7 @@ impl RadarEngine {
         if self.bootstrap_cancel.is_some() {
             return;
         }
-        // Discard a slower startup probe if installation has already begun.
+        // Discard a slower runtime probe if installation has already begun.
         self.probe_generation += 1;
         let health = &mut self.arwen_status.bootstrap;
         health.probing = false;
@@ -2138,11 +2210,7 @@ impl ArwenWorker {
                 // Ignore unrelated NetCDFs, including our own CfRadial exports.
                 if !has_extension(&path, "arwgrid")
                     && !has_extension(&path, "vrio")
-                    && !path.file_name().is_some_and(|s| {
-                        s.to_string_lossy()
-                            .to_ascii_lowercase()
-                            .starts_with("wrfout_d0")
-                    })
+                    && !rs_arwen::is_wrfout_path(&path)
                 {
                     continue;
                 }
@@ -2335,12 +2403,46 @@ mod tests {
         assert!(parse_archive_window_utc("2024-05-21", "99:99", "13:00").is_err());
     }
 
+    fn await_cuda_init(engine: &mut RadarEngine, state: &mut UiState) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.cuda.is_none() && engine.cuda_init_error.is_none() {
+            assert!(Instant::now() < deadline, "CUDA initialization timed out");
+            engine.poll_events(state);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn startup_respects_cpu_selection_and_defers_tracks_and_doctor() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx);
+        seed_test_scan(&mut engine);
+        state.toggle_renderer();
+        state.toggle_renderer();
+        state.loading_progress = Some((1, 10, "loading".into()));
+        state.overlays.show_rotation_tracks = true;
+        await_cuda_init(&mut engine, &mut state);
+        assert_eq!(state.render_mode, RenderMode::CpuRayon);
+        assert!(engine.track_key.is_none());
+        assert_eq!(engine.probe_generation, 0);
+        assert!(!engine.arwen_status.bootstrap.probed);
+        state.loading_progress = None;
+        state.arwen_modal_open = true;
+        engine.poll_events(&mut state);
+        assert!(engine.track_key.is_some());
+        engine.poll_events(&mut state);
+        assert_eq!(engine.probe_generation, 1);
+    }
+
     #[test]
     fn engine_startup_renders_cached_pane_and_switches_backends() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, ctx.clone());
 
+        assert!(engine.cuda.is_none());
+        assert_eq!(state.render_mode, RenderMode::CpuRayon);
         assert_eq!(engine.ring.capacity_limit(), FRAME_RING_CAPACITY);
         if std::env::var_os(SEED_ENV_VAR).is_none() {
             assert!(engine.ring.is_empty());
@@ -2358,6 +2460,17 @@ mod tests {
         // Calling again with unchanged state is a zero-work cache hit.
         engine.ensure_pane_textures(&ctx, &state, &[(0, (320, 240))]);
         assert_eq!(engine.pane_slot(0).unwrap().cache_key, first_key);
+
+        await_cuda_init(&mut engine, &mut state);
+        if engine.is_cuda_available() {
+            assert_eq!(state.render_mode, RenderMode::CudaPtx);
+            assert!(engine.pane_slot(0).is_none());
+            engine.ensure_pane_textures(&ctx, &state, &[(0, (320, 240))]);
+            assert_eq!(
+                engine.pane_slot(0).unwrap().cache_key.render_mode,
+                RenderMode::CudaPtx
+            );
+        }
 
         // Switch explicitly to CPU Rayon -> re-renders & updates CPU telemetry.
         state.render_mode = RenderMode::CpuRayon;
@@ -2382,6 +2495,7 @@ mod tests {
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, ctx.clone());
         seed_test_scan(&mut engine);
+        await_cuda_init(&mut engine, &mut state);
         state.pane_products = [
             Product::CompositeReflectivity,
             Product::EchoTops,
@@ -2446,7 +2560,12 @@ mod tests {
         state.arwen_config.export_radar_files = true;
         let input = dir.join("input");
         std::fs::create_dir_all(&input).unwrap();
-        let path = input.join("wrfout_d01_2026-05-02_03_04_05");
+        let history = input.join("run/run-stamp/chain/run/wrfout");
+        std::fs::create_dir_all(&history).unwrap();
+        let path = history.join("wrfout_d01_2026-05-02_03_04_05");
+        for ext in ["part", "tmp", "json"] {
+            std::fs::write(path.with_extension(ext), b"sidecar").unwrap();
+        }
         std::fs::write(
             &path,
             wrfout_fixture::fixture(false, true, &["REFL_10CM", "T2", "U10", "V10"]),

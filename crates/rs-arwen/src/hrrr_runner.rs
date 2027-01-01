@@ -124,6 +124,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(CFG["root"])
+# The app creates cache/arwen/run-<id>. Standalone scripts share their parent.
+CACHE = ROOT.parent.parent if ROOT.parent.name == "arwen" else ROOT.parent
+DOWNLOADS = CACHE / "arwen-data"
+STORE = CACHE / "arwen-prepared"
 DATA = ROOT / "data"
 PREPARED = ROOT / "prepared"
 OUT = ROOT / "wrfout"
@@ -210,11 +214,16 @@ def hrrr_inputs(exp):
 
 
 def patch_forecast(seconds, interval):
+    if CFG["hunt"]:
+        # Preserve hunt's required five-minute maximum history interval.
+        interval = min(interval, 300)
     # Keep the wizard's projection, fetch hints and named-suite physics intact.
     text = FORECAST.read_text(encoding="utf-8")
     values = {"[shared]": {"enable_severe_diagnostics": "true"},
               "[[domain]]": {"history_interval_s": f"{interval}.0"},
               "[experiment]": {"run_seconds": f"{seconds}.0"}}
+    if CFG["hunt"]:
+        values["[shared]"].update(nwp_diagnostics="1", uh_layers="1")
     if not CFG["suite"]:
         values["[shared]"]["mp_physics"] = str(CFG["mp"])
     lines = []
@@ -258,18 +267,69 @@ def native_domain(cycle, seconds, interval, preview):
     patch_forecast(seconds, interval)
 
 
+def prepare_single(geog, fetch):
+    # gpuwm 3.1.5 reserves --prepared-store for ensembles. Its single-run
+    # interface seals a bundle with --prepare-only and validates the receipt
+    # again on --prepared-root. Separate stamped attempts survive interruption.
+    import hashlib
+    digest = hashlib.sha256(FORECAST.read_bytes())
+    digest.update(str(geog).encode())
+    wps = FORECAST.with_suffix(".namelist.wps")
+    if wps.is_file():
+        digest.update(wps.read_bytes())
+    folder = STORE / digest.hexdigest()[:24]
+
+    def lookup():
+        for receipt in sorted(folder.glob("run-*/prepare-only.json"), reverse=True):
+            try:
+                record = json.loads(receipt.read_text(encoding="utf-8"))
+                bundle = Path(record["prepared_root"])
+                if bundle.is_absolute() and bundle.is_relative_to(receipt.parent) and bundle.is_dir():
+                    return bundle
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
+
+    bundle = lookup()
+    if bundle is None:
+        emit("prep", f"Preparing {SOURCE} boundaries")
+        run("prep", [*CLI, "go", FORECAST.name, "--prepare-only", "--outdir", folder, *fetch])
+        bundle = lookup()
+        if bundle is None:
+            raise RuntimeError(f"gpuwm did not publish a preparation receipt in {folder}")
+    else:
+        emit("prep", f"Reusing prepared boundaries in {bundle}")
+    return bundle
+
+
 def native_run(geog):
+    import gpuwm
+    wheel315 = getattr(gpuwm, "__version__", "") == "3.1.5"
+    fetch = ["--data-dir", DOWNLOADS]
+    if SOURCE in ("hrrr", "hrrr-prs", "gfs"):
+        # The 3.1.5 HRRR and GFS adapters call the AWS host "s3".
+        host = "s3" if wheel315 and SOURCE != "hrrr-prs" else "aws"
+        fetch += ["--transport", host]
+    stream = ["--no-soundings", "--history-compression", "none"]
+    geo = ["--geog-root", geog] if geog else []
+    shared = [*fetch, "--prepared-store", STORE, *stream]
+    parent = FORECAST.name
+    if wheel315:
+        bundle = prepare_single(geog, [*fetch, *geo, *stream, "--products", "none"])
+        parent = ROOT / "run"
+        run("run", [*CLI, "go", FORECAST.name, "--outdir", parent,
+                    "--prepared-root", bundle, "--products", "none", *stream])
+        # 3.1.5 hunt accepts a completed parent and no fetch flags.
+        shared = []
     if CFG["hunt"]:
-        args = [*CLI, "hunt", FORECAST.name, "--outdir", ROOT / "hunt"]
+        args = [*CLI, "hunt", parent, "--outdir", ROOT / "hunt"]
         if CFG["hunt_minutes"]:
             args += ["--minutes", str(CFG["hunt_minutes"])]
         args += ["--storms", str(CFG["hunt_storms"])]
-        run("hunt", args)
-    else:
-        args = [*CLI, "go", FORECAST.name, "--outdir", ROOT / "run"]
-        if geog:
-            args += ["--geog-root", geog]
-        run("run", [*args, "--render-products", "none"])
+        run("hunt", [*args, *shared])
+    elif not wheel315:
+        run("run", [*CLI, "go", FORECAST.name, "--outdir", ROOT / "run",
+                    *geo, *shared, "--render-products", "none"])
 
 
 def domain(cycle, seconds, interval):
@@ -326,19 +386,31 @@ def run(stage, command):
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace") as process:
         last = ""
-        unsupported_flag = False
+        unsupported = set()
         for line in process.stdout:
-            if "unrecognized arguments: --render-products" in line:
-                unsupported_flag = True
+            if "unrecognized arguments:" in line:
+                unsupported.update(line.partition("unrecognized arguments:")[2].split())
+            if "argument --transport: invalid choice" in line:
+                unsupported.add("--transport")
             print(line, end="", flush=True)
             if line.strip():
                 last = line.strip()
                 emit(stage, last, "progress")
         if process.wait():
-            # PyPI 3.1.5 calls this option --products. Retry only a parser refusal,
-            # never a forecast that may already have written data.
-            if process.returncode == 2 and unsupported_flag and "--render-products" in command:
-                return run(stage, [*command[:-2], "--products", "none"])
+            # Retry only argparse refusals, never a forecast that started.
+            if process.returncode == 2 and unsupported:
+                retry = list(command)
+                for flag in ("--transport", "--prepared-store", "--data-dir",
+                             "--no-soundings", "--history-compression", "--render-products"):
+                    if flag not in unsupported or flag not in retry:
+                        continue
+                    i = retry.index(flag)
+                    if flag == "--render-products":
+                        retry[i] = "--products"
+                    else:
+                        del retry[i:i + (1 if flag == "--no-soundings" else 2)]
+                if retry != command:
+                    return run(stage, retry)
             raise RuntimeError(f"ArWen {stage} exited with status {process.returncode}. {last}")
 
 
@@ -485,14 +557,14 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)
     sys.stdout.reconfigure(encoding="utf-8")
-    os.environ.update(GPUWM_WRFOUT_WRITER="rust", PYTHONUNBUFFERED="1",
+    os.environ.update(GPUWM_WRFOUT_WRITER="rust", GPUWM_HISTORY_COMPRESSION="none", PYTHONUNBUFFERED="1",
                       PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
     stage = "resolve"
     try:
         domain_only = sys.argv[1:] == ["--domain-only"]
         if sys.argv[1:] and not domain_only:
             raise ValueError("Only --domain-only is supported")
-        if SOURCE not in ("hrrr", "gfs", "era5"):
+        if SOURCE not in ("hrrr", "hrrr-prs", "gfs", "era5"):
             raise ValueError("Select HRRR, GFS or ERA5")
         if not 0.5 <= PLAN["duration_hours"] <= 48 or not 1 <= CFG["scan_minutes"] <= 60:
             raise ValueError("Use 0.5–48 hours and a 1–60 minute history interval")
@@ -577,15 +649,14 @@ pub(crate) fn scan_forecast_outputs(root: &Path, seen: &mut HashSet<PathBuf>) ->
             let Some(frame) = name.strip_prefix("wrfout_d0").filter(|_| kind.is_file()) else {
                 continue;
             };
-            let stem = frame.strip_suffix(".nc").unwrap_or(frame);
+            if !crate::is_wrfout_path(&entry.path()) {
+                continue;
+            }
+            let stem = frame.split('.').next().unwrap_or_default();
             let Some((domain, stamp)) = stem.split_once('_') else {
                 continue;
             };
-            if domain.len() != 1
-                || !domain.as_bytes()[0].is_ascii_digit()
-                || stamp.is_empty()
-                || stamp.contains('.')
-            {
+            if domain.len() != 1 || !domain.as_bytes()[0].is_ascii_digit() || stamp.is_empty() {
                 continue;
             }
             let path = entry.path();
@@ -664,7 +735,10 @@ pub fn spawn_hrrr_or_reanalysis_run(
             | ArwenLaunchMode::HuntStorm
     ) || !matches!(
         cfg.init_source,
-        ArwenInitSource::Hrrr | ArwenInitSource::Gfs | ArwenInitSource::Era5
+        ArwenInitSource::Hrrr
+            | ArwenInitSource::HrrrPrs
+            | ArwenInitSource::Gfs
+            | ArwenInitSource::Era5
     ) {
         return Err("Select live or historical HRRR, GFS or ERA5".into());
     }
@@ -907,7 +981,11 @@ else:
     config = tomllib.loads(Path("forecast.toml").read_text())
     assert config["shared"]["enable_severe_diagnostics"] and config["shared"]["mp_physics"] == 900
     assert args[:4] == ["hunt", "forecast.toml", "--outdir", str(Path.cwd() / "hunt")]
-    Path("flags").write_text(" ".join(args[4:]))
+    start = args.index("--data-dir")
+    assert args[start:] == ["--data-dir", str(Path.cwd().parent / "arwen-data"),
+                            "--transport", "aws", "--prepared-store", str(Path.cwd().parent / "arwen-prepared"),
+                            "--no-soundings", "--history-compression", "none"]
+    Path("flags").write_text(" ".join(args[4:start]))
 print("started")
 "#,
         )
@@ -936,6 +1014,74 @@ print("started")
                 .any(|e| e["stage"] == "hunt" && e["event"] == "progress")
         );
         assert_eq!(events.last().unwrap()["stage"], "done");
+    }
+
+    #[test]
+    fn wheel_315_reuses_sealed_boundaries_and_hunts_the_parent() {
+        let work = Work::new("prepared");
+        let package = work.0.join("gpuwm");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "__version__ = '3.1.5'").unwrap();
+        fs::write(
+            package.join("cli.py"),
+            r#"
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+out = Path(args[args.index("--outdir") + 1]) if "--outdir" in args else None
+root = Path.cwd().parent.parent
+assert os.environ["GPUWM_HISTORY_COMPRESSION"] == "none"
+if args[0] == "domain":
+    assert args[args.index("--source")+1] == "hrrr-prs"
+    Path("forecast.toml").write_text("[shared]\n[[domain]]\n")
+elif args[0] == "go":
+    assert "--no-soundings" in args and "--prepared-store" not in args
+    assert args[args.index("--history-compression")+1] == "none"
+    if "--prepare-only" in args:
+        assert args[args.index("--data-dir")+1] == str(root / "arwen-data")
+        assert args[args.index("--transport")+1] == "aws"
+        assert out.parent == root / "arwen-prepared"
+        bundle = out / "run-stamp" / "bundle"
+        bundle.mkdir(parents=True)
+        (bundle.parent / "prepare-only.json").write_text(json.dumps({"prepared_root": str(bundle)}))
+    else:
+        assert Path(args[args.index("--prepared-root")+1]).is_dir()
+        out.mkdir()
+else:
+    assert args[:2] == ["hunt", str(Path.cwd() / "run")]
+    assert Path(args[1]).is_dir() and "--transport" not in args
+    out.mkdir()
+"#,
+        )
+        .unwrap();
+        let cfg = ArwenRunConfig {
+            launch_mode: ArwenLaunchMode::HuntStorm,
+            init_source: ArwenInitSource::HrrrPrs,
+            reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+            geog_root: work.0.display().to_string(),
+            ..Default::default()
+        };
+        for name in ["cold", "repeat"] {
+            let dir = work.0.join("arwen").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let script = dir.join(SCRIPT);
+            fs::write(&script, generate_hrrr_orchestrator_script(&cfg, &dir)).unwrap();
+            let output = Command::new(python())
+                .env("PYTHONPATH", &work.0)
+                .arg("-B")
+                .arg(script)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(dir.join("hunt").is_dir());
+            let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            assert_eq!(events.contains("Reusing prepared"), name == "repeat");
+        }
     }
 
     #[test]
@@ -971,15 +1117,22 @@ if args[0] == "domain":
     config.write_text("[experiment]\nrun_seconds = 10800.0\n[shared]\n mp_physics=8\nenable_severe_diagnostics=false\n[tiles]\nmode='off'\n[[domain]]\nhistory_interval_s=3600\n")
 else:
     assert args[:6] == ["go", config.name, "--outdir", str(Path.cwd() / "run"), "--geog-root", str(Path.cwd())]
-    if args[6:] == ["--render-products", "none"]:
+    assert args[6:8] == ["--data-dir", str(Path.cwd().parent / "arwen-data")]
+    if "--transport" in args:
+        assert args[8:10] == ["--transport", "aws"]
+        print("gpuwm: error: unrecognized arguments: --transport aws")
+        sys.exit(2)
+    assert args[8:13] == ["--prepared-store", str(Path.cwd().parent / "arwen-prepared"),
+                          "--no-soundings", "--history-compression", "none"]
+    if args[13:] == ["--render-products", "none"]:
         Path("attempt").touch()
         print("gpuwm: error: unrecognized arguments: --render-products none")
         sys.exit(2)
-    assert Path("attempt").exists() and args[6:] == ["--products", "none"]
+    assert Path("attempt").exists() and args[13:] == ["--products", "none"]
     data = tomllib.loads(config.read_text())
     assert data["shared"] == {"mp_physics":18, "enable_severe_diagnostics":True}
     assert data["tiles"]["mode"] == "auto" and data["domain"][0]["history_interval_s"] == 150
-    path = Path("run/stamp/run/wrfout/wrfout_d01_2024-05-21_18_00_00")
+    path = Path("run/run-stamp/chain/run/wrfout/wrfout_d01_2024-05-21_18_00_00")
     path.parent.mkdir(parents=True)
     path.write_bytes(b"frame")
 "#).unwrap();
@@ -1092,6 +1245,7 @@ else:
         for source in [
             ArwenInitSource::Gfs,
             ArwenInitSource::Hrrr,
+            ArwenInitSource::HrrrPrs,
             ArwenInitSource::Era5,
         ] {
             let mut cfg = ArwenRunConfig {

@@ -390,13 +390,6 @@ fn outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
             }
         }
     }
-    paths.sort();
-    for subdir in ["run", "hunt", "forecast"] {
-        paths.extend(crate::hrrr_runner::scan_forecast_outputs(
-            &dir.join(subdir),
-            seen,
-        ));
-    }
     paths
 }
 
@@ -753,6 +746,29 @@ mod tests {
         fs::write(dir.join("wrfout_d01_test"), b"test").unwrap();
         fs::write("events.jsonl", b"{\"event\":\"ready\"}\n").unwrap();
         std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn stamped_runs_and_nested_hunts_ignore_sidecars() {
+        let root = env::temp_dir().join(format!("rs-arwen-outputs-{}", std::process::id()));
+        let mut expected = Vec::new();
+        for subdir in [
+            "run/run-stamp/chain/run/wrfout",
+            "hunt/S1/fine/move/002/wrfout",
+        ] {
+            let dir = root.join(subdir);
+            fs::create_dir_all(&dir).unwrap();
+            let name = "wrfout_d01_2027-01-01_07_00_00";
+            for suffix in ["", ".json", ".part", ".tmp"] {
+                fs::write(dir.join(format!("{name}{suffix}")), b"data").unwrap();
+            }
+            expected.push(dir.join(name));
+        }
+        let mut seen = HashSet::new();
+        assert_eq!(outputs(&root, &mut seen), expected);
+        assert!(outputs(&root, &mut seen).is_empty());
+        assert_eq!(seen.len(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
