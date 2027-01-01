@@ -1,7 +1,9 @@
 //! Hand-written CUDA PTX radar rendering, velocity dealiasing, storm signature detection,
 //! and multi-thousand-frame VRAM polar sweep ring for RecastScope.
 
+pub mod derived;
 pub mod driver;
+pub mod volume3d;
 pub mod vram_ring;
 
 use std::ffi::c_void;
@@ -9,9 +11,9 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use rs_core::{
-    BackendTelemetry, CompactFrame, CompactSweep, DetectionKind, DetectionMarker, MercatorCamera,
-    Product, RenderParams, destination_lat_lon, haversine_bearing_km, lut_for_product,
-    merc_norm_to_lat_lon,
+    BackendTelemetry, Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams,
+    DetectionKind, DetectionMarker, MercatorCamera, Product, RenderParams, Volume3DParams,
+    destination_lat_lon, haversine_bearing_km, lut_for_product, merc_norm_to_lat_lon,
 };
 
 pub use driver::CudaError;
@@ -95,6 +97,9 @@ struct CudaEngineInner {
     d_detect_buf: CUdeviceptr,
     detect_buf_cap: usize,
 
+    volume3d: Option<volume3d::Volume3dGpu>,
+    derived: Option<derived::DerivedGpu>,
+
     ptx_kernel_launches: u64,
     last_render_us: f64,
     last_detect_us: f64,
@@ -104,6 +109,12 @@ struct CudaEngineInner {
 impl Drop for CudaEngineInner {
     fn drop(&mut self) {
         let _ = self.driver.ctx_set_current(self.ctx);
+        if let Some(mut v3d) = self.volume3d.take() {
+            v3d.destroy(&self.driver);
+        }
+        if let Some(mut der) = self.derived.take() {
+            der.destroy(&self.driver);
+        }
         self.vram_ring.clear(&self.driver);
         let _ = self.driver.mem_free(self.d_out_rgba);
         let _ = self.driver.mem_free(self.d_row_lat_rad);
@@ -473,6 +484,9 @@ impl CudaEngine {
             }
         };
 
+        let volume3d = volume3d::Volume3dGpu::new(&driver).ok();
+        let derived = derived::DerivedGpu::new(&driver).ok();
+
         Ok(Self {
             inner: Mutex::new(CudaEngineInner {
                 driver,
@@ -508,6 +522,8 @@ impl CudaEngine {
                 d_detect_count,
                 d_detect_buf: 0,
                 detect_buf_cap: 0,
+                volume3d,
+                derived,
                 ptx_kernel_launches: 0,
                 last_render_us: 0.0,
                 last_detect_us: 0.0,
@@ -1105,6 +1121,122 @@ fn cluster_candidates(
     });
 
     kept
+}
+
+impl CudaEngine {
+    /// Render a 3D volumetric storm view using the hand-written CUDA PTX ray-marcher.
+    pub fn render_volume_3d(
+        &self,
+        frame: &CompactFrame,
+        camera: &Camera3D,
+        params: &Volume3DParams,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<f64, CudaError> {
+        let mut inner = self.inner.lock();
+        inner.bind_ctx()?;
+        let CudaEngineInner {
+            driver,
+            vram_ring,
+            volume3d,
+            ptx_kernel_launches,
+            last_render_us,
+            last_error,
+            ..
+        } = &mut *inner;
+        let Some(v3d) = volume3d.as_mut() else {
+            return Err(CudaError::InvalidArgument("3D volumetric PTX module unavailable".to_owned()));
+        };
+        match v3d.render_volume_3d(driver, vram_ring, frame, camera, params, out_rgba) {
+            Ok((us, launches)) => {
+                *ptx_kernel_launches += launches;
+                *last_render_us = us;
+                *last_error = None;
+                Ok(us)
+            }
+            Err(e) => {
+                *last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Render a vertical cross-section (RHI) slice directly from multi-tilt sweeps in VRAM.
+    pub fn render_cross_section(
+        &self,
+        frame: &CompactFrame,
+        line: &CrossSectionLine,
+        params: &CrossSectionParams,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<f64, CudaError> {
+        let mut inner = self.inner.lock();
+        inner.bind_ctx()?;
+        let CudaEngineInner {
+            driver,
+            vram_ring,
+            volume3d,
+            ptx_kernel_launches,
+            last_error,
+            ..
+        } = &mut *inner;
+        let Some(v3d) = volume3d.as_mut() else {
+            return Err(CudaError::InvalidArgument("3D/RHI PTX module unavailable".to_owned()));
+        };
+        match v3d.render_cross_section(driver, vram_ring, frame, line, params, out_rgba) {
+            Ok((us, launches)) => {
+                *ptx_kernel_launches += launches;
+                *last_error = None;
+                Ok(us)
+            }
+            Err(e) => {
+                *last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Render multi-tilt derived severe products (`CREF`, `EchoTops`, `Vil`, `Mesh`) on CUDA PTX.
+    pub fn render_derived_mercator(
+        &self,
+        frame: &CompactFrame,
+        camera: &MercatorCamera,
+        params: &RenderParams,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<f64, CudaError> {
+        let mut inner = self.inner.lock();
+        inner.bind_ctx()?;
+        let CudaEngineInner {
+            driver,
+            vram_ring,
+            derived,
+            ptx_kernel_launches,
+            last_render_us,
+            last_error,
+            ..
+        } = &mut *inner;
+        let Some(der) = derived.as_mut() else {
+            return Err(CudaError::InvalidArgument("derived PTX module unavailable".to_owned()));
+        };
+        match der.render_derived_mercator(driver, vram_ring, frame, camera, params, out_rgba) {
+            Ok((us, launches)) => {
+                *ptx_kernel_launches += launches;
+                *last_render_us = us;
+                *last_error = None;
+                Ok(us)
+            }
+            Err(e) => {
+                *last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Invalidate cached 3D voxel grids (e.g. after clearing VRAM).
+    pub fn invalidate_3d(&self) {
+        let mut inner = self.inner.lock();
+        if let Some(v3d) = inner.volume3d.as_mut() {
+            v3d.invalidate();
+        }
+    }
 }
 
 #[cfg(test)]
