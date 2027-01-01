@@ -1,0 +1,364 @@
+.version 7.8
+.target sm_75
+.address_size 64
+
+// One thread per pixel. The table is an ascending array of 56-byte Tilt
+// records. Each sweep has its own radial map, range grid and quantization.
+.visible .entry rs_render_derived_mercator(
+    .param .u64 p_out,
+    .param .u64 p_row_lat_rad,
+    .param .u64 p_row_cos_lat,
+    .param .u64 p_col_lon_rad,
+    .param .u64 p_table,
+    .param .u64 p_lut,
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u32 p_count,
+    .param .u32 p_mode,
+    .param .f64 p_site_lat,
+    .param .f64 p_site_lon,
+    .param .f64 p_site_sin,
+    .param .f64 p_site_cos,
+    .param .f32 p_site_elev_m,
+    .param .f32 p_scale,
+    .param .f32 p_offset,
+    .param .u32 p_opacity_u8
+)
+{
+    .reg .pred %p, %q, %cref, %et, %vil, %mesh, %have, %prev;
+    .reg .u32  %x, %y, %w, %h, %i, %j, %count, %mode, %rgba;
+    .reg .u64  %out, %addr, %row, %tilt, %az_ptr, %gates;
+    .reg .f64  %lat, %lon, %cos_lat, %turns, %ref, %range, %r, %v, %a64, %b64, %c64, %d64;
+    .reg .f32  %a, %b, %c, %d;
+    .reg .f64  %east, %north, %angle;
+    .reg .f32  %az;
+
+    mov.u32       %i, %ctaid.x;
+    mov.u32       %j, %ntid.x;
+    mov.u32       %x, %tid.x;
+    mad.lo.u32    %x, %i, %j, %x;
+    mov.u32       %i, %ctaid.y;
+    mov.u32       %j, %ntid.y;
+    mov.u32       %y, %tid.y;
+    mad.lo.u32    %y, %i, %j, %y;
+    ld.param.u32  %w, [p_width];
+    ld.param.u32  %h, [p_height];
+    setp.ge.u32   %p, %x, %w;
+    setp.ge.u32   %q, %y, %h;
+    or.pred       %p, %p, %q;
+    @%p ret;
+
+    mad.lo.u32    %i, %y, %w, %x;
+    ld.param.u64  %out, [p_out];
+    mad.wide.u32  %out, %i, 4, %out;
+    ld.param.u64  %addr, [p_row_lat_rad];
+    mad.wide.u32  %addr, %y, 8, %addr;
+    ld.global.f64 %lat, [%addr];
+    ld.param.u64  %addr, [p_row_cos_lat];
+    mad.wide.u32  %addr, %y, 8, %addr;
+    ld.global.f64 %cos_lat, [%addr];
+    ld.param.u64  %addr, [p_col_lon_rad];
+    mad.wide.u32  %addr, %x, 8, %addr;
+    ld.global.f64 %lon, [%addr];
+
+    ld.param.f64  %ref, [p_site_lat];
+    sub.f64       %lat, %lat, %ref;
+    ld.param.f64  %ref, [p_site_lon];
+    sub.f64       %lon, %lon, %ref;
+    mul.f64       %turns, %lon, 0.15915494309189534;
+    cvt.rni.f64.f64 %turns, %turns;
+    fma.rn.f64    %lon, %turns, -6.283185307179586, %lon;
+
+    // sin.approx has enough absolute error near zero to shift a gate.
+    // Evaluate sin(x) / x for both half angles (|x| <= pi/2) instead.
+    mul.f64       %b64, %lat, 0.5;
+    mul.f64       %c64, %lon, 0.5;
+    mul.f64       %r, %b64, %b64;
+    mul.f64       %v, %c64, %c64;
+    fma.rn.f64    %a64, %r, -2.50521084e-8, 2.75573192e-6;
+    fma.rn.f64    %d64, %v, -2.50521084e-8, 2.75573192e-6;
+    fma.rn.f64    %a64, %r, %a64, -0.000198412698;
+    fma.rn.f64    %d64, %v, %d64, -0.000198412698;
+    fma.rn.f64    %a64, %r, %a64, 0.00833333333;
+    fma.rn.f64    %d64, %v, %d64, 0.00833333333;
+    fma.rn.f64    %a64, %r, %a64, -0.16666666666666666;
+    fma.rn.f64    %d64, %v, %d64, -0.16666666666666666;
+    fma.rn.f64    %a64, %r, %a64, 1.0;
+    fma.rn.f64    %d64, %v, %d64, 1.0;
+    mul.f64       %b64, %b64, %a64;
+    mul.f64       %c64, %c64, %d64;
+    add.f64       %north, %b64, %b64;
+    add.f64       %east, %c64, %c64;
+    mul.f64       %b64, %b64, %b64;
+    mul.f64       %c64, %c64, %c64;
+    sub.f64       %r, 1.0, %b64;
+    sub.f64       %v, 1.0, %c64;
+    sqrt.rn.f64   %r, %r;
+    sqrt.rn.f64   %v, %v;
+    mul.f64       %north, %north, %r;
+    mul.f64       %east, %east, %v;
+
+    // Haversine a. Evaluate asin(sqrt(a)) as a series over radar ranges.
+    mul.f64       %c64, %cos_lat, %c64;
+    ld.param.f64  %d64, [p_site_cos];
+    fma.rn.f64    %a64, %d64, %c64, %b64;
+    fma.rn.f64    %b64, %a64, 0.03038194444, 0.04464285714;
+    fma.rn.f64    %b64, %a64, %b64, 0.075;
+    fma.rn.f64    %b64, %a64, %b64, 0.16666666666666666;
+    fma.rn.f64    %b64, %a64, %b64, 1.0;
+    sqrt.rn.f64   %a64, %a64;
+    mul.f64       %a64, %a64, %b64;
+    mul.f64       %range, %a64, 12742017.6;   // 2 * Earth radius (m)
+
+    // Initial bearing. sin(dlat) + 2*sin(site)*cos(lat)*sin^2(dlon/2)
+    // avoids subtracting nearly equal north components near the site.
+    mul.f64       %east, %east, %cos_lat;
+    ld.param.f64  %d64, [p_site_sin];
+    add.f64       %c64, %c64, %c64;
+    fma.rn.f64    %north, %d64, %c64, %north;
+
+    // atan2(east,north): reduce to one octant, then halve the angle.
+    // t = min / (max + hypot) <= tan(pi/8). Keep the series in f64
+    // until conversion to degrees to resolve near-ties between radials.
+    abs.f64       %a64, %east;
+    abs.f64       %b64, %north;
+    min.f64       %c64, %a64, %b64;
+    max.f64       %d64, %a64, %b64;
+    mul.f64       %r, %a64, %a64;
+    fma.rn.f64    %r, %b64, %b64, %r;
+    sqrt.rn.f64   %r, %r;
+    add.f64       %r, %d64, %r;
+    max.f64       %r, %r, 1.0e-20;
+    div.rn.f64    %v, %c64, %r;
+    mul.f64       %r, %v, %v;
+    fma.rn.f64    %c64, %r, 0.04, -0.043478260869565216;
+    fma.rn.f64    %c64, %r, %c64, 0.047619047619047616;
+    fma.rn.f64    %c64, %r, %c64, -0.05263157894736842;
+    fma.rn.f64    %c64, %r, %c64, 0.058823529411764705;
+    fma.rn.f64    %c64, %r, %c64, -0.06666666666666667;
+    fma.rn.f64    %c64, %r, %c64, 0.07692307692307693;
+    fma.rn.f64    %c64, %r, %c64, -0.09090909090909091;
+    fma.rn.f64    %c64, %r, %c64, 0.1111111111111111;
+    fma.rn.f64    %c64, %r, %c64, -0.14285714285714285;
+    fma.rn.f64    %c64, %r, %c64, 0.2;
+    fma.rn.f64    %c64, %r, %c64, -0.3333333333333333;
+    fma.rn.f64    %c64, %r, %c64, 1.0;
+    mul.f64       %angle, %v, %c64;
+    mul.f64       %angle, %angle, 114.59155902616465;
+    setp.gt.f64   %p, %a64, %b64;
+    @%p sub.f64   %angle, 90.0, %angle;
+    setp.lt.f64   %p, %north, 0.0;
+    @%p sub.f64   %angle, 180.0, %angle;
+    setp.lt.f64   %p, %east, 0.0;
+    @%p sub.f64   %angle, 360.0, %angle;
+    cvt.rn.f32.f64 %az, %angle;
+    setp.ge.f32   %p, %az, 360.0;
+    @%p mov.f32   %az, 0.0;
+
+    .reg .u32 %nr, %ng, %gate, %lo, %hi, %mid, %radial, %code;
+    .reg .f64 %inv_cos, %slant64;
+    .reg .f32 %first, %spacing, %sin_el, %scale, %offset;
+    .reg .f32 %slant, %dbz, %z, %last_z, %last, %dz, %value;
+    ld.param.u64  %tilt, [p_table];
+    ld.param.u32  %count, [p_count];
+    ld.param.u32  %mode, [p_mode];
+    setp.eq.u32   %cref, %mode, 0;
+    setp.eq.u32   %et, %mode, 1;
+    setp.eq.u32   %vil, %mode, 2;
+    setp.eq.u32   %mesh, %mode, 3;
+    mov.pred      %have, 0;
+    mov.pred      %prev, 0;
+    mov.f32       %value, 0.0;
+    mov.f32       %last_z, 0.0;
+    mov.f32       %last, 0.0;
+
+TILT_LOOP:
+    ld.global.u64 %az_ptr, [%tilt];
+    ld.global.u64 %gates, [%tilt+8];
+    ld.global.v2.u32 {%nr, %ng}, [%tilt+16];
+    ld.global.v2.f32 {%first, %spacing}, [%tilt+24];
+    ld.global.f64 %inv_cos, [%tilt+32];
+    ld.global.v2.f32 {%scale, %offset}, [%tilt+40];
+    ld.global.f32 %sin_el, [%tilt+48];
+    // Match CompactSweep::sample_at: round once to f32 at the gate grid.
+    mul.f64       %slant64, %range, %inv_cos;
+    cvt.rn.f32.f64 %slant, %slant64;
+    sub.f32       %a, %slant, %first;
+    setp.lt.f32   %p, %a, 0.0;
+    @%p bra NEXT;
+    div.rn.f32    %a, %a, %spacing;
+    cvt.rzi.u32.f32 %gate, %a;
+    setp.ge.u32   %p, %gate, %ng;
+    @%p bra NEXT;
+
+    // lower_bound(azimuths, az) on this tilt's sorted azimuths.
+    mov.u32       %lo, 0;
+    mov.u32       %hi, %nr;
+SEARCH:
+    sub.u32       %mid, %hi, %lo;
+    shr.u32       %mid, %mid, 1;
+    add.u32       %mid, %lo, %mid;
+    mad.wide.u32  %addr, %mid, 4, %az_ptr;
+    ld.global.f32 %a, [%addr];
+    setp.lt.f32   %p, %a, %az;
+    @%p add.u32   %lo, %mid, 1;
+    @!%p mov.u32  %hi, %mid;
+    setp.lt.u32   %p, %lo, %hi;
+    @%p bra SEARCH;
+
+    // Compare predecessor and successor on the circle, ties go to predecessor.
+    setp.eq.u32   %p, %lo, %nr;
+    selp.u32      %hi, 0, %lo, %p;
+    setp.eq.u32   %p, %lo, 0;
+    @%p mov.u32   %lo, %nr;
+    sub.u32       %lo, %lo, 1;
+    mad.wide.u32  %addr, %lo, 4, %az_ptr;
+    ld.global.f32 %a, [%addr];
+    mad.wide.u32  %addr, %hi, 4, %az_ptr;
+    ld.global.f32 %b, [%addr];
+    sub.f32       %a, %az, %a;
+    sub.f32       %b, %az, %b;
+    abs.f32       %a, %a;
+    abs.f32       %b, %b;
+    sub.f32       %c, 360.0, %a;
+    sub.f32       %d, 360.0, %b;
+    min.f32       %a, %a, %c;
+    min.f32       %b, %b, %d;
+    setp.le.f32   %p, %a, %b;
+    selp.u32      %radial, %lo, %hi, %p;
+    min.f32       %c, %a, %b;
+    setp.gt.f32   %p, %c, 3.0;
+    @%p bra NEXT;
+
+    mad.wide.u32  %row, %radial, %ng, %gates;
+    cvt.u64.u32   %addr, %gate;
+    add.u64       %addr, %row, %addr;
+    ld.global.u8  %code, [%addr];
+    setp.lt.u32   %p, %code, 2;             // nodata or range folded
+    @%p bra NEXT;
+    cvt.rn.f32.u32 %dbz, %code;
+    mul.rn.f32    %dbz, %dbz, %scale;
+    add.rn.f32    %dbz, %dbz, %offset;
+    @!%cref bra HEIGHT;
+    @!%have mov.f32 %value, %dbz;
+    max.f32       %value, %value, %dbz;
+    mov.pred      %have, 1;
+    bra NEXT;
+
+HEIGHT:
+    // Rationalize sqrt(Re^2 + D) - Re to retain sub-meter precision.
+    // D = slant * (slant + 2*Re*sin(el)), Re = (4/3)*6371008.8 m.
+    fma.rn.f32    %a, %sin_el, 16989356.8, %slant;
+    mul.f32       %a, %slant, %a;
+    mov.f32       %b, 8494678.4;
+    fma.rn.f32    %c, %b, %b, %a;
+    sqrt.rn.f32   %c, %c;
+    add.f32       %c, %c, %b;
+    div.rn.f32    %z, %a, %c;
+    ld.param.f32  %d, [p_site_elev_m];
+    add.f32       %z, %z, %d;
+    sub.f32       %dz, %z, %last_z;
+    @%vil bra VIL;
+    @%mesh bra MESH;
+
+    // Each new >=18 sample supersedes any lower crossing. Only the
+    // first subsequent valid sample below 18 can refine its height.
+    setp.ge.f32   %p, %dbz, 18.0;
+    @!%p bra BELOW;
+    mov.f32       %value, %z;
+    mov.f32       %last_z, %z;
+    mov.f32       %last, %dbz;
+    mov.pred      %prev, 1;
+    mov.pred      %have, 1;
+    bra NEXT;
+BELOW:
+    @!%prev bra NEXT;
+    sub.f32       %a, %last, 18.0;
+    sub.f32       %b, %last, %dbz;
+    div.approx.f32 %a, %a, %b;
+    fma.rn.f32    %value, %dz, %a, %last_z;
+    mov.pred      %prev, 0;
+    bra NEXT;
+
+VIL:
+    // Greene & Clark: cap each endpoint before averaging in linear Z.
+    // 10^(Z_dBZ/10) = 2^(Z_dBZ * log2(10)/10).
+    min.f32       %a, %dbz, 56.0;
+    mul.f32       %a, %a, 0.33219280949;
+    ex2.approx.f32 %a, %a;
+    add.f32       %b, %last, %a;
+    mul.f32       %b, %b, 0.5;
+    lg2.approx.f32 %b, %b;
+    mul.f32       %b, %b, 0.57142857143;
+    ex2.approx.f32 %b, %b;
+    mul.f32       %b, %b, 3.44e-6;
+    bra INTEGRATE;
+
+MESH:
+    // Witt et al.: W_T * E = W_T * W(Z) * 5e-6 * 10^(0.084*dBZ).
+    sub.f32       %a, %dbz, 40.0;
+    mul.sat.f32   %a, %a, 0.1;
+    sub.f32       %b, %z, 3500.0;
+    mul.sat.f32   %b, %b, 0.00033333333333;
+    mul.f32       %a, %a, %b;
+    // Center the exponent at 50 dBZ to retain precision in the hail core.
+    // E(50) = 5e-6 * 10^4.2, log2(10) * 0.084 = 0.27904196.
+    sub.f32       %c, %dbz, 50.0;
+    mul.f32       %c, %c, 0.27904195997;
+    ex2.approx.f32 %c, %c;
+    mul.f32       %a, %a, %c;
+    mul.f32       %a, %a, 0.079244659623;
+    // Trapezoidal SHI integral. Clip the lower boundary at H0, where
+    // weighted flux is zero. Fold the SHI factor 0.1 into the mean.
+    max.f32       %z, %z, 3500.0;
+    sub.f32       %dz, %z, %last_z;
+    add.f32       %b, %last, %a;
+    mul.f32       %b, %b, 0.05;
+
+INTEGRATE:
+    // Integrate between successive valid beams without extrapolating.
+    max.f32       %dz, %dz, 0.0;
+    @%prev fma.rn.f32 %value, %b, %dz, %value;
+    mov.f32       %last, %a;
+    mov.f32       %last_z, %z;
+    mov.pred      %have, %prev;
+    mov.pred      %prev, 1;
+
+NEXT:
+    add.u64       %tilt, %tilt, 56;
+    sub.u32       %count, %count, 1;
+    setp.ne.u32   %p, %count, 0;
+    @%p bra TILT_LOOP;
+
+    mov.u32       %rgba, 0;
+    @!%have bra STORE;
+    @%et mul.f32   %value, %value, 0.00328084; // meters MSL -> kft
+    @%mesh sqrt.rn.f32 %value, %value;
+    @%mesh mul.f32 %value, %value, 0.1;        // 2.54 mm / 25.4 mm per inch
+
+    // Quantize physical value to valid LUT codes (2..255).
+    ld.param.f32  %offset, [p_offset];
+    ld.param.f32  %scale, [p_scale];
+    sub.f32       %a, %value, %offset;
+    div.rn.f32    %a, %a, %scale;
+    max.f32       %a, %a, 2.0;
+    min.f32       %a, %a, 255.0;
+    add.rn.f32    %a, %a, 0.5;
+    cvt.rzi.u32.f32 %code, %a;
+    ld.param.u64  %addr, [p_lut];
+    mad.wide.u32  %addr, %code, 4, %addr;
+    ld.global.u32 %rgba, [%addr];
+
+    // Round alpha * opacity / 255, preserving the straight RGB channels.
+    ld.param.u32  %i, [p_opacity_u8];
+    shr.u32       %j, %rgba, 24;
+    mad.lo.u32    %j, %j, %i, 128;
+    mul.lo.u32    %j, %j, 257;
+    shr.u32       %j, %j, 16;
+    shl.b32       %j, %j, 24;
+    and.b32       %rgba, %rgba, 0x00ffffff;
+    or.b32        %rgba, %rgba, %j;
+STORE:
+    st.global.u32 [%out], %rgba;
+    ret;
+}
