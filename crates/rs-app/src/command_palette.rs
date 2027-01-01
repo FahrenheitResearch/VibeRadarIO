@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Align, Align2, Color32, Context, FontId, Frame, Id, Key, Modal, Modifiers, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
@@ -15,6 +16,57 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected_idx: usize,
     pub focus_requested: bool,
+    pub category: PaletteCategory,
+    pub recent: Vec<PaletteSelection>,
+}
+
+const RECENT_LIMIT: usize = 5;
+
+impl CommandPaletteState {
+    fn remember(&mut self, selection: &PaletteSelection) {
+        self.recent.retain(|previous| previous != selection);
+        self.recent.insert(0, selection.clone());
+        self.recent.truncate(RECENT_LIMIT);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteCategory {
+    #[default]
+    All,
+    Radars,
+    Sota,
+    Presets,
+    Raob,
+    Actions,
+}
+
+impl PaletteCategory {
+    const TABS: [(Self, &'static str); 6] = [
+        (Self::All, "All"),
+        (Self::Radars, "Radars"),
+        (Self::Sota, "SOTA"),
+        (Self::Presets, "Presets"),
+        (Self::Raob, "RAOB"),
+        (Self::Actions, "Actions"),
+    ];
+
+    fn cycle(self, forward: usize, backward: usize) -> Self {
+        let count = Self::TABS.len();
+        let current = Self::TABS.iter().position(|&(tab, _)| tab == self).unwrap();
+        Self::TABS[(current + forward + count - backward % count) % count].0
+    }
+
+    fn includes(self, entry: &PaletteEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Radars => matches!(entry.selection, PaletteSelection::SelectSite(_)),
+            Self::Sota => matches!(entry.selection, PaletteSelection::SelectMesoField(_)),
+            Self::Presets => matches!(entry.selection, PaletteSelection::ApplyMesoPreset(_)),
+            Self::Raob => matches!(entry.selection, PaletteSelection::FetchRaobStation(_)),
+            Self::Actions => matches!(entry.selection, PaletteSelection::Action(_)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,15 +239,27 @@ impl IndexedEntry {
                 best = 75;
             } else if best < 60 && word.contains(token) {
                 best = 60;
-            } else if best < 40 && token.len() >= 3 && word.len() > token.len() {
-                let mut chars = word.chars();
-                if token.chars().all(|c| chars.any(|w| w == c)) {
-                    best = best.max(40 - (word.len() - token.len()).min(39));
-                }
+            } else if best < 40 && fuzzy_match(word, token, |_| {}) {
+                best = best.max(40 - (word.len() - token.len()).min(39));
             }
         }
         (best > 0).then_some(best)
     }
+}
+
+// Report offsets as we scan so ranking need not allocate a match list.
+fn fuzzy_match(word: &str, token: &str, mut record: impl FnMut(usize)) -> bool {
+    if token.len() < 3 || word.len() <= token.len() {
+        return false;
+    }
+    let mut chars = word.char_indices();
+    for c in token.chars() {
+        let Some((offset, _)) = chars.find(|&(_, w)| w == c) else {
+            return false;
+        };
+        record(offset);
+    }
+    true
 }
 
 fn catalog() -> &'static [IndexedEntry] {
@@ -325,7 +389,7 @@ pub fn search_palette(query: &str, max_results: usize) -> Vec<PaletteEntry> {
         .collect()
 }
 
-const SKY: Color32 = Color32::from_rgb(105, 201, 255);
+const SKY: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 const TEXT: Color32 = Color32::from_rgb(235, 243, 254);
 const MUTED: Color32 = Color32::from_rgb(155, 174, 198);
 const ROW: f32 = 40.0;
@@ -349,7 +413,126 @@ fn badge(ui: &Ui, rect: Rect, label: &str, color: Color32) {
     );
 }
 
-fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool) -> bool {
+fn category_pills(ui: &mut Ui, active: &mut PaletteCategory, edit: Id) -> f32 {
+    let columns = if ui.available_width() >= 390.0 {
+        6
+    } else if ui.available_width() >= 195.0 {
+        3
+    } else {
+        2
+    };
+    let gap = 5.0;
+    let height = 30.0 * (PaletteCategory::TABS.len() / columns) as f32 - gap;
+    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let step = (strip.width() + gap) / columns as f32;
+    let buttons = std::array::from_fn::<_, { PaletteCategory::TABS.len() }, _>(|i| {
+        let (tab, label) = PaletteCategory::TABS[i];
+        let origin = strip.min + vec2((i % columns) as f32 * step, (i / columns) as f32 * 30.0);
+        let rect = Rect::from_min_size(origin, vec2(step - gap, 25.0));
+        let response = ui
+            .interact(rect, ui.id().with(("category", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *active = tab;
+            ui.memory_mut(|memory| memory.request_focus(edit));
+        }
+        (tab, label, response)
+    });
+    for (tab, label, response) in buttons {
+        let rect = response.rect;
+        let selected = *active == tab;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                label,
+            )
+        });
+        let (ink, fill, rim) = if selected {
+            (SKY, SKY.gamma_multiply(0.16), SKY.gamma_multiply(0.54))
+        } else if response.hovered() {
+            (
+                TEXT,
+                Color32::from_white_alpha(18),
+                Color32::from_white_alpha(38),
+            )
+        } else {
+            (
+                MUTED,
+                Color32::from_white_alpha(6),
+                Color32::from_white_alpha(16),
+            )
+        };
+        ui.painter().rect(
+            rect,
+            13,
+            fill,
+            Stroke::new(1.0, rim),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            ink,
+        );
+    }
+    height
+}
+
+fn append_title(job: &mut LayoutJob, title: &str, query: &str, font: FontId) {
+    let normal = TextFormat::simple(font, TEXT);
+    if query.is_empty() {
+        job.append(title, 0.0, normal);
+        return;
+    }
+    let lower = title.to_lowercase();
+    let mut hits = vec![false; lower.len()];
+    let mut offsets = Vec::new();
+    for token in query.split_whitespace() {
+        if let Some(start) = lower.find(token) {
+            hits[start..start + token.len()].fill(true);
+            continue;
+        }
+        let mut base = 0;
+        for part in lower.split_inclusive(char::is_whitespace) {
+            offsets.clear();
+            if fuzzy_match(part.trim_end(), token, |offset| offsets.push(offset)) {
+                for &offset in &offsets {
+                    hits[base + offset] = true;
+                }
+                break;
+            }
+            base += part.len();
+        }
+    }
+    let mut bold = normal.clone();
+    bold.color = SKY;
+    bold.coords.push("wght", 700.0);
+    // Lowercasing can change byte lengths. Group consecutive hits on the
+    // original character boundaries, preserving case and punctuation.
+    let mut folded = 0;
+    let mut start = 0;
+    let mut matched = false;
+    for (index, ch) in title.char_indices() {
+        let end = folded + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        let hit = hits[folded..end].contains(&true);
+        folded = end;
+        if hit != matched {
+            if start < index {
+                let format = if matched { &bold } else { &normal };
+                job.append(&title[start..index], 0.0, format.clone());
+            }
+            start = index;
+            matched = hit;
+        }
+    }
+    job.append(&title[start..], 0.0, if matched { bold } else { normal });
+}
+
+fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool, query: &str, recent: bool) -> bool {
     let (slot, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     let rect = slot.shrink2(vec2(2.0, 1.0));
     let painter = ui.painter();
@@ -388,9 +571,19 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool) -> bool {
         );
         right -= 32.0;
     }
+    if recent && rect.width() >= 320.0 {
+        ui.painter().text(
+            pos2(right, y),
+            Align2::RIGHT_CENTER,
+            "RECENT",
+            FontId::monospace(10.5),
+            MUTED,
+        );
+        right -= 54.0;
+    }
     let left = pill.right() + 12.0;
-    let mut job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width((right - left).max(1.0)),
+    let mut job = LayoutJob {
+        wrap: TextWrapping::truncate_at_width((right - left).max(1.0)),
         ..Default::default()
     };
     let font = if row.subtitle.is_empty() {
@@ -398,13 +591,35 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool) -> bool {
     } else {
         FontId::monospace(14.0)
     };
-    job.append(row.title, 0.0, egui::TextFormat::simple(font, TEXT));
+    append_title(&mut job, row.title, query, font);
     if !row.subtitle.is_empty() {
         job.append(
             &row.subtitle,
             12.0,
-            egui::TextFormat::simple(FontId::proportional(13.5), MUTED),
+            TextFormat::simple(FontId::proportional(13.5), MUTED),
         );
+    }
+    // egui's bundled faces have fixed weight. Overprint only the matched
+    // glyphs one physical pixel to the right for a synthetic bold face.
+    if job
+        .sections
+        .iter()
+        .any(|section| section.format.color == SKY)
+    {
+        let mut emphasis = job.clone();
+        for section in &mut emphasis.sections {
+            section.format.color = if section.format.color == SKY {
+                SKY.gamma_multiply(0.65)
+            } else {
+                Color32::TRANSPARENT
+            };
+        }
+        let overlay = painter.layout_job(emphasis);
+        let origin = pos2(
+            left + 1.0 / ui.ctx().pixels_per_point(),
+            y - overlay.size().y * 0.5,
+        );
+        painter.galley(origin, overlay, TEXT);
     }
     let galley = painter.layout_job(job);
     painter.galley(pos2(left, y - galley.size().y * 0.5), galley, TEXT);
@@ -425,39 +640,83 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool) -> bool {
     }
 }
 
+struct Results {
+    query: String,
+    category: PaletteCategory,
+    recent: Vec<PaletteSelection>,
+    rows: Vec<PaletteEntry>,
+}
+
 // Keep only the last query in egui memory. Repaints and key repeats do not
 // rescore the catalog or copy hundreds of owned site identifiers.
-fn results(ctx: &Context, id: Id, query: &str) -> Arc<[PaletteEntry]> {
-    type Cached = (String, Arc<[PaletteEntry]>);
-    if let Some((previous, rows)) = ctx.data(|data| data.get_temp::<Cached>(id))
-        && previous == query
+fn results(ctx: &Context, id: Id, state: &CommandPaletteState) -> Arc<Results> {
+    let query = state.query.trim().to_lowercase();
+    let recent = if query.is_empty() {
+        state.recent.as_slice()
+    } else {
+        &[]
+    };
+    if let Some(previous) = ctx.data(|data| data.get_temp::<Arc<Results>>(id))
+        && previous.query == query
+        && previous.category == state.category
+        && previous.recent == recent
     {
-        return rows;
+        return previous;
     }
-    let mut rows = search_palette(query, usize::MAX);
-    // Best match determines group order. Preserve relevance within each group.
-    let mut groups = Vec::with_capacity(5);
-    for row in &rows {
-        if !groups.contains(&row.category()) {
-            groups.push(row.category());
+    let mut rows = if query.is_empty() {
+        // Empty searches already follow catalog order. Filter before cloning
+        // so cycling past Radars doesn't copy every site for each tab.
+        catalog()
+            .iter()
+            .filter(|row| state.category.includes(&row.entry))
+            .map(|row| row.entry.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let mut rows = search_palette(&query, usize::MAX);
+        if state.category == PaletteCategory::All {
+            // Best match determines group order. Preserve relevance within each group.
+            let mut groups = Vec::with_capacity(5);
+            for row in &rows {
+                if !groups.contains(&row.category()) {
+                    groups.push(row.category());
+                }
+            }
+            rows.sort_by_key(|row| groups.iter().position(|&group| group == row.category()));
+        } else {
+            rows.retain(|row| state.category.includes(row));
         }
+        rows
+    };
+    // Move recent entries instead of adding duplicate rows or extra scroll slots.
+    if !recent.is_empty() {
+        rows.sort_by_key(|row| {
+            recent
+                .iter()
+                .position(|item| item == &row.selection)
+                .unwrap_or(recent.len())
+        });
     }
-    rows.sort_by_key(|row| groups.iter().position(|&group| group == row.category()));
-    let rows = Arc::from(rows);
-    ctx.data_mut(|data| data.insert_temp(id, (query.to_owned(), Arc::clone(&rows))));
-    rows
+    let results = Arc::new(Results {
+        query,
+        category: state.category,
+        recent: recent.to_vec(),
+        rows,
+    });
+    ctx.data_mut(|data| data.insert_temp(id, Arc::clone(&results)));
+    results
 }
 
 fn draw_results(
     ui: &mut Ui,
-    rows: &[PaletteEntry],
+    results: &Results,
     selected: usize,
     reveal: bool,
     height: f32,
 ) -> Option<PaletteSelection> {
+    let rows = &results.rows;
+    // Hold the filters in place even when switching to a short or empty list.
     if rows.is_empty() {
-        let (rect, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height.min(96.0)), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -471,7 +730,7 @@ fn draw_results(
     let mut scroll = ScrollArea::vertical()
         .id_salt(salt)
         .max_height(height)
-        .auto_shrink([false, true]);
+        .auto_shrink([false, false]);
     if reveal {
         // Resolve the offset before virtualization, including wraparound to an offscreen row.
         let scroll_id = ui.make_persistent_id(salt);
@@ -486,7 +745,8 @@ fn draw_results(
         .show_rows(ui, ROW, rows.len(), |ui, visible| {
             let mut clicked = None;
             for idx in visible {
-                if draw_row(ui, &rows[idx], selected == idx) {
+                let recent = results.recent.contains(&rows[idx].selection);
+                if draw_row(ui, &rows[idx], selected == idx, &results.query, recent) {
                     clicked = Some(rows[idx].selection.clone());
                 }
             }
@@ -504,20 +764,25 @@ fn palette_content(
     // The frame adds 10 points of padding and one point of rim on each side.
     ui.set_width((bounds.width() - 46.0).clamp(120.0, 558.0));
     ui.spacing_mut().item_spacing.y = 0.0;
-    let (down, up, enter) = if state.open {
+    let initial_category = state.category;
+    let (down, up, enter, tabbed) = if state.open {
         ui.input_mut(|input| {
+            let backward = input.count_and_consume_key(Modifiers::SHIFT, Key::Tab);
+            let forward = input.count_and_consume_key(Modifiers::NONE, Key::Tab);
+            state.category = state.category.cycle(forward, backward);
             (
                 input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
                 input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
                 input.consume_key(Modifiers::NONE, Key::Enter),
+                forward + backward > 0,
             )
         })
     } else {
-        (0, 0, false)
+        (0, 0, false, false)
     };
     let navigating = down + up > 0;
     let focus = state.focus_requested || !ui.memory(|m| m.has_focus(edit));
-    if state.open && (focus || navigating) {
+    if state.open && (focus || navigating || tabbed) {
         ui.memory_mut(|m| {
             m.move_focus(egui::FocusDirection::None);
             m.request_focus(edit);
@@ -570,7 +835,11 @@ fn palette_content(
     ui.painter().hline(header.x_range(), header.bottom(), line);
     ui.add_space(8.0);
 
-    let rows = results(ui.ctx(), edit.with("results"), &state.query);
+    let pills_height = category_pills(ui, &mut state.category, edit);
+    ui.add_space(8.0);
+    let changed = changed || initial_category != state.category;
+    let results = results(ui.ctx(), edit.with("results"), state);
+    let rows = &results.rows;
     if changed || state.selected_idx >= rows.len() {
         state.selected_idx = 0;
     }
@@ -578,10 +847,10 @@ fn palette_content(
         state.selected_idx =
             (state.selected_idx + down + rows.len() - up % rows.len()) % rows.len();
     }
-    let height = (bounds.height() - 144.0).clamp(ROW, ROW * 9.0);
+    let height = (bounds.height() - 152.0 - pills_height).clamp(ROW, ROW * 9.0);
     let clicked = draw_results(
         ui,
-        &rows,
+        &results,
         state.selected_idx,
         changed || focus || navigating,
         height,
@@ -590,7 +859,7 @@ fn palette_content(
     ui.add_space(8.0);
     let (footer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     ui.painter().hline(footer.x_range(), footer.top(), line);
-    if footer.width() > 400.0 {
+    if footer.width() > 475.0 {
         ui.painter().text(
             footer.left_center() + vec2(8.0, 3.0),
             Align2::LEFT_CENTER,
@@ -608,6 +877,7 @@ fn palette_content(
         ("Esc", "Close", 31.0),
         ("Enter", "Select", 45.0),
         ("Up / Down", "Navigate", 72.0),
+        ("Tab", "Category", 31.0),
     ] {
         if right.x - footer.left() < width + 60.0 {
             break;
@@ -670,8 +940,15 @@ pub fn draw_command_palette(
         *state = CommandPaletteState {
             open: !state.open,
             focus_requested: !state.open,
+            recent: std::mem::take(&mut state.recent),
             ..Default::default()
         };
+    }
+    // The host also handles Ctrl+K by constructing a fresh default state.
+    // Retain the session's history across that reset, scoped to this context.
+    let history = id.with("recent");
+    if state.open && state.focus_requested && state.recent.is_empty() {
+        state.recent = ctx.data(|data| data.get_temp(history)).unwrap_or_default();
     }
     if state.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         state.open = false;
@@ -717,6 +994,10 @@ pub fn draw_command_palette(
             ui.multiply_opacity(opacity);
             frame.show(ui, |ui| palette_content(ui, state, edit)).inner
         });
+    if let Some(selection) = &response.inner {
+        state.remember(selection);
+        ctx.data_mut(|data| data.insert_temp(history, state.recent.clone()));
+    }
     if response.backdrop_response.clicked() || response.inner.is_some() {
         state.open = false;
         ctx.memory_mut(|m| m.surrender_focus(edit));
@@ -820,6 +1101,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn highlighted_runs_preserve_case_and_only_mark_complete_title_matches() {
+        for (title, query, expected) in [
+            ("Refresh Barnes surface", "brns surf", "Brnssurf"),
+            ("KTLX", "ktx", "KTX"),
+            ("KTLX", "kt tlx", "KTLX"),
+            ("KTLX", "norman", ""),
+            ("KTLX", "kty", ""),
+            ("KTLX", "kx", ""),
+            ("KTLX", "", ""),
+            ("İzmir / Québec", "zmi qué", "zmiQué"),
+        ] {
+            let mut job = LayoutJob::default();
+            append_title(&mut job, title, query, FontId::monospace(14.0));
+            assert_eq!(job.text, title);
+            let mut highlighted = String::new();
+            for section in job.sections {
+                if section.format.color == Color32::from_rgb(0x38, 0xbd, 0xf8) {
+                    assert_eq!(section.format.coords.as_ref()[0].1, 700.0);
+                    highlighted.push_str(&title[section.byte_range]);
+                } else {
+                    assert_eq!(section.format.color, TEXT);
+                }
+            }
+            assert_eq!(highlighted, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn recent_selections_are_unique_capped_and_scoped_to_the_filter() {
+        let mut state = CommandPaletteState::default();
+        let radar = SelectSite("KTLX".into());
+        for selection in [
+            Action(LaunchFlashDa),
+            radar.clone(),
+            Action(StartRhi),
+            Action(Toggle3D),
+            FetchRaobStation("OUN".into()),
+            Action(OpenArwenStudio),
+            radar.clone(),
+        ] {
+            state.remember(&selection);
+        }
+        assert_eq!(
+            state.recent,
+            [
+                radar.clone(),
+                Action(OpenArwenStudio),
+                FetchRaobStation("OUN".into()),
+                Action(Toggle3D),
+                Action(StartRhi),
+            ]
+        );
+        let ctx = Context::default();
+        let id = Id::new("results");
+        let all = results(&ctx, id, &state);
+        assert_eq!(all.rows.len(), catalog().len());
+        assert_eq!(all.rows[0].selection, radar);
+        assert_eq!(all.rows.iter().filter(|r| r.selection == radar).count(), 1);
+        state.category = PaletteCategory::Actions;
+        let actions = results(&ctx, id, &state);
+        assert_eq!(actions.rows[0].selection, Action(OpenArwenStudio));
+        assert!(actions.rows.iter().all(|row| row.category() == "ACTION"));
+        state.query = "brns".into();
+        let filtered = results(&ctx, id, &state);
+        assert!(filtered.recent.is_empty());
+        assert_eq!(filtered.rows[0].selection, Action(RefreshBarnesSurface));
+    }
+
     fn key(key: Key) -> Event {
         Event::Key {
             key,
@@ -892,6 +1242,71 @@ mod tests {
             self.frame(vec![Event::PointerMoved(pos), button(true)]);
             self.frame(vec![button(false)])
         }
+    }
+
+    #[test]
+    fn tab_cycles_with_wraparound_and_keeps_search_focused() {
+        let mut app = Harness::open();
+        app.frame(vec![key(Key::ArrowUp)]);
+        for category in ["RADAR", "SOTA", "PRESET", "RAOB", "ACTION", "ACTION"] {
+            assert_eq!(app.frame(vec![key(Key::Tab)]), None);
+            assert_eq!(app.state.selected_idx, 0);
+            assert!(app.ctx.text_edit_focused());
+            assert!(app.labels.iter().any(|(label, _)| label == category));
+        }
+        assert_eq!(app.state.category, PaletteCategory::All);
+        let mut previous = key(Key::Tab);
+        if let Event::Key { modifiers, .. } = &mut previous {
+            *modifiers = Modifiers::SHIFT;
+        }
+        app.frame(vec![previous, Event::Text("ktlx".into())]);
+        assert_eq!(app.state.category, PaletteCategory::Actions);
+        assert!(
+            app.labels
+                .iter()
+                .any(|(label, _)| label == "No matches found")
+        );
+        app.frame(vec![key(Key::Tab)]);
+        assert_eq!(app.state.query, "ktlx");
+        assert_eq!(
+            app.frame(vec![key(Key::Enter)]),
+            Some(SelectSite("KTLX".into()))
+        );
+    }
+
+    #[test]
+    fn click_filter_then_select_and_reopen_with_host_default_state() {
+        let mut app = Harness::open();
+        let pos = app
+            .labels
+            .iter()
+            .find(|(label, _)| label == "Radars")
+            .unwrap()
+            .1;
+        assert_eq!(app.click(pos), None);
+        assert_eq!(app.state.category, PaletteCategory::Radars);
+        assert!(app.ctx.text_edit_focused());
+        app.frame(vec![Event::Text("ktlx".into())]);
+        app.frame(vec![]);
+        let pos = app
+            .labels
+            .iter()
+            .find(|(label, _)| label.starts_with("KTLX"))
+            .unwrap()
+            .1;
+        let radar = SelectSite("KTLX".into());
+        assert_eq!(app.click(pos), Some(radar.clone()));
+        assert_eq!(app.state.recent, [radar.clone()]);
+        app.state = CommandPaletteState {
+            open: true,
+            focus_requested: true,
+            ..Default::default()
+        };
+        app.frame(vec![]);
+        app.frame(vec![]);
+        assert!(app.labels.iter().any(|(label, _)| label == "RECENT"));
+        assert_eq!(app.frame(vec![key(Key::Enter)]), Some(radar.clone()));
+        assert_eq!(app.state.recent, [radar]);
     }
 
     #[test]

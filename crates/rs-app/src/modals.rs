@@ -10,28 +10,27 @@ use rs_map::{AlertKind, WeatherAlert};
 
 use crate::state::{ArchiveModalState, DataFeedMode, UiCommand, UiState};
 use crate::theme::{
-    ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, ACCENT_WARN_FFW, ACCENT_WARN_SMW, ACCENT_WARN_SVR,
-    ACCENT_WARN_TOR, BG_ACTIVE, BG_FAINT, BG_HOVER, GLASS_RIM, GLASS_SPECULAR, RADIUS_CHIP,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame, glass_window_frame, mono_readout,
-    pill_badge,
+    ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, ACCENT_WARN_SMW, ACCENT_WARN_SVR, ACCENT_WARN_TOR,
+    BG_ACTIVE, BG_FAINT, BG_HOVER, GLASS_BASE, GLASS_RIM, GLASS_SPECULAR, RADIUS_CARD, RADIUS_CHIP,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame, glass_pill_frame, glass_window_frame,
+    mono_readout, pill_badge,
 };
-use crate::ui_kit::{badge_pill, pill_button, section_eyebrow, segmented_control, telemetry_chip};
+use crate::ui_kit::{
+    badge_pill, glass_frame, pill_button, section_eyebrow, segmented_control, telemetry_chip,
+};
 
 const SHORTCUTS: &[(&str, &str)] = &[
-    (
-        "Ctrl+K",
-        "Universal Command Palette (467 radars, 26 SOTA fields, 70 RAOBs, actions)",
-    ),
-    (
-        "S",
-        "Native SHARPpyRS Sounding & Hodograph (live NWS RAOB or WRF)",
-    ),
-    ("B", "Live Keyless Barnes Surface Mesoanalysis (ASOS/METAR)"),
+    ("Ctrl+K", "Universal Command Palette"),
+    ("Ctrl+P", "Export High-DPI Snapshot PNG"),
+    ("S", "SHARPpyRS Sounding & Hodograph (RAOB or WRF)"),
+    ("B", "Barnes Surface Mesoanalysis (ASOS/METAR)"),
     ("F", "Launch 7s FlashDA + 4DEnVar Nowcast"),
+    ("D", "Toggle FlashDA & 4DEnVar Telemetry Card"),
     ("A", "ArWen & FlashDA Mission Control"),
     ("M", "SOTA Mesoanalysis Floating Dock"),
     ("C", "OBS | SIM Split & Swipe Compare"),
     ("I", "Toggle Floating Cursor Telemetry Probe"),
+    ("Right-Click", "5-Min Forecast Point Meteogram"),
     ("T", "Toggle Storm Forecast Cones & Mesoscale Boundaries"),
     ("3", "3D Volumetric Storm View"),
     ("X", "RHI Cross-Section"),
@@ -88,12 +87,12 @@ fn sheet_header(ui: &mut Ui, title: &str, focus_close: bool, detail: impl FnOnce
     });
 }
 
-fn shortcut_rows(ui: &mut Ui, title: &str, shortcuts: &[(&str, &str)], key_width: f32) {
+fn shortcut_rows(ui: &mut Ui, title: &str, shortcuts: &[(&str, &str)]) {
     section_eyebrow(ui, title);
-    ui.spacing_mut().item_spacing.y = 5.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
     for &(key, action) in shortcuts {
         ui.horizontal(|ui| {
-            let (cap, _) = ui.allocate_exact_size(vec2(key_width, 22.0), Sense::hover());
+            let (cap, _) = ui.allocate_exact_size(vec2(90.0, 21.0), Sense::hover());
             ui.painter().rect(
                 cap,
                 RADIUS_CHIP,
@@ -163,19 +162,19 @@ fn draw_about_modal(ctx: &egui::Context, state: &UiState) {
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(width - 248.0);
-                            shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS, 60.0);
+                            shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS);
                         });
                         card_frame().inner_margin(10).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(212.0);
-                                shortcut_rows(ui, "Navigation & display", NAVIGATION, 90.0);
+                                shortcut_rows(ui, "Navigation & display", NAVIGATION);
                             });
                         });
                     });
                 } else {
-                    shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS, 60.0);
+                    shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS);
                     ui.add_space(8.0);
-                    shortcut_rows(ui, "Navigation & display", NAVIGATION, 90.0);
+                    shortcut_rows(ui, "Navigation & display", NAVIGATION);
                 }
             });
     });
@@ -491,21 +490,59 @@ pub fn draw_archive_modal(ctx: &egui::Context, state: &mut UiState, commands: &m
 }
 
 fn preset_card(ui: &mut Ui, state: &mut UiState, idx: usize) -> bool {
+    // The background fills the form. Child buttons keep their own click targets.
+    let card = egui::UiBuilder::new()
+        .id_salt(("preset", idx))
+        .sense(Sense::click());
+    ui.scope_builder(card, |ui| preset_card_contents(ui, state, idx))
+        .inner
+}
+
+fn preset_card_contents(ui: &mut Ui, state: &mut UiState, idx: usize) -> bool {
     let preset = &HISTORIC_STORM_PRESETS[idx];
-    let selected = state.archive_modal.selected_preset == Some(idx);
-    let mut card = card_frame().inner_margin(12);
-    if selected {
-        card = card.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
+    let response = ui
+        .response()
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        apply_preset_to_modal(state, idx);
     }
-    card.show(ui, |ui| {
+    let selected = state.archive_modal.selected_preset == Some(idx);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            preset.name,
+        )
+    });
+    let highlighted = response.contains_pointer() || response.has_focus();
+    let pixel = ui.painter().pixels_per_point().recip();
+    let rim = if selected {
+        ACCENT_CYAN
+    } else if highlighted {
+        ACCENT_CYAN.gamma_multiply(0.65)
+    } else {
+        GLASS_RIM
+    };
+    let mut card = glass_frame(RADIUS_CARD, false)
+        .inner_margin(12)
+        .stroke(Stroke::new(pixel, rim));
+    if highlighted {
+        card = card.fill(BG_HOVER);
+    } else if selected {
+        card = card.fill(BG_ACTIVE);
+    }
+    let result = card.show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.style_mut().interaction.selectable_labels = false;
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(
-            RichText::new(preset.name)
-                .strong()
-                .size(14.0)
-                .color(TEXT_PRIMARY),
-        );
+        // The metadata line already carries the date.
+        let title = preset
+            .name
+            .rsplit_once(" (")
+            .filter(|(_, suffix)| suffix.strip_suffix(')') == Some(preset.date_ymd))
+            .map_or(preset.name, |(name, _)| name);
+        ui.label(RichText::new(title).strong().size(14.0).color(TEXT_PRIMARY));
         ui.horizontal_wrapped(|ui| {
             pill_badge(ui, preset.site_id, BG_FAINT, ACCENT_CYAN);
             ui.label(mono_readout(
@@ -522,7 +559,7 @@ fn preset_card(ui: &mut Ui, state: &mut UiState, idx: usize) -> bool {
                 .color(TEXT_SECONDARY),
         );
         ui.horizontal(|ui| {
-            if pill_button(ui, "Fill form", false, ACCENT_CYAN).clicked() {
+            if pill_button(ui, "Fill form", selected, ACCENT_CYAN).clicked() {
                 apply_preset_to_modal(state, idx);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -535,8 +572,23 @@ fn preset_card(ui: &mut Ui, state: &mut UiState, idx: usize) -> bool {
             .inner
         })
         .inner
-    })
-    .inner
+    });
+    let rect = result.response.rect;
+    if rect.width() > 2.0 * RADIUS_CARD {
+        ui.painter().hline(
+            rect.left() + RADIUS_CARD..=rect.right() - RADIUS_CARD,
+            rect.top() + 0.5 * pixel,
+            Stroke::new(
+                pixel,
+                if highlighted || selected {
+                    ACCENT_CYAN
+                } else {
+                    GLASS_SPECULAR
+                },
+            ),
+        );
+    }
+    result.inner
 }
 
 fn archive_form(ui: &mut Ui, form: &mut ArchiveModalState) -> bool {
@@ -653,25 +705,7 @@ pub fn draw_alert_inspector_modal(
     let accent = alert_accent_color(alert.kind);
     let closed = sheet(ctx, Id::new("recast_alert_inspector_modal"), 600.0, |ui| {
         sheet_header(ui, "Alert inspector", false, |_| {});
-        card_frame()
-            .fill(accent.gamma_multiply_u8(28))
-            .stroke(Stroke::new(1.0, accent.gamma_multiply(0.55)))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let title = if alert.event.trim().is_empty() {
-                        "Weather alert"
-                    } else {
-                        alert.event.trim()
-                    };
-                    ui.label(RichText::new(title).size(16.0).strong().color(TEXT_PRIMARY));
-                    let expiry = format_expiration_countdown(alert.expires_utc);
-                    if !expiry.is_empty() {
-                        pill_badge(ui, &expiry, BG_FAINT, accent);
-                    }
-                });
-            });
+        alert_header(ui, alert, accent);
         ScrollArea::vertical()
             .id_salt(("alert_bulletin_scroll", selected_id))
             .max_height((ctx.content_rect().height() - 235.0).clamp(60.0, 435.0))
@@ -718,6 +752,70 @@ pub fn draw_alert_inspector_modal(
     }
 }
 
+fn alert_header(ui: &mut Ui, alert: &WeatherAlert, accent: Color32) {
+    let pixel = ui.painter().pixels_per_point().recip();
+    let header = glass_frame(RADIUS_CARD, true)
+        .fill(GLASS_BASE.blend(accent.gamma_multiply_u8(36)))
+        .stroke(Stroke::new(pixel, accent.gamma_multiply(0.55)))
+        .shadow(egui::Shadow {
+            offset: [0, 0],
+            blur: 16,
+            spread: 1,
+            color: accent.gamma_multiply_u8(34),
+        })
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = match alert.event.trim() {
+                "" => "Weather alert",
+                event => event,
+            };
+            let title = RichText::new(title).size(16.0).strong().color(TEXT_PRIMARY);
+            let Some(expires) = alert.expires_utc else {
+                ui.label(title);
+                return;
+            };
+            let now = Utc::now();
+            if expires > now {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            let badge = |ui: &mut Ui| {
+                glass_pill_frame()
+                    .fill(BG_FAINT)
+                    .stroke(Stroke::new(pixel, accent.gamma_multiply(0.45)))
+                    .show(ui, |ui| {
+                        ui.label(
+                            mono_readout(format_expiration_countdown(expires, now), accent)
+                                .strong(),
+                        );
+                    });
+            };
+            if ui.available_width() < 480.0 {
+                ui.label(title);
+                badge(ui);
+            } else {
+                // Reserve the badge first so long event names wrap independently.
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 24.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        badge(ui);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(title);
+                        });
+                    },
+                );
+            }
+        });
+    let rect = header.response.rect;
+    ui.painter().vline(
+        rect.left() + 7.0,
+        rect.top() + 12.0..=rect.bottom() - 12.0,
+        Stroke::new(3.0, accent),
+    );
+}
+
 fn matches_network_filter(site: &SiteInfo, filter: u8) -> bool {
     match filter {
         1 => matches!(site.network, SiteNetwork::Wsr88d | SiteNetwork::Research),
@@ -731,7 +829,7 @@ fn alert_accent_color(kind: AlertKind) -> Color32 {
     match kind {
         AlertKind::TornadoWarning => ACCENT_WARN_TOR,
         AlertKind::SevereThunderstormWarning => ACCENT_WARN_SVR,
-        AlertKind::FlashFloodWarning => ACCENT_WARN_FFW,
+        AlertKind::FlashFloodWarning => ACCENT_EMERALD,
         AlertKind::SpecialMarineWarning => ACCENT_WARN_SMW,
         other => {
             let [r, g, b, _] = other.stroke_rgba();
@@ -740,31 +838,23 @@ fn alert_accent_color(kind: AlertKind) -> Color32 {
     }
 }
 
-fn format_expiration_countdown(expires: Option<chrono::DateTime<Utc>>) -> String {
-    let Some(exp) = expires else {
-        return String::new();
-    };
-    let now = Utc::now();
-    let delta = exp.signed_duration_since(now);
-    let secs = delta.num_seconds();
-    let utc_str = exp.format("%H:%M UTC");
-    if secs <= 0 {
-        let ago = (-secs) / 60;
-        if ago < 60 {
-            format!("Expired {ago}m ago · {utc_str}")
-        } else {
-            format!("Expired · {utc_str}")
-        }
-    } else {
-        let hours = secs / 3600;
-        let mins = (secs % 3600) / 60;
-        let rem_s = secs % 60;
-        if hours > 0 {
-            format!("Expires in {hours}h {mins:02}m · {utc_str}")
-        } else {
-            format!("Expires in {mins}m {rem_s:02}s · {utc_str}")
-        }
+fn format_expiration_countdown(
+    expires: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> String {
+    let utc = expires.format("%H:%M UTC");
+    if expires <= now {
+        return format!("Expired · {utc}");
     }
+    // Round up so a live warning never displays zero seconds remaining.
+    let delta = expires - now;
+    let secs = delta.num_seconds() + i64::from(delta.subsec_nanos() > 0);
+    format!(
+        "Expires in {:02}:{:02}:{:02} · {utc}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 fn validate_archive_inputs(
@@ -827,11 +917,65 @@ mod tests {
         assert!(validate_archive_inputs("KTLX", "bad-date", "19:45", "21:00").is_err());
         assert!(validate_archive_inputs("KTLX", "2013-05-20", "21:00", "19:45").is_err());
         assert_eq!(format_lat_lon(35.3331, -97.2778), "35.33°N, 97.28°W");
+    }
 
-        let expired = format_expiration_countdown(Some(Utc::now() - chrono::Duration::minutes(5)));
-        assert!(expired.contains("Expired"));
-        let active = format_expiration_countdown(Some(Utc::now() + chrono::Duration::minutes(12)));
-        assert!(active.contains("Expires in"));
+    #[test]
+    fn countdown_is_tabular_and_stays_live_until_expiration() {
+        let expires = "2026-05-20T21:00:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let remaining = |delta| format_expiration_countdown(expires, expires - delta);
+        assert_eq!(
+            remaining(chrono::Duration::seconds(3723)),
+            "Expires in 01:02:03 · 21:00 UTC"
+        );
+        assert_eq!(
+            remaining(chrono::Duration::milliseconds(1)),
+            "Expires in 00:00:01 · 21:00 UTC"
+        );
+        assert_eq!(remaining(chrono::Duration::zero()), "Expired · 21:00 UTC");
+    }
+
+    #[test]
+    fn alert_header_keeps_the_countdown_clear_of_the_title() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let alert = WeatherAlert {
+            id: "test".into(),
+            kind: AlertKind::SevereThunderstormWarning,
+            event: "Severe Thunderstorm Warning".into(),
+            headline: String::new(),
+            area_desc: String::new(),
+            description: String::new(),
+            expires_utc: Some(Utc::now() + chrono::Duration::minutes(15)),
+            polygons: vec![],
+            bbox: (0.0, 0.0, 0.0, 0.0),
+        };
+        for width in [320.0, 600.0] {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                alert_header(ui, &alert, alert_accent_color(alert.kind));
+                assert!(ui.min_rect().height() < 100.0);
+            });
+            let bounds = |prefix: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape
+                            && text.galley.text().starts_with(prefix)
+                        {
+                            return Some(text.visual_bounding_rect());
+                        }
+                        None
+                    })
+                    .unwrap()
+            };
+            let title = bounds(&alert.event);
+            let badge = bounds("Expires in");
+            assert!(badge.right() <= width);
+            assert!(!title.intersects(badge));
+        }
     }
 
     #[test]
@@ -922,17 +1066,29 @@ mod tests {
             })
         };
         assert!(button("Load archive").is_some());
-        let pos = button("Load case").expect("visible preset");
-        let mut events = vec![egui::Event::PointerMoved(pos)];
-        for pressed in [true, false] {
-            events.push(egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-        }
-        frame(events);
+        let click = |pos| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            events
+        };
+        let second = &HISTORIC_STORM_PRESETS[1];
+        let pos = button(second.description).expect("visible second card");
+        let hovered = frame(vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(
+            hovered.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+        let filled = frame(click(pos));
+        assert!(filled.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == second.date_ymd)));
+        frame(click(button("Load case").expect("visible preset")));
         let first = &HISTORIC_STORM_PRESETS[0];
         assert!(!state.archive_modal.open);
         assert_eq!(state.current_site_id, first.site_id);

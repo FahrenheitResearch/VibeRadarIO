@@ -2,18 +2,22 @@
 //! The view models borrow the analysis geometry so repainting need not copy the tracks.
 
 use egui::emath::GuiRounding;
+use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 use rs_core::{MercatorCamera, destination_lat_lon};
 
 // Workstation colors from theme.rs, kept local so this file also builds by itself.
-const AMBER: Color32 = Color32::from_rgb(0xFF, 0xB0, 0x00);
-const CYAN: Color32 = Color32::from_rgb(0x00, 0xE5, 0xFF);
-const GREEN: Color32 = Color32::from_rgb(0x33, 0xFF, 0x66);
-const BLUE: Color32 = Color32::from_rgb(0x38, 0xA8, 0xFF);
-const MAGENTA: Color32 = Color32::from_rgb(0xFF, 0x30, 0x86);
-const RED: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x66);
-const CANVAS: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0F);
+const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const SKY: Color32 = Color32::from_rgb(56, 189, 248);
+const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+const COBALT: Color32 = Color32::from_rgb(59, 116, 255);
+const CRIMSON: Color32 = Color32::from_rgb(244, 63, 94);
+const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
+const OBSIDIAN: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 226);
+const SPECULAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 56);
+const BADGE_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(14, 21, 36, 224);
+const HALO: Color32 = Color32::from_rgba_unmultiplied_const(3, 7, 15, 210);
 const COLD_FRONT_WIDTH: f32 = 2.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +187,18 @@ fn point_on_path(path: &[Pos2], mut distance: f32) -> Option<Pos2> {
     None
 }
 
+fn draw_badge(painter: &Painter, rect: Rect, text: std::sync::Arc<egui::Galley>, accent: Color32) {
+    let px = painter.pixels_per_point().recip();
+    painter.rect(
+        rect,
+        5,
+        BADGE_GLASS,
+        Stroke::new(px, accent.gamma_multiply_u8(175)),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - text.size() * 0.5, text, TEXT);
+}
+
 /// Draw AWIPS-style fronts and one badge on the longest visible run of each boundary.
 pub fn draw_mesoscale_boundaries(
     painter: &Painter,
@@ -201,9 +217,9 @@ pub fn draw_mesoscale_boundaries(
     for boundary in boundaries {
         let (label, color, width, dashed) = match boundary.style {
             BoundaryStyle::Dryline => ("DL", AMBER, 2.0, false),
-            BoundaryStyle::OutflowBoundary => ("OFB", CYAN, 2.0, true),
-            BoundaryStyle::ColdFront => ("CF", BLUE, COLD_FRONT_WIDTH, false),
-            BoundaryStyle::ConvergenceLine => ("CONV", GREEN, 1.75, true),
+            BoundaryStyle::OutflowBoundary => ("OFB", SKY, 2.0, true),
+            BoundaryStyle::ColdFront => ("CF", COBALT, COLD_FRONT_WIDTH, false),
+            BoundaryStyle::ConvergenceLine => ("CONV", EMERALD, 1.75, true),
         };
         let points = boundary
             .points_lat_lon
@@ -218,10 +234,11 @@ pub fn draw_mesoscale_boundaries(
                 longest = length;
                 label_path = Some(path);
             }
-            // Finish the whole silhouette before applying color at joins.
+            // Match the glow, dark keyline and ink at joins and along each symbol.
             let mut shapes = Vec::new();
             for stroke in [
-                Stroke::new(width + 2.0 * px, Color32::BLACK),
+                Stroke::new(width + 6.0, color.gamma_multiply_u8(48)),
+                Stroke::new(width + 2.0 * px, HALO),
                 Stroke::new(width, color),
             ] {
                 if dashed {
@@ -234,8 +251,12 @@ pub fn draw_mesoscale_boundaries(
             painter.extend(shapes);
         }
         if let Some(path) = label_path {
-            let text = painter.layout_no_wrap(label.into(), FontId::monospace(11.0), color);
-            let size = text.size() + vec2(8.0, 4.0);
+            let text = painter.layout_no_wrap(
+                label.into(),
+                FontId::monospace(11.0),
+                color.lerp_to_gamma(TEXT, 0.35),
+            );
+            let size = text.size() + vec2(12.0, 5.0);
             let safe = clip.shrink2(size * 0.5 + Vec2::splat(2.0 * px));
             if !safe.is_positive() || longest < size.x + 8.0 {
                 continue;
@@ -258,19 +279,17 @@ pub fn draw_mesoscale_boundaries(
         }
     }
     for (badge, text, color) in badges {
-        painter.rect_filled(badge.expand(px), 0, Color32::BLACK);
-        painter.rect(badge, 0, CANVAS, Stroke::new(px, color), StrokeKind::Inside);
-        painter.galley(badge.center() - text.size() * 0.5, text, color);
+        draw_badge(&painter, badge, text, color);
     }
 }
 
 fn intensity(dbz: f32) -> Color32 {
     if dbz >= 60.0 {
-        MAGENTA
+        CRIMSON
     } else if dbz >= 50.0 {
         AMBER
     } else {
-        GREEN
+        EMERALD
     }
 }
 
@@ -288,12 +307,26 @@ fn draw_cone(painter: &Painter, mut polygon: Vec<Pos2>, color: Color32) {
     let edges = visible_runs(clip, perimeter);
     painter.add(Shape::convex_polygon(
         polygon,
-        color.gamma_multiply_u8(36),
+        color.gamma_multiply_u8(26),
         Stroke::NONE,
     ));
     for edge in edges {
-        painter.extend(Shape::dashed_line(&edge, Stroke::new(px, color), 6.0, 4.0));
+        let mut dashes = Vec::new();
+        for stroke in [
+            Stroke::new(4.0 * px, color.gamma_multiply_u8(58)),
+            Stroke::new(px, color),
+        ] {
+            Shape::dashed_line_many(&edge, stroke, 6.0, 4.0, &mut dashes);
+        }
+        painter.extend(dashes);
     }
+}
+
+struct LeadBadge {
+    fix: Pos2,
+    normal: Vec2,
+    minutes: u32,
+    color: Color32,
 }
 
 fn draw_track(
@@ -302,34 +335,48 @@ fn draw_track(
     camera: &MercatorCamera,
     cell: &StormConeOverlayItem<'_>,
     center: Pos2,
-    ticks: &mut Vec<(Pos2, u32, Color32)>,
+    badges: &mut Vec<LeadBadge>,
 ) {
     let clip = painter.clip_rect();
     let px = painter.pixels_per_point().recip();
     let color = intensity(cell.max_dbz);
-    let tail = if cell.max_dbz >= 50.0 { AMBER } else { GREEN };
+    let tail = if cell.max_dbz >= 50.0 { AMBER } else { EMERALD };
     let fixes = cell
         .history_lat_lon
         .iter()
         .map(|&ll| project(rect, camera, ll));
     for fix in fixes.clone().flatten() {
         if clip.expand(3.0).contains(fix) && fix.distance(center) > 3.0 {
-            painter.circle(fix, 2.25, tail, Stroke::new(px, Color32::BLACK));
+            painter.circle(fix, 2.25, tail, Stroke::new(px, HALO));
         }
     }
     for path in visible_runs(clip, fixes.chain([Some(center)])) {
         painter.extend(Shape::dotted_line(&path, tail, 5.0, 1.0));
     }
 
-    let mut prev = Some(center);
-    for ring in &cell.forecast_rings {
-        let point = project(rect, camera, (ring.lat, ring.lon));
-        if let (Some(a), Some(b)) = (prev, point)
-            && let Some((a, b)) = clip_segment(clip, a, b)
-        {
-            painter.line_segment([a, b], Stroke::new(px, color.gamma_multiply_u8(170)));
-        }
-        prev = point;
+    // Stroke each continuous run as a unit so adjacent segments share a join
+    // without stacking alpha at the forecast fixes.
+    let forecast: Vec<_> = cell
+        .forecast_rings
+        .iter()
+        .map(|ring| project(rect, camera, (ring.lat, ring.lon)))
+        .collect();
+    let spine = std::iter::once(Some(center)).chain(forecast.iter().copied());
+    for path in visible_runs(clip, spine) {
+        painter.add(Shape::line(
+            path.clone(),
+            Stroke::new(8.0, color.gamma_multiply_u8(32)),
+        ));
+        painter.add(Shape::line(
+            path.clone(),
+            Stroke::new(4.0, color.gamma_multiply_u8(76)),
+        ));
+        painter.add(Shape::line(
+            path,
+            Stroke::new(1.5, color.lerp_to_gamma(TEXT, 0.35)),
+        ));
+    }
+    for (ring, point) in cell.forecast_rings.iter().zip(forecast) {
         let Some(p) = point else { continue };
         if !ring.radius_km.is_finite() || ring.radius_km < 0.0 {
             continue;
@@ -345,9 +392,24 @@ fn draw_track(
             painter.circle_stroke(p, radius, Stroke::new(px, color));
         }
         if clip.contains(p) {
-            painter.circle_filled(p, 1.5, color);
+            painter.circle(
+                p,
+                2.0,
+                color.lerp_to_gamma(TEXT, 0.55),
+                Stroke::new(px, HALO),
+            );
             if matches!(ring.lead_minutes, 15 | 30 | 60) {
-                ticks.push((p, ring.lead_minutes, color));
+                let delta = p - center;
+                badges.push(LeadBadge {
+                    fix: p,
+                    normal: if delta == Vec2::ZERO {
+                        Vec2::UP
+                    } else {
+                        vec2(delta.y, -delta.x).normalized()
+                    },
+                    minutes: ring.lead_minutes,
+                    color,
+                });
             }
         }
     }
@@ -360,17 +422,30 @@ fn storm_tag(cell: &StormConeOverlayItem<'_>) -> LayoutJob {
     ];
     let dir = COMPASS[(cell.motion_dir_deg.rem_euclid(360.0) / 22.5).round() as usize % 16];
     let (arrow, color) = match cell.trend {
-        StormTrendArrow::Intensifying => ("^", RED),
-        StormTrendArrow::Steady => ("=", GREEN),
-        StormTrendArrow::Weakening => ("v", CYAN),
+        StormTrendArrow::Intensifying => ("^", CRIMSON),
+        StormTrendArrow::Steady => ("=", EMERALD),
+        StormTrendArrow::Weakening => ("v", SKY),
     };
-    let text = format!(
-        "{} {:.0}dBZ {dir} {:.0}kt ",
-        cell.id, cell.max_dbz, cell.motion_speed_kt
-    );
     let font = FontId::monospace(12.0);
-    let mut job = LayoutJob::simple_singleline(text, font.clone(), intensity(cell.max_dbz));
-    job.append(arrow, 0.0, TextFormat::simple(font, color));
+    let mut job = LayoutJob::simple_singleline(format!("{} · ", cell.id), font.clone(), TEXT);
+    job.append(
+        &format!("{:.0} dBZ", cell.max_dbz),
+        0.0,
+        TextFormat::simple(
+            font.clone(),
+            intensity(cell.max_dbz).lerp_to_gamma(TEXT, 0.4),
+        ),
+    );
+    job.append(
+        &format!(" · {dir} {:.0}kt ", cell.motion_speed_kt),
+        0.0,
+        TextFormat::simple(font.clone(), TEXT),
+    );
+    job.append(
+        arrow,
+        0.0,
+        TextFormat::simple(font, color.lerp_to_gamma(TEXT, 0.3)),
+    );
     job
 }
 
@@ -408,16 +483,23 @@ fn tag_position(
     None
 }
 
-fn draw_tag_face(painter: &Painter, rect: Rect) {
+fn draw_tag_face(painter: &Painter, rect: Rect, accent: Color32) {
     let px = painter.pixels_per_point().recip();
-    painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(6, 10, 15, 220));
-    let light = Stroke::new(px, Color32::from_rgb(0x39, 0x4D, 0x66));
-    let dark = Stroke::new(px, Color32::from_rgb(0x04, 0x07, 0x0B));
-    let edge = rect.shrink(0.5 * px);
-    painter.hline(rect.x_range(), edge.top(), light);
-    painter.vline(edge.left(), rect.y_range(), light);
-    painter.hline(rect.x_range(), edge.bottom(), dark);
-    painter.vline(edge.right(), rect.y_range(), dark);
+    painter.rect(
+        rect,
+        6,
+        OBSIDIAN,
+        Stroke::new(px, SPECULAR),
+        StrokeKind::Inside,
+    );
+    let bar = Rect::from_min_size(
+        rect.min + vec2(5.0, 4.0),
+        vec2(3.0 * px, rect.height() - 8.0),
+    );
+    painter.add(
+        RectShape::filled(bar.expand(2.0), 4, accent.gamma_multiply_u8(110)).with_blur_width(7.0),
+    );
+    painter.rect_filled(bar, 2, accent);
 }
 
 /// Draw SCIT history, uncertainty envelopes, forecast rings and collision-free IDs.
@@ -453,10 +535,10 @@ pub fn draw_storm_forecast_cones(
         }
         tracks.push((cell, center));
     }
-    let mut ticks = Vec::new();
+    let mut badges = Vec::new();
     let mut occupied = Vec::new();
     for &(cell, center) in &tracks {
-        draw_track(&painter, rect, camera, cell, center, &mut ticks);
+        draw_track(&painter, rect, camera, cell, center, &mut badges);
         if clip.contains(center) {
             occupied.push(Rect::from_center_size(center, Vec2::splat(12.0)));
         }
@@ -469,47 +551,67 @@ pub fn draw_storm_forecast_cones(
     let mut tags = Vec::new();
     for &(cell, center) in &tracks {
         let text = painter.layout_job(storm_tag(cell));
-        let size = text.size() + vec2(10.0, 5.0);
+        // Leave 13 points before the readout for the severity bar and 7 after.
+        let size = text.size() + vec2(20.0, 8.0);
         let east = cell.motion_dir_deg.to_radians().sin() > 0.0;
         if let Some(tag) = tag_position(&painter, center, size, east, &occupied) {
             let line = [center, tag.clamp(center)];
-            painter.line_segment(line, Stroke::new(3.0 * px, Color32::BLACK));
-            painter.line_segment(line, Stroke::new(px, intensity(cell.max_dbz)));
+            let color = intensity(cell.max_dbz);
+            painter.line_segment(line, Stroke::new(3.0 * px, HALO));
+            painter.line_segment(line, Stroke::new(px, color));
             occupied.push(tag);
-            tags.push((tag, text));
+            tags.push((tag, text, color));
         }
     }
     for (cell, center) in tracks.into_iter().rev() {
-        painter.circle(
-            center,
-            4.0,
-            intensity(cell.max_dbz),
-            Stroke::new(1.5, Color32::BLACK),
+        painter.circle(center, 4.0, intensity(cell.max_dbz), Stroke::new(1.5, HALO));
+    }
+    for (tag, text, color) in tags {
+        draw_tag_face(&painter, tag, color);
+        painter.galley(
+            tag.center() + vec2(3.0, 0.0) - text.size() * 0.5,
+            text,
+            TEXT,
         );
     }
-    for (tag, text) in tags {
-        draw_tag_face(&painter, tag);
-        painter.galley(tag.center() - text.size() * 0.5, text, Color32::WHITE);
-    }
+    draw_lead_badges(&painter, badges, &mut occupied);
+}
+
+fn draw_lead_badges(painter: &Painter, badges: Vec<LeadBadge>, occupied: &mut Vec<Rect>) {
+    let clip = painter.clip_rect();
+    let scale = painter.pixels_per_point();
     let mut labeled_fixes: Vec<(Pos2, u32)> = Vec::new();
-    for (p, lead, color) in ticks {
+    for LeadBadge {
+        fix,
+        normal,
+        minutes,
+        color,
+    } in badges
+    {
         if labeled_fixes
             .iter()
-            .any(|&(other, time)| time == lead && p.distance(other) < 10.0)
+            .any(|&(other, time)| time == minutes && fix.distance(other) < 10.0)
         {
             continue;
         }
-        let text = painter.layout_no_wrap(format!("+{lead}"), FontId::monospace(10.0), color);
-        let size = text.size() + vec2(4.0, 1.0);
-        for direction in [Vec2::UP, Vec2::DOWN, Vec2::RIGHT, Vec2::LEFT] {
-            let pos = p + direction * (size * 0.5 + Vec2::splat(4.0));
-            let tick = Rect::from_center_size(pos, size).round_to_pixels(scale);
+        let text = painter.layout_no_wrap(
+            format!("+{minutes}m"),
+            FontId::monospace(10.0),
+            color.lerp_to_gamma(TEXT, 0.5),
+        );
+        let size = text.size() + vec2(9.0, 4.0);
+        // Try either side of the track first. Project the badge half-size
+        // onto its normal so even a diagonal track clears the nearest corner.
+        let side = normal * (normal.abs().dot(size * 0.5) + 5.0);
+        let x = Vec2::RIGHT * (size.x * 0.5 + 5.0);
+        let y = Vec2::UP * (size.y * 0.5 + 5.0);
+        for offset in [side, -side, y, -y, x, -x, x + y, y - x, x - y, -x - y] {
+            let tick = Rect::from_center_size(fix + offset, size).round_to_pixels(scale);
             if clip.contains_rect(tick) && !occupied.iter().any(|r| r.expand(1.0).intersects(tick))
             {
                 occupied.push(tick);
-                labeled_fixes.push((p, lead));
-                painter.rect_filled(tick, 0, Color32::from_black_alpha(180));
-                painter.galley(tick.center() - text.size() * 0.5, text, color);
+                labeled_fixes.push((fix, minutes));
+                draw_badge(painter, tick, text, color);
                 break;
             }
         }
@@ -598,9 +700,9 @@ mod tests {
             .collect();
         for (style, label, color) in [
             (Dryline, "DL", AMBER),
-            (ColdFront, "CF", BLUE),
-            (OutflowBoundary, "OFB", CYAN),
-            (ConvergenceLine, "CONV", GREEN),
+            (ColdFront, "CF", COBALT),
+            (OutflowBoundary, "OFB", SKY),
+            (ConvergenceLine, "CONV", EMERALD),
         ] {
             let shapes = render(pane(), 1.25, |p| {
                 draw_mesoscale_boundaries(
@@ -614,11 +716,9 @@ mod tests {
                 )
             });
             assert_eq!(labels(&shapes), [label]);
-            assert!(
-                shapes
-                    .iter()
-                    .any(|s| matches!(s, Shape::Rect(r) if r.fill == Color32::BLACK))
-            );
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == BADGE_GLASS && r.corner_radius == egui::CornerRadius::same(5)
+                    && r.stroke == Stroke::new(0.8, color.gamma_multiply_u8(175)))));
             let y = pane().center().y;
             match style {
                 Dryline | ColdFront => {
@@ -630,8 +730,16 @@ mod tests {
                         })
                         .collect();
                     assert!(paths.len() > 20);
-                    let (halo, ink) = paths.split_at(paths.len() / 2);
+                    let (glow, rest) = paths.split_at(paths.len() / 3);
+                    let (halo, ink) = rest.split_at(glow.len());
+                    assert_eq!(glow.len(), ink.len());
+                    assert_eq!(glow[0].points, ink[0].points);
+                    assert!(glow[0].stroke.width > halo[0].stroke.width);
                     assert_eq!(halo[0].points, ink[0].points);
+                    assert_eq!(
+                        halo[0].stroke,
+                        Stroke::new(halo[0].stroke.width, HALO).into()
+                    );
                     assert!((halo[0].stroke.width - ink[0].stroke.width - 1.6).abs() < 0.001);
                     for symbol in &ink[1..] {
                         assert!(symbol.points.iter().all(|p| p.y >= y - 0.01));
@@ -654,7 +762,12 @@ mod tests {
                         {
                             assert!(shapes.iter().any(|s| matches!(s,
                                 Shape::LineSegment { points: h, stroke: bg }
-                                    if h == points && bg.color == Color32::BLACK && bg.width > stroke.width
+                                    if h == points && bg.color == HALO && bg.width > stroke.width
+                            )));
+                            assert!(shapes.iter().any(|s| matches!(s,
+                                Shape::LineSegment { points: h, stroke: glow }
+                                    if h == points && glow.color == color.gamma_multiply_u8(48)
+                                        && glow.width > stroke.width
                             )));
                             if points[1].y > points[0].y {
                                 ticks += 1;
@@ -689,7 +802,7 @@ mod tests {
         let badges: Vec<_> = shapes
             .iter()
             .filter_map(|s| match s {
-                Shape::Rect(r) if r.fill == CANVAS => Some(r.rect),
+                Shape::Rect(r) if r.fill == BADGE_GLASS => Some(r.rect),
                 _ => None,
             })
             .collect();
@@ -776,7 +889,7 @@ mod tests {
         assert!(
             shapes
                 .iter()
-                .any(|s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == MAGENTA))
+                .any(|s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == CRIMSON))
         );
         let repeated = [east, east];
         storm.history_lat_lon = &repeated[..1];
@@ -800,10 +913,10 @@ mod tests {
         let history = [ll(300.0, 325.0), ll(350.0, 287.5), here];
         let polygon = [here, ll(610.0, 35.0), ll(685.0, 110.0), here];
         for (dbz, color, trend, arrow, arrow_color) in [
-            (62.0, MAGENTA, Intensifying, "^", RED),
-            (60.0, MAGENTA, Steady, "=", GREEN),
-            (50.0, AMBER, Weakening, "v", CYAN),
-            (49.0, GREEN, Steady, "=", GREEN),
+            (64.0, CRIMSON, Intensifying, "^", CRIMSON),
+            (60.0, CRIMSON, Steady, "=", EMERALD),
+            (50.0, AMBER, Weakening, "v", SKY),
+            (49.0, EMERALD, Steady, "=", EMERALD),
         ] {
             let storm = StormConeOverlayItem {
                 max_dbz: dbz,
@@ -815,12 +928,26 @@ mod tests {
             let shapes = render(pane(), 2.0, |p| {
                 draw_storm_forecast_cones(p, pane(), &cam, std::slice::from_ref(&storm))
             });
-            let tag = format!("A1 {dbz:.0}dBZ NE 34kt {arrow}");
-            assert_eq!(labels(&shapes), [tag.as_str(), "+15", "+30", "+60"]);
+            let tag = format!("A1 · {dbz:.0} dBZ · NE 34kt {arrow}");
+            assert_eq!(labels(&shapes), [tag.as_str(), "+15m", "+30m", "+60m"]);
             assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
-                if t.galley.text() == tag && t.galley.job.sections.last().unwrap().format.color == arrow_color)));
+                if t.galley.text() == tag && t.galley.job.sections.last().unwrap().format.color == arrow_color.lerp_to_gamma(TEXT, 0.3))));
             assert!(shapes.iter().any(|s| matches!(s, Shape::Path(path)
-                if path.fill == color.gamma_multiply_u8(36) && path.points.len() == 3)));
+                if path.fill == color.gamma_multiply_u8(26) && path.points.len() == 3)));
+            let spine: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Path(path) if path.points.len() == 5 => Some(path),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(spine.len(), 3);
+            assert!(spine.windows(2).all(|pair| pair[0].points == pair[1].points
+                && pair[0].stroke.width > pair[1].stroke.width));
+            assert_eq!(spine[0].points[0], pane().center());
+            for (p, ring) in spine[0].points[1..].iter().zip(&storm.forecast_rings) {
+                assert_eq!(Some(*p), project(pane(), &cam, (ring.lat, ring.lon)));
+            }
             assert!(shapes.iter().filter(|s| matches!(s, Shape::LineSegment { points, stroke }
                 if stroke.color == color && stroke.width == 0.5 && points[0].distance(points[1]) < 6.1)).count() > 25);
             let rings: Vec<_> = shapes
@@ -846,14 +973,73 @@ mod tests {
                     .count()
                     > 15
             );
+            let face = shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(9, 13, 22, 226) => {
+                        Some(r)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(face.corner_radius, egui::CornerRadius::same(6));
+            assert_eq!(face.stroke, Stroke::new(0.5, SPECULAR));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == color && r.rect.width() == 1.5 && face.rect.contains_rect(r.rect)
+                && r.rect.right() < face.rect.left() + 10.0)));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
+                if r.fill == color.gamma_multiply_u8(110) && r.blur_width > 0.0)));
             assert_eq!(
                 shapes
                     .iter()
-                    .filter(|s| matches!(s, Shape::LineSegment { stroke, .. }
-                if stroke.width == 0.5 && stroke.color == Color32::from_rgb(0x39, 0x4D, 0x66)))
+                    .filter(|s| matches!(s, Shape::Rect(r)
+                if r.fill == BADGE_GLASS && r.corner_radius == egui::CornerRadius::same(5)
+                && r.stroke.width == 0.5 && !r.rect.intersects(face.rect)))
                     .count(),
-                2
+                3
             );
+        }
+    }
+
+    #[test]
+    fn lead_badges_switch_sides_to_clear_another_storm_tag() {
+        let mut northbound = cell("A1");
+        northbound.motion_dir_deg = 0.0;
+        for ring in &mut northbound.forecast_rings {
+            (ring.lat, ring.lon) = ll(400.0, 250.0 - 3.0 * ring.lead_minutes as f64);
+        }
+        let mut neighbor = cell("B2");
+        (neighbor.lat, neighbor.lon) = ll(390.0, 205.0);
+        neighbor.forecast_rings.clear();
+        let storms = [northbound, neighbor];
+        for scale in [1.0, 1.25, 2.0] {
+            let shapes = render(pane(), scale, |p| {
+                draw_storm_forecast_cones(p, pane(), &MercatorCamera::default(), &storms);
+            });
+            let mut tags = Vec::new();
+            let mut leads = Vec::new();
+            for shape in &shapes {
+                if let Shape::Rect(r) = shape {
+                    if r.fill == OBSIDIAN {
+                        tags.push(r.rect);
+                    } else if r.fill == BADGE_GLASS {
+                        leads.push(r.rect);
+                    }
+                }
+            }
+            assert_eq!(tags.len(), 2);
+            assert_eq!(leads.len(), 3);
+            let spine_x = pane().center().x;
+            assert!(leads[0].left() > spine_x);
+            assert!(leads[1..].iter().all(|r| r.right() < spine_x));
+            for (i, badge) in leads.iter().enumerate() {
+                assert!(pane().contains_rect(*badge));
+                assert!(
+                    tags.iter()
+                        .chain(&leads[..i])
+                        .all(|r| !r.intersects(*badge))
+                );
+            }
         }
     }
 
@@ -875,7 +1061,7 @@ mod tests {
                     &cells,
                 );
             });
-            assert_eq!(labels(&shapes), ["C3 65dBZ NE 34kt ^"]);
+            assert_eq!(labels(&shapes), ["C3 · 65 dBZ · NE 34kt ^"]);
             assert_eq!(
                 shapes
                     .iter()
@@ -909,7 +1095,7 @@ mod tests {
         let mut text_bounds = Vec::new();
         for shape in &shapes {
             if let Shape::Rect(r) = shape
-                && r.fill == Color32::from_rgba_unmultiplied(6, 10, 15, 220)
+                && r.fill == OBSIDIAN
             {
                 assert!(pane().contains_rect(r.rect));
                 assert!(!r.rect.contains(pane().center()));
@@ -923,7 +1109,7 @@ mod tests {
             }
         }
         assert_eq!(tags.len(), 20);
-        for time in ["+15", "+30", "+60"] {
+        for time in ["+15m", "+30m", "+60m"] {
             assert!(labels(&shapes).iter().filter(|&&s| s == time).count() <= 1);
         }
         for id in ids {

@@ -1,24 +1,27 @@
 //! Native sounding workstation. All coordinates are in egui points except
 //! where pressure (hPa), temperature (C) or height (m AGL) is indicated.
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_TOR, BG_ACTIVE, BG_FAINT, BG_PANEL,
-    BG_SURFACE, BORDER_BEVEL_LIGHT, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect,
-    mono_readout,
+    ACCENT_AMBER, ACCENT_CRIMSON, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_VIOLET, GLASS_ELEVATED,
+    GLASS_RIM, GLASS_SPECULAR, RADIUS_CARD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use crate::ui_kit;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
-    Vec2, pos2, vec2,
+    Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2,
+    vec2,
 };
-use rs_core::{SharpLevel, SharpParcelKind, SharpParcelTrace, SharpSoundingAnalysis};
+use rs_core::{
+    SharpHazardType, SharpLevel, SharpParcelKind, SharpParcelTrace, SharpSoundingAnalysis,
+};
 
-const CRT: Color32 = Color32::from_rgb(5, 8, 13);
-const TEMP: Color32 = Color32::from_rgb(255, 51, 68);
-const DEW: Color32 = Color32::from_rgb(34, 238, 85);
-const VIRTUAL: Color32 = Color32::from_rgb(255, 102, 119);
-const WET: Color32 = Color32::from_rgb(51, 204, 255);
-const PARCEL: Color32 = Color32::from_rgb(255, 232, 85);
-const GOLD: Color32 = Color32::from_rgb(255, 221, 51);
-const VIOLET: Color32 = Color32::from_rgb(204, 102, 255);
+const PLOT_BG: Color32 = Color32::from_rgb(5, 8, 15);
+const PLOT_RADIUS: f32 = 8.;
+const GRID: Color32 = Color32::from_rgba_unmultiplied_const(148, 163, 184, 22);
+const STRIPE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 6);
+const TEMP: Color32 = ACCENT_CRIMSON;
+const DEW: Color32 = ACCENT_EMERALD;
+const VIRTUAL: Color32 = Color32::from_rgb(251, 137, 154);
+const WET: Color32 = ACCENT_CYAN;
+const PARCEL: Color32 = ACCENT_AMBER;
 const PARCELS: [(SharpParcelKind, &str); 4] = [
     (SharpParcelKind::Surface, "SFC"),
     (SharpParcelKind::MixedLayer100hPa, "ML100"),
@@ -73,6 +76,7 @@ impl Skew {
     fn mesh(self, p: &Painter) {
         let r = self.0;
         let grid = p.with_clip_rect(r);
+        // The hail growth zone follows the -30 and -10 °C isotherms.
         grid.add(Shape::convex_polygon(
             vec![
                 self.point(1050., -30.),
@@ -80,7 +84,7 @@ impl Skew {
                 self.point(100., -10.),
                 self.point(1050., -10.),
             ],
-            Color32::from_rgba_unmultiplied(94, 92, 235, 27),
+            ACCENT_VIOLET.gamma_multiply(0.085),
             Stroke::NONE,
         ));
         // Sample in log pressure so curves stay smooth near the tropopause.
@@ -91,7 +95,7 @@ impl Skew {
                 .iter()
                 .map(|&h| self.point(h, theta as f32 * (h / 1000.).powf(0.2857) - 273.15))
                 .collect();
-            grid.add(Shape::line(line, (0.8, Color32::from_rgb(65, 44, 33))));
+            grid.add(Shape::line(line, (0.8, ACCENT_AMBER.gamma_multiply(0.13))));
         }
         for base in (-10..=40).step_by(5) {
             let mut t = base as f32 + 273.15;
@@ -105,7 +109,7 @@ impl Skew {
             dashed(
                 &grid,
                 &line,
-                Stroke::new(0.85, Color32::from_rgb(27, 79, 80)),
+                Stroke::new(0.85, ACCENT_CYAN.gamma_multiply(0.21)),
                 4.,
             );
         }
@@ -121,25 +125,26 @@ impl Skew {
                 .map(ratio_point)
                 .collect();
             line.push(ratio_point(600.));
-            let green = Color32::from_rgb(49, 103, 69);
-            dashed(&grid, &line, Stroke::new(1., green), 2.5);
+            dashed(&grid, &line, Stroke::new(1., DEW.gamma_multiply(0.45)), 2.5);
+            // The highest mixing ratios converge on compact plots.
+            let lift = if w == 16. && r.width() < 420. {
+                10.
+            } else {
+                0.
+            };
             text(
                 &grid,
-                ratio_point(600.),
+                ratio_point(600.) - vec2(0., lift),
                 Align2::CENTER_BOTTOM,
                 w,
                 9.,
-                Color32::from_rgb(105, 162, 121),
+                DEW,
             );
         }
         for h in [100, 200, 300, 400, 500, 600, 700, 800, 850, 900, 1000] {
             let y = self.y(h as f32);
             let major = matches!(h, 200 | 300 | 500 | 700 | 850 | 1000);
-            let color = if major {
-                BORDER_BEVEL_LIGHT
-            } else {
-                BORDER_SUBTLE
-            };
+            let color = if major { GLASS_RIM } else { GRID };
             p.hline(r.left() - 4.0..=r.right(), y, (1., color));
             text(
                 p,
@@ -152,12 +157,12 @@ impl Skew {
         }
         for t in (-120..=50).step_by(10) {
             let bottom = self.point(1050., t as f32);
-            let color = if t == 0 {
-                ACCENT_CYAN
+            let stroke = if t == 0 {
+                Stroke::new(1.25, ACCENT_CYAN)
             } else {
-                Color32::from_rgb(49, 55, 70)
+                Stroke::new(1., GRID)
             };
-            grid.line_segment([bottom, self.point(100., t as f32)], (1., color));
+            grid.line_segment([bottom, self.point(100., t as f32)], stroke);
             if t >= -40 {
                 text(
                     p,
@@ -169,12 +174,7 @@ impl Skew {
                 );
             }
         }
-        p.rect_stroke(
-            r,
-            CornerRadius::ZERO,
-            (1., BORDER_BEVEL_LIGHT),
-            StrokeKind::Inside,
-        );
+        p.rect_stroke(r, PLOT_RADIUS, (1., GLASS_RIM), StrokeKind::Inside);
     }
 }
 
@@ -235,43 +235,51 @@ pub fn draw_sharppyrs_window(
     let id = egui::Id::new("sharppyrs_workstation");
     let dock_id = id.with("dock");
     let docked = ctx.data(|data| data.get_temp::<bool>(dock_id).unwrap_or_default());
+    let frame = ui_kit::glass_frame(RADIUS_CARD, true);
+    let margins = frame.total_margin().sum();
+    let min_size = vec2(760., 540.) - margins;
     let mut window = egui::Window::new("SHARPPYRS")
         .id(id)
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
-        .default_size(vec2(920., 660.))
-        .min_size(vec2(760., 556.))
-        .frame(
-            egui::Frame::window(&ctx.global_style())
-                .corner_radius(CornerRadius::ZERO)
-                .fill(BG_PANEL)
-                .stroke((1., BORDER_BEVEL_LIGHT)),
-        );
+        .default_size(vec2(920., 660.) - margins)
+        .min_size(min_size)
+        .frame(frame);
     if docked {
         window = window.anchor(Align2::RIGHT_TOP, Vec2::ZERO);
     }
     let mut action = SharpUiAction::None;
     window.show(ctx, |ui| {
-        let size = ui.available_size().max(vec2(760., 556.));
+        let size = ui.available_size().max(min_size);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let (header, mut body) = rect.split_top_bottom_at_y(rect.top() + 30.);
+        let (header, mut body) = rect.split_top_bottom_at_y(rect.top() + 44.);
         let (event, toggle) = controls(ui, header, analysis, ui_state, docked);
         if toggle {
             ctx.data_mut(|data| data.insert_temp(dock_id, !docked));
             ctx.request_repaint();
         }
         action = event;
-        body.min.y += 4.;
+        body.min.y += 8.;
+        if analysis.levels.is_empty() {
+            if empty_sounding(ui, body) && action == SharpUiAction::None {
+                action = SharpUiAction::FetchNearestRaob;
+            }
+            return;
+        }
         let (mut left, right) = body.split_left_right_at_x(body.left() + body.width() * 0.54);
-        left.max.x -= 4.;
+        left.max.x -= 8.;
         let (mut top, bottom) =
-            right.split_top_bottom_at_y(right.bottom() - (body.height() * 0.48).max(260.));
-        top.max.y -= 4.;
+            right.split_top_bottom_at_y(right.bottom() - (body.height() * 0.49).max(268.));
+        top.max.y -= 8.;
+        // Paint before clipping to each card so the shadows extend into the gutters.
+        for card in [left, top, bottom] {
+            ui_kit::paint_glass_panel(ui.painter(), card, RADIUS_CARD, false);
+        }
         let parcel = analysis.parcel(ui_state.selected_parcel);
         let skew = Skew(Rect::from_min_max(
-            left.min + vec2(37., 46.),
-            left.max - vec2(79., 26.),
+            left.min + vec2(43., 52.),
+            left.max - vec2(85., 30.),
         ));
         let hover = ui
             .interact(skew.0, id.with("probe"), Sense::hover())
@@ -293,17 +301,71 @@ pub fn draw_sharppyrs_window(
         let probe = ui_state.hover_level_idx.map(|i| &analysis.levels[i]);
         draw_skew(&ui.painter_at(left), left, skew, analysis, parcel, probe);
         hodograph(&ui.painter_at(top), top, analysis, probe);
-        matrix(
-            &ui.painter_at(bottom),
-            bottom,
-            analysis,
-            ui_state.selected_parcel,
-        );
+        matrix(ui, bottom, analysis, ui_state.selected_parcel);
     });
     if action == SharpUiAction::Close {
         *open = false;
     }
     action
+}
+
+fn empty_sounding(ui: &mut egui::Ui, body: Rect) -> bool {
+    let card = Rect::from_center_size(body.center(), vec2(548., 218.));
+    let p = ui.painter_at(body);
+    ui_kit::paint_glass_panel(&p, card, 18., true);
+    let center = card.center();
+    // A radiosonde above the call to action.
+    let balloon = center - vec2(0., 70.);
+    p.circle_filled(balloon, 22., ACCENT_CYAN.gamma_multiply(0.07));
+    let rim = Stroke::new(1.5, ACCENT_CYAN);
+    p.circle(
+        balloon - vec2(0., 4.),
+        9.,
+        ACCENT_CYAN.gamma_multiply(0.16),
+        rim,
+    );
+    p.vline(balloon.x, balloon.y + 5. ..=balloon.y + 11., rim);
+    p.rect_filled(
+        Rect::from_center_size(balloon + vec2(0., 13.), vec2(6., 4.)),
+        1.,
+        ACCENT_CYAN,
+    );
+    p.text(
+        center - vec2(0., 20.),
+        Align2::CENTER_CENTER,
+        "No Sounding Levels Loaded",
+        FontId::proportional(21.),
+        TEXT_PRIMARY,
+    );
+    p.text(
+        center + vec2(0., 10.),
+        Align2::CENTER_CENTER,
+        "Fetch nearest live NWS RAOB or click any point on an ArWen simulation",
+        FontId::proportional(14.),
+        TEXT_SECONDARY,
+    );
+    let button = Rect::from_center_size(center + vec2(0., 62.), vec2(208., 38.));
+    for (spread, alpha) in [(7., 0.05), (3., 0.12)] {
+        p.rect_filled(
+            button.expand(spread),
+            19. + spread,
+            ACCENT_CYAN.gamma_multiply(alpha),
+        );
+    }
+    ui.put(
+        button,
+        egui::Button::new(
+            egui::RichText::new("Fetch Live NWS RAOB")
+                .size(15.)
+                .strong()
+                .color(PLOT_BG),
+        )
+        .fill(ACCENT_CYAN)
+        .corner_radius(19.)
+        .min_size(button.size()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 fn controls(
@@ -313,42 +375,48 @@ fn controls(
     state: &mut SharpUiState,
     docked: bool,
 ) -> (SharpUiAction, bool) {
-    draw_bevel_rect(ui.painter(), r, BG_SURFACE, false);
-    let mut right = r.right() - 4.;
-    let mut chip = |label: &str, width, color, active| {
-        let button = egui::Button::new(mono_readout(label, color).size(11.5))
-            .corner_radius(CornerRadius::ZERO)
-            .fill(if active { BG_ACTIVE } else { BG_PANEL })
-            .stroke((1., if active { color } else { BORDER_BEVEL_LIGHT }));
-        let rect = Rect::from_min_size(pos2(right - width, r.top() + 4.), vec2(width, 22.));
-        right -= width + 3.;
-        let response = ui.place(rect, button);
-        if response.hovered() {
-            ui.painter()
-                .rect_stroke(rect, CornerRadius::ZERO, (1., color), StrokeKind::Inside);
-        }
-        response.clicked()
-    };
-    let close = chip("CLOSE", 47., ACCENT_WARN_TOR, false);
-    let toggle = chip(
-        if docked { "FLOAT" } else { "DOCK" },
-        43.,
-        TEXT_PRIMARY,
-        docked,
+    ui_kit::paint_glass_panel(ui.painter(), r, RADIUS_CARD, true);
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("sounding_controls")
+            .max_rect(r.shrink2(vec2(10., 0.)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    let fetch = chip("LIVE RAOB", 76., ACCENT_CYAN, false);
+    bar.spacing_mut().item_spacing.x = 6.;
+    let close = ui_kit::pill_button(&mut bar, "CLOSE", false, ACCENT_CRIMSON).clicked();
+    let toggle = ui_kit::pill_button(
+        &mut bar,
+        if docked { "FLOAT" } else { "DOCK" },
+        docked,
+        ACCENT_CYAN,
+    )
+    .clicked();
+    if a.levels.is_empty() {
+        text(
+            ui.painter(),
+            r.left_center() + vec2(14., 0.),
+            Align2::LEFT_CENTER,
+            "SHARPPYRS // SOUNDING STUDIO",
+            13.,
+            TEXT_PRIMARY,
+        );
+        return (
+            if close {
+                SharpUiAction::Close
+            } else {
+                SharpUiAction::None
+            },
+            toggle,
+        );
+    }
+    let fetch = ui_kit::pill_button(&mut bar, "LIVE RAOB", false, ACCENT_EMERALD).clicked();
+    bar.add_space(8.);
     for (kind, label) in PARCELS.into_iter().rev() {
-        let active = state.selected_parcel == kind;
-        if chip(
-            label,
-            if label == "ML100" { 47. } else { 36. },
-            if active { PARCEL } else { TEXT_PRIMARY },
-            active,
-        ) {
+        if ui_kit::pill_button(&mut bar, label, state.selected_parcel == kind, PARCEL).clicked() {
             state.selected_parcel = kind;
         }
     }
-    let meta = Rect::from_min_max(r.min + vec2(7., 1.), pos2(right - 4., r.bottom() - 1.));
+    let meta = bar.available_rect_before_wrap().shrink2(vec2(4., 0.));
     let coords = format!(
         "{:.2}{} {:.2}{} | {}",
         a.lat.abs(),
@@ -359,28 +427,23 @@ fn controls(
     );
     let source = format!("SHARPPYRS // {} {}", a.station_label, a.source_label);
     let p = ui.painter_at(meta);
-    let size = (meta.width() / 38.).clamp(10.5, 13.);
-    let info = text(
-        &p,
-        meta.right_center(),
-        Align2::RIGHT_CENTER,
-        format!("| {coords}"),
-        size,
-        ACCENT_AMBER,
-    );
-    let source_rect = Rect::from_min_max(
-        meta.min,
-        pos2((info.left() - 6.).max(meta.left()), meta.bottom()),
-    );
     let name = text(
-        &p.with_clip_rect(source_rect),
-        meta.left_center(),
+        &p,
+        meta.left_center() - vec2(0., 8.),
         Align2::LEFT_CENTER,
         &source,
-        size,
-        ACCENT_PHOSPHOR,
+        13.,
+        TEXT_PRIMARY,
     );
-    if name.width() > source_rect.width() {
+    let info = text(
+        &p,
+        meta.left_center() + vec2(0., 8.),
+        Align2::LEFT_CENTER,
+        format!("| {coords}"),
+        11.,
+        ACCENT_CYAN,
+    );
+    if name.width().max(info.width()) > meta.width() {
         ui.interact(meta, ui.id().with("metadata"), Sense::hover())
             .on_hover_text(format!("{source} | {coords}"));
     }
@@ -394,24 +457,41 @@ fn controls(
     (event, toggle)
 }
 
-fn panel(p: &Painter, r: Rect, title: &str, legend: &[(&str, Color32)]) {
-    draw_bevel_rect(p, r, CRT, true);
-    let head = Rect::from_min_size(r.min + vec2(1., 1.), vec2(r.width() - 2., 21.));
-    p.rect_filled(head, CornerRadius::ZERO, BG_SURFACE);
+fn panel(p: &Painter, r: Rect, title: &str, legend: &[(&str, Color32)]) -> Rect {
+    let (head, plot) = r.shrink(6.).split_top_bottom_at_y(r.top() + 30.);
+    let center = r.top() + 15.;
     text(
         p,
-        head.left_center() + vec2(6., 0.),
+        pos2(head.left() + 6., center),
         Align2::LEFT_CENTER,
         title,
         11.5,
         TEXT_PRIMARY,
     );
-    let mut at = head.right_center() - vec2(6., 0.);
+    let mut at = pos2(head.right() - 6., center);
     for &(label, color) in legend.iter().rev() {
         let rect = text(p, at, Align2::RIGHT_CENTER, label, 10.5, color);
-        p.hline(rect.left() - 11. ..=rect.left() - 3., at.y, (2., color));
+        p.rect_filled(
+            Rect::from_center_size(pos2(rect.left() - 7., at.y), vec2(8., 3.)),
+            1.5,
+            color,
+        );
         at.x = rect.left() - 19.;
     }
+    let px = p.pixels_per_point().recip();
+    p.rect(
+        plot,
+        PLOT_RADIUS,
+        PLOT_BG,
+        (px, GLASS_RIM),
+        StrokeKind::Inside,
+    );
+    p.hline(
+        plot.left() + PLOT_RADIUS..=plot.right() - PLOT_RADIUS,
+        plot.top() + px * 0.5,
+        (px, GLASS_SPECULAR),
+    );
+    plot.shrink(4.)
 }
 
 fn visible_pressure(h: f32) -> bool {
@@ -467,6 +547,13 @@ fn env_temp(levels: &[SharpLevel], h: f32, virtual_t: bool) -> Option<f32> {
     Some(egui::lerp(temp(a)..=temp(b), f))
 }
 
+// Two translucent shoulders leave a narrow, saturated core at any zoom.
+fn halo(stroke: Stroke) -> [Stroke; 2] {
+    [(6., 0.055), (2.5, 0.14)].map(|(extra, opacity)| {
+        Stroke::new(stroke.width + extra, stroke.color.gamma_multiply(opacity))
+    })
+}
+
 fn profile_line(
     p: &Painter,
     samples: impl Iterator<Item = Option<Pos2>>,
@@ -477,16 +564,21 @@ fn profile_line(
     for sample in samples.chain([None]) {
         if let Some(pt) = sample {
             points.push(pt);
-        } else if !points.is_empty() {
-            if dash {
-                dashed(p, &points, stroke, 5.);
-            } else if points.len() > 1 {
-                p.add(Shape::line(std::mem::take(&mut points), stroke));
-            } else {
-                p.circle_filled(points[0], stroke.width, stroke.color);
-            }
-            points.clear();
+            continue;
         }
+        if points.len() == 1 {
+            p.circle_filled(points[0], stroke.width, stroke.color);
+        } else if points.len() > 1 {
+            let glows = halo(stroke).into_iter().filter(|_| stroke.color != VIRTUAL);
+            for layer in glows.chain([stroke]) {
+                if dash {
+                    dashed(p, &points, layer, 5.);
+                } else {
+                    p.add(Shape::line(points.clone(), layer));
+                }
+            }
+        }
+        points.clear();
     }
 }
 
@@ -605,7 +697,7 @@ fn boundaries(p: &Painter, s: Skew, a: &SharpSoundingAnalysis, parcel: &SharpPar
     for (label, h, c) in [
         ("LCL", parcel.lcl_hpa, DEW),
         ("LFC", parcel.lfc_hpa, PARCEL),
-        ("EL", parcel.el_hpa, VIOLET),
+        ("EL", parcel.el_hpa, ACCENT_VIOLET),
     ] {
         if !visible_pressure(h) {
             continue;
@@ -613,16 +705,22 @@ fn boundaries(p: &Painter, s: Skew, a: &SharpSoundingAnalysis, parcel: &SharpPar
         let y = s.y(h);
         let center = y.min(last - 14.).max(s.0.top() + 6.);
         last = center;
-        let rect = Rect::from_center_size(pos2(x - 23., center), vec2(23., 13.));
+        let rect = Rect::from_center_size(pos2(x - 23., center), vec2(28., 13.));
         p.line_segment([pos2(x, y), rect.right_center()], (1., c));
-        p.rect_filled(rect, CornerRadius::ZERO, BG_PANEL);
+        p.rect(
+            rect,
+            6.,
+            GLASS_ELEVATED,
+            (1., c.gamma_multiply(0.4)),
+            StrokeKind::Inside,
+        );
         text(p, rect.center(), Align2::CENTER_CENTER, label, 10.5, c);
     }
 }
 
 fn staff(p: &Painter, s: Skew, a: &SharpSoundingAnalysis) {
     let x = s.0.right() + 26.;
-    p.vline(x, s.0.y_range(), (1., BORDER_SUBTLE));
+    p.vline(x, s.0.y_range(), (1., GLASS_RIM));
     let mut last = f32::INFINITY;
     for l in &a.levels {
         if !visible_pressure(l.p_hpa) {
@@ -697,19 +795,9 @@ fn draw_skew(
     traces(p, s, &a.levels, parcel);
     boundaries(p, s, a, parcel);
     staff(p, s, a);
-    if a.levels.is_empty() {
-        text(
-            p,
-            s.0.center(),
-            Align2::CENTER_CENTER,
-            "NO SOUNDING DATA",
-            14.,
-            ACCENT_AMBER,
-        );
-    }
     if let Some(l) = probe {
         let y = s.y(l.p_hpa);
-        p.hline(s.0.x_range(), y, (1., TEXT_PRIMARY));
+        p.hline(s.0.x_range(), y, (1., TEXT_PRIMARY.gamma_multiply(0.55)));
         if let Some(at) = sample(s, l.p_hpa, l.t_c) {
             let at = s.0.clamp(at);
             dashed(
@@ -718,17 +806,20 @@ fn draw_skew(
                 Stroke::new(1., TEXT_MUTED),
                 4.,
             );
+            p.circle_filled(at, 8., TEMP.gamma_multiply(0.22));
             p.circle(at, 4., TEMP, (1.5, TEXT_PRIMARY));
         }
         let box_r = Rect::from_min_size(
-            s.0.min + vec2(3., 4.),
-            vec2((s.0.width() - 6.).min(315.), 36.),
+            s.0.min + vec2(8., 8.),
+            vec2((s.0.width() - 16.).min(315.), 44.),
         );
-        draw_bevel_rect(p, box_r, BG_PANEL, false);
+        ui_kit::paint_glass_panel(p, box_r, RADIUS_CARD, true);
+        let p = &p.with_clip_rect(box_r.shrink(4.));
+        let size = ((box_r.width() - 20.) / 24.).min(11.);
         text(
             p,
-            box_r.min + vec2(6., 3.),
-            Align2::LEFT_TOP,
+            box_r.left_center() + vec2(10., -8.),
+            Align2::LEFT_CENTER,
             format!(
                 "P {} hPa  Z {} m  WIND {}°/{} kt",
                 number(l.p_hpa, 1),
@@ -736,13 +827,13 @@ fn draw_skew(
                 number(l.wind_dir_deg, 0),
                 number(l.wind_spd_kt, 1)
             ),
-            11.,
-            ACCENT_PHOSPHOR,
+            size,
+            TEXT_PRIMARY,
         );
         text(
             p,
-            box_r.min + vec2(6., 18.),
-            Align2::LEFT_TOP,
+            box_r.left_center() + vec2(10., 8.),
+            Align2::LEFT_CENTER,
             format!(
                 "T {}  Td {}  Tw {} °C  RH {}%",
                 number(l.t_c, 1),
@@ -750,7 +841,7 @@ fn draw_skew(
                 number(l.tw_c, 1),
                 number(l.rh_pct, 1)
             ),
-            11.,
+            size,
             ACCENT_CYAN,
         );
     }
@@ -759,9 +850,9 @@ fn draw_skew(
 const BANDS: [(f32, Color32); 5] = [
     (1000., TEMP),
     (3000., DEW),
-    (6000., GOLD),
+    (6000., ACCENT_AMBER),
     (9000., ACCENT_CYAN),
-    (12000., VIOLET),
+    (12000., ACCENT_VIOLET),
 ];
 
 #[derive(Clone, Copy)]
@@ -793,21 +884,27 @@ impl Hodo {
 
     fn axes(self, p: &Painter, r: Rect) {
         let o = self.origin;
+        let side = if o.x < r.center().x { 1. } else { -1. };
+        // Favor the side of the horizontal axis away from the wind cluster.
+        let label_y = if o.y > r.center().y { 10. } else { -10. };
         for kt in [20, 40, 60, 80] {
             let radius = kt as f32 * self.scale;
-            p.circle_stroke(o, radius, (1., BORDER_SUBTLE));
-            let side = if o.x < r.center().x { 1. } else { -1. };
+            p.circle_stroke(o, radius, (3., ACCENT_CYAN.gamma_multiply(0.025)));
+            p.circle_stroke(o, radius, (1., TEXT_MUTED.gamma_multiply(0.24)));
+            if self.scale * 20. < 15. && kt % 40 != 0 {
+                continue;
+            }
             text(
                 p,
-                o + vec2(side * radius, -3.),
-                Align2::CENTER_BOTTOM,
+                o + vec2(side * radius, label_y),
+                Align2::CENTER_CENTER,
                 kt,
                 10.,
                 TEXT_MUTED,
             );
         }
-        p.hline(r.x_range(), o.y, (1., BORDER_BEVEL_LIGHT));
-        p.vline(o.x, r.y_range(), (1., BORDER_BEVEL_LIGHT));
+        p.hline(r.x_range(), o.y, (1., GLASS_SPECULAR));
+        p.vline(o.x, r.y_range(), (1., GLASS_SPECULAR));
         for (label, at) in [
             ("N", pos2(o.x, r.top() + 8.)),
             ("S", pos2(o.x, r.bottom() - 8.)),
@@ -842,9 +939,19 @@ fn critical_arc(p: &Painter, sfc: Pos2, at500: Pos2, rm: Pos2) {
     dashed(p, &arc, Stroke::new(1.2, ACCENT_AMBER), 3.);
 }
 
-fn hodo_label(p: &Painter, at: Pos2, label: &str, color: Color32, occupied: &mut Vec<Rect>) {
-    let size = vec2(7. * label.len() as f32 + 2., 13.);
-    let best = [
+fn hodo_label(
+    p: &Painter,
+    at: Pos2,
+    label: &str,
+    motion: Option<Color32>,
+    occupied: &mut Vec<Rect>,
+) {
+    let size = if motion.is_some() {
+        vec2(26., 16.)
+    } else {
+        vec2(11., 13.)
+    };
+    let directions = [
         (1., -1.),
         (-1., -1.),
         (1., 1.),
@@ -853,32 +960,60 @@ fn hodo_label(p: &Painter, at: Pos2, label: &str, color: Color32, occupied: &mut
         (0., 1.),
         (1., 0.),
         (-1., 0.),
-    ]
-    .into_iter()
-    .map(|(x, y)| Rect::from_center_size(at + vec2(x, y) * (size * 0.5 + Vec2::splat(5.)), size))
-    .filter(|r| p.clip_rect().contains_rect(*r))
-    .min_by_key(|r| occupied.iter().filter(|prior| prior.intersects(*r)).count());
+    ];
+    // Prefer a close label, then try a longer leader in dense wind clusters.
+    let best = [5., 16.]
+        .into_iter()
+        .flat_map(|gap| {
+            directions.into_iter().map(move |(x, y)| {
+                Rect::from_center_size(at + vec2(x, y) * (size * 0.5 + Vec2::splat(gap)), size)
+            })
+        })
+        .filter(|r| p.clip_rect().contains_rect(*r))
+        .min_by_key(|r| occupied.iter().filter(|prior| prior.intersects(*r)).count());
     if let Some(rect) = best {
-        occupied.push(rect);
-        p.rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(145));
-        text(p, rect.center(), Align2::CENTER_CENTER, label, 10.5, color);
+        occupied.push(rect.expand(1.));
+        if let Some(color) = motion {
+            let rim = color.gamma_multiply(0.65);
+            p.line_segment([at, rect.clamp(at)], (1., rim));
+            p.rect_filled(rect, 8., PLOT_BG);
+            p.rect(
+                rect,
+                8.,
+                color.gamma_multiply(0.14),
+                (1., rim),
+                StrokeKind::Inside,
+            );
+        } else {
+            if rect.distance_to_pos(at) > 10. {
+                p.line_segment([at, rect.clamp(at)], (1., TEXT_MUTED));
+            }
+            p.rect_filled(rect, 5., Color32::from_black_alpha(155));
+        }
+        text(
+            p,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            10.5,
+            motion.unwrap_or(TEXT_PRIMARY),
+        );
     }
 }
 
 fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&SharpLevel>) {
-    panel(
+    let plot = panel(
         p,
         r,
         "HODOGRAPH  kt",
         &[
             ("0-1", TEMP),
             ("1-3", DEW),
-            ("3-6", GOLD),
+            ("3-6", ACCENT_AMBER),
             ("6-9", ACCENT_CYAN),
-            ("9-12", VIOLET),
+            ("9-12", ACCENT_VIOLET),
         ],
     );
-    let plot = Rect::from_min_max(r.min + vec2(2., 23.), r.max - vec2(2., 2.));
     let p = &p.with_clip_rect(plot);
     let h = &a.hodo;
     let rm = wind(h.bunkers_rm_u_kt, h.bunkers_rm_v_kt);
@@ -892,7 +1027,7 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
         (
             "MW",
             wind(h.mean_wind_0_6_u_kt, h.mean_wind_0_6_v_kt),
-            TEXT_MUTED,
+            TEXT_SECONDARY,
         ),
         ("CU", wind(h.corfidi_up_u_kt, h.corfidi_up_v_kt), WET),
         (
@@ -910,9 +1045,6 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             .chain(motions.iter().filter_map(|m| m.1)),
     );
     map.axes(p, plot);
-    if levels.is_empty() {
-        return;
-    }
     let point_at = |z| {
         at_height(levels, z)
             .and_then(|l| level_wind(&l))
@@ -925,13 +1057,14 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             p.add(Shape::convex_polygon(
                 vec![rm, base, top],
                 Color32::from_rgba_unmultiplied(0, 229, 255, 22),
-                Stroke::new(1., ACCENT_CYAN),
+                Stroke::new(1., ACCENT_CYAN.gamma_multiply(0.65)),
             ));
         }
         if let (Some(sfc), Some(half)) = (point_at(0.), point_at(500.)) {
             critical_arc(p, sfc, half, rm);
         }
     }
+    let mut occupied = Vec::new();
     for pair in levels.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         let (Some(va), Some(vb)) = (level_wind(a), level_wind(b)) else {
@@ -948,18 +1081,27 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             }
             let t = ((ceiling - a.z_agl_m) / dz).min(1.);
             let end = map.at(va + (vb - va) * t);
-            p.line_segment([start, end], (2.4, color));
+            occupied.push(Rect::from_center_size(
+                start.lerp(end, 0.5),
+                Vec2::splat(4.),
+            ));
+            let stroke = Stroke::new(2.4, color);
+            for glow in halo(stroke) {
+                p.line_segment([start, end], glow);
+            }
+            p.line_segment([start, end], stroke);
             if ceiling >= b.z_agl_m {
                 break;
             }
             start = end;
         }
     }
-    let mut occupied: Vec<_> = motions
-        .iter()
-        .filter_map(|m| m.1)
-        .map(|v| Rect::from_center_size(map.at(v), Vec2::splat(9.)))
-        .collect();
+    occupied.extend(
+        motions
+            .iter()
+            .filter_map(|m| m.1)
+            .map(|v| Rect::from_center_size(map.at(v), Vec2::splat(9.))),
+    );
     let heights = [0, 1, 2, 3, 6].map(|km| (km, point_at(km as f32 * 1000.)));
     occupied.extend(
         heights
@@ -976,7 +1118,7 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             "MW" => {
                 p.rect_stroke(
                     Rect::from_center_size(at, Vec2::splat(8.)),
-                    CornerRadius::ZERO,
+                    2.,
                     (1.6, color),
                     StrokeKind::Middle,
                 );
@@ -996,16 +1138,18 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
                 p.circle_stroke(at, 5., (1.8, color));
             }
         }
-        hodo_label(p, at, name, color, &mut occupied);
+        hodo_label(p, at, name, Some(color), &mut occupied);
     }
     for (km, point) in heights {
         if let Some(at) = point {
-            p.circle(at, 2.5, CRT, (1., TEXT_PRIMARY));
-            hodo_label(p, at, &km.to_string(), TEXT_PRIMARY, &mut occupied);
+            p.circle(at, 2.5, PLOT_BG, (1., TEXT_PRIMARY));
+            hodo_label(p, at, &km.to_string(), None, &mut occupied);
         }
     }
     if let Some(v) = probe.and_then(level_wind) {
         let pt = map.at(v);
+        p.circle_filled(pt, 10., ACCENT_CYAN.gamma_multiply(0.24));
+        p.circle_filled(pt, 6., PLOT_BG);
         p.circle_stroke(pt, 6., (1.8, TEXT_PRIMARY));
         p.circle_filled(pt, 2.5, ACCENT_CYAN);
     }
@@ -1016,29 +1160,74 @@ fn ink(value: f32, amber: f32, alert: f32) -> Color32 {
     if !value.is_finite() {
         TEXT_MUTED
     } else if value >= alert {
-        ACCENT_WARN_TOR
+        ACCENT_CRIMSON
     } else if value >= amber {
         ACCENT_AMBER
     } else {
-        ACCENT_PHOSPHOR
+        ACCENT_EMERALD
     }
 }
 
-fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcelKind) {
-    draw_bevel_rect(p, r, CRT, true);
-    let inner = r.shrink(2.);
-    let (table, banner) = inner.split_top_bottom_at_y(inner.bottom() - 51.);
-    let row = (table.height() - 7.) / 13.;
-    let font = (row * 0.77).clamp(11., 13.);
+fn efficiency_badge(ui: &egui::Ui, slot: Rect, ecape: f32, sbcape: f32) {
+    let pct = if sbcape.is_finite() && sbcape > 0. && ecape.is_finite() && ecape >= 0. {
+        Some(100. * f64::from(ecape) / f64::from(sbcape))
+    } else {
+        None
+    };
+    let label = match pct {
+        Some(v) if v >= 999.5 => ">999%".into(),
+        Some(v) => format!("{v:.0}%"),
+        None => "--".into(),
+    };
+    let color = if pct.is_some() {
+        ACCENT_CYAN
+    } else {
+        TEXT_MUTED
+    };
+    let p = ui.painter_at(slot);
+    let height = slot.height().min(16.);
+    let font = FontId::monospace((height * 0.74).min(11.));
+    let galley = p.layout_no_wrap(label, font, color);
+    let width = (galley.size().x + 10.).min(slot.width());
+    let badge = Rect::from_center_size(
+        slot.left_center() + vec2(width / 2., 0.),
+        vec2(width, height),
+    );
+    p.rect(
+        badge,
+        height / 2.,
+        color.gamma_multiply(0.12),
+        (p.pixels_per_point().recip(), color.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    p.galley(badge.center() - galley.size() / 2., galley, color);
+    ui.interact(
+        badge,
+        ui.id().with("entrainment_efficiency"),
+        Sense::hover(),
+    )
+    .on_hover_text(format!(
+        "Entrainment Efficiency\nECAPE / SBCAPE  {}",
+        pct.map_or_else(|| "unavailable".into(), |v| format!("{v:.1}%"))
+    ));
+}
+
+fn matrix(ui: &egui::Ui, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcelKind) {
+    let p = &ui.painter_at(r);
+    let inner = r.shrink(8.);
+    let (table, banner) = inner.split_top_bottom_at_y(inner.bottom() - 56.);
+    let row = (table.height() - 10.) / 13.;
+    let font = (row * 0.78).min(table.width() / 29.).clamp(11., 13.);
+    // Anchor the right edge of every numeric column across all four parcels.
     let col =
-        |i: usize| table.left() + table.width() * [0.066, 0.205, 0.35, 0.49, 0.616, 0.75, 0.912][i];
+        |i: usize| table.left() + table.width() * [0.075, 0.26, 0.40, 0.54, 0.67, 0.81, 0.975][i];
     let row_rect = |i: usize| {
         Rect::from_min_size(
             table.min + vec2(0., row * i as f32),
             vec2(table.width(), row),
         )
     };
-    p.rect_filled(row_rect(0), CornerRadius::ZERO, BG_SURFACE);
+    p.rect_filled(row_rect(0), 5., ACCENT_CYAN.gamma_multiply(0.09));
     for (i, name) in ["PCL", "CAPE", "CINH", "LCL", "LI", "LFC", "EL"]
         .iter()
         .enumerate()
@@ -1046,29 +1235,36 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
         text(
             p,
             pos2(col(i), row_rect(0).center().y),
-            Align2::CENTER_CENTER,
+            if i == 0 {
+                Align2::CENTER_CENTER
+            } else {
+                Align2::RIGHT_CENTER
+            },
             name,
             font,
             ACCENT_CYAN,
         );
     }
-    let empty = a.levels.is_empty();
     for (i, (kind, _)) in PARCELS.into_iter().enumerate() {
         let parcel = a.parcel(kind);
         let active = kind == selected;
         let rect = row_rect(i + 1);
-        if active || i % 2 == 1 {
-            p.rect_filled(
-                rect,
-                CornerRadius::ZERO,
-                if active { BG_ACTIVE } else { BG_FAINT },
-            );
-        }
         if active {
-            p.vline(rect.left() + 1., rect.y_range(), (2., PARCEL));
+            p.rect(
+                rect,
+                5.,
+                PARCEL.gamma_multiply(0.13),
+                (1., PARCEL.gamma_multiply(0.35)),
+                StrokeKind::Inside,
+            );
+            let marker =
+                Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., row - 5.));
+            p.rect_filled(marker, 1.5, PARCEL);
+        } else if i % 2 == 1 {
+            p.rect_filled(rect, 4., STRIPE);
         }
-        let available = !empty
-            && (parcel.start_p_hpa > 0. || !parcel.trace_p_hpa.is_empty() || parcel.cape_jkg > 0.);
+        let available =
+            parcel.start_p_hpa > 0. || !parcel.trace_p_hpa.is_empty() || parcel.cape_jkg > 0.;
         let cell = |i, v, digits, color| {
             let reading = if available {
                 number(v, digits)
@@ -1078,7 +1274,7 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
             text(
                 p,
                 pos2(col(i), rect.center().y),
-                Align2::CENTER_CENTER,
+                Align2::RIGHT_CENTER,
                 reading,
                 font,
                 if available { color } else { TEXT_MUTED },
@@ -1101,12 +1297,10 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
     }
 
     let top = row_rect(4).bottom() + 4.;
-    p.hline(table.x_range(), top - 2., (1., BORDER_BEVEL_LIGHT));
-    p.vline(
-        table.center().x,
-        top..=table.bottom() - 3.,
-        (1., BORDER_SUBTLE),
-    );
+    for i in (1..8).step_by(2) {
+        p.rect_filled(row_rect(i + 5).translate(vec2(0., 4.)), 4., STRIPE);
+    }
+    p.vline(table.center().x, top..=top + 8. * row, (1., GLASS_RIM));
     let parcel = a.parcel(selected);
     let h = &a.hodo;
     let left = [
@@ -1134,10 +1328,7 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
         for (i, (label, v, digits, unit, amber, alert)) in metrics.into_iter().enumerate() {
             let y = top + (i as f32 + 0.5) * row;
             let mut color = ink(v, amber, alert);
-            let reading = if empty {
-                color = TEXT_MUTED;
-                "--".into()
-            } else if label == "STP-E / SCP" {
+            let reading = if label == "STP-E / SCP" {
                 color = ink(v.max(a.scp / 3.), amber, alert);
                 format!("{} / {}", number(v, 1), number(a.scp, 1))
             } else {
@@ -1146,15 +1337,15 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
                 }
                 format!("{}{unit}", number(v, digits))
             };
-            text(
+            let name = text(
                 p,
                 pos2(x + 6., y),
                 Align2::LEFT_CENTER,
                 label,
                 font,
-                TEXT_MUTED,
+                TEXT_SECONDARY,
             );
-            text(
+            let value = text(
                 p,
                 pos2(x + table.width() * 0.5 - 6., y),
                 Align2::RIGHT_CENTER,
@@ -1162,30 +1353,62 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
                 font,
                 color,
             );
+            if label == "ECAPE" {
+                let slot = Rect::from_min_max(
+                    pos2(name.right() + 5., y - row / 2.),
+                    pos2(value.left() - 4., y + row / 2.),
+                );
+                if slot.width() > 0. {
+                    efficiency_badge(ui, slot, v, a.sb_parcel.cape_jkg);
+                }
+            }
         }
     }
+    hazard_banner(p, banner, a);
+}
+
+fn hazard_banner(p: &Painter, banner: Rect, a: &SharpSoundingAnalysis) {
     let [red, green, blue] = a.hazard.banner_rgb();
     let hazard = Color32::from_rgb(red, green, blue);
-    draw_bevel_rect(p, banner, hazard, false);
-    let title = format!("POSSIBLE HAZARD TYPE: {}", a.hazard.banner_label());
-    let at = banner.center_top() + vec2(0., 12.);
-    let size = (banner.width() / (title.len() as f32 * 0.65)).min(16.);
-    // Offset the second strike by a physical pixel for a heavy fixed-width face.
-    for dx in [0., p.pixels_per_point().recip()] {
-        text(
-            p,
-            at + vec2(dx, 0.),
-            Align2::CENTER_CENTER,
-            &title,
-            size,
-            Color32::BLACK,
+    // Only the outer light breathes. Keep the text and the SPC color key steady.
+    let pulse = if matches!(a.hazard, SharpHazardType::PdsTor | SharpHazardType::Tor)
+        && p.clip_rect().intersects(banner)
+    {
+        p.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        let phase = p.ctx().input(|i| i.time.rem_euclid(2.)) as f32;
+        0.5 + 0.5 * (phase * std::f32::consts::PI).sin()
+    } else {
+        0.
+    };
+    for (width, alpha) in [(5., 0.06), (2., 0.14)] {
+        p.rect_stroke(
+            banner,
+            PLOT_RADIUS,
+            (width, hazard.gamma_multiply(alpha * (1. + 2. * pulse))),
+            StrokeKind::Outside,
         );
     }
-    let reason = Rect::from_min_max(banner.min + vec2(2., 23.), banner.max - vec2(2., 2.));
-    p.rect_filled(reason, CornerRadius::ZERO, BG_PANEL);
+    p.rect_filled(banner, PLOT_RADIUS, hazard);
+    p.rect_filled(
+        banner.shrink(1.5),
+        PLOT_RADIUS - 1.5,
+        PLOT_BG.gamma_multiply(0.87),
+    );
+    let title = format!("POSSIBLE HAZARD TYPE: {}", a.hazard.banner_label());
+    let size = ((banner.width() - 20.) / (title.len() as f32 * 0.62)).min(16.);
+    text(
+        p,
+        banner.center_top() + vec2(0., 14.),
+        Align2::CENTER_CENTER,
+        title,
+        size,
+        hazard.lerp_to_gamma(TEXT_PRIMARY, 0.48),
+    );
+    let reason = Rect::from_min_max(banner.min + vec2(6., 24.), banner.max - vec2(6., 4.));
     let mut job = egui::text::LayoutJob::simple(
         a.hazard_reason.clone(),
-        FontId::monospace(10.5),
+        FontId::proportional(11.5),
         TEXT_PRIMARY,
         reason.width() - 8.,
     );
@@ -1203,7 +1426,7 @@ fn matrix(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcel
 mod tests {
     use super::*;
     use egui::{Event, FullOutput, RawInput};
-    use rs_core::{SharpHazardType, SharpHodographMetrics};
+    use rs_core::SharpHodographMetrics;
 
     fn supercell() -> SharpSoundingAnalysis {
         let levels: Vec<_> = [1000., 945., 890., 790., 700., 500., 320., 220., 100.]
@@ -1288,6 +1511,7 @@ mod tests {
 
     struct Screen {
         ctx: egui::Context,
+        size: Vec2,
         state: SharpUiState,
         open: bool,
         time: f64,
@@ -1300,6 +1524,7 @@ mod tests {
             crate::theme::apply_radarscope_theme(&ctx);
             Self {
                 ctx,
+                size: vec2(1280., 900.),
                 state: SharpUiState::default(),
                 open: true,
                 time: 0.,
@@ -1310,7 +1535,7 @@ mod tests {
         fn frame(&mut self, a: &SharpSoundingAnalysis, events: Vec<Event>) -> FullOutput {
             self.time += 0.25;
             let raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 900.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -1320,12 +1545,16 @@ mod tests {
             })
         }
 
-        fn render(&mut self, a: &SharpSoundingAnalysis) -> FullOutput {
+        fn settle(&mut self, a: &SharpSoundingAnalysis) -> FullOutput {
             // First frame sizes the window, then let egui finish fading in.
             for _ in 0..2 {
                 self.frame(a, vec![]);
             }
-            let output = self.frame(a, vec![]);
+            self.frame(a, vec![])
+        }
+
+        fn render(&mut self, a: &SharpSoundingAnalysis) -> FullOutput {
+            let output = self.settle(a);
             for label in [
                 "SKEW-T LOG-P  hPa / °C",
                 "HODOGRAPH  kt",
@@ -1456,10 +1685,147 @@ mod tests {
     }
 
     #[test]
-    fn empty_single_and_extreme_profiles_tessellate() {
+    fn banner_glow_pulses_only_for_tornado_hazards() {
+        let ctx = egui::Context::default();
+        let banner = Rect::from_min_size(pos2(20., 20.), vec2(340., 56.));
+        let glow = |hazard, time| {
+            let analysis = SharpSoundingAnalysis {
+                hazard,
+                ..Default::default()
+            };
+            let input = RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| hazard_banner(ui.painter(), banner, &analysis));
+            out.shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.rect == banner && r.stroke_kind == StrokeKind::Outside => {
+                        Some(r.stroke.color.a())
+                    }
+                    _ => None,
+                })
+                .expect("outer hazard glow")
+        };
+        for (i, hazard) in [
+            SharpHazardType::PdsTor,
+            SharpHazardType::Tor,
+            SharpHazardType::MrglTor,
+            SharpHazardType::Svr,
+            SharpHazardType::None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = i as f64 * 2.;
+            let peak = glow(hazard, start + 0.5);
+            let trough = glow(hazard, start + 1.5);
+            assert!(trough > 0);
+            if matches!(hazard, SharpHazardType::PdsTor | SharpHazardType::Tor) {
+                assert!(peak > trough);
+            } else {
+                assert_eq!(peak, trough);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_studio_fetches_without_drawing_charts() {
+        let mut screen = Screen::new();
+        let a = SharpSoundingAnalysis::default();
+        let out = screen.settle(&a);
+        locate(&out, "No Sounding Levels Loaded");
+        locate(
+            &out,
+            "Fetch nearest live NWS RAOB or click any point on an ArWen simulation",
+        );
+        for label in ["ECAPE", "HODOGRAPH  kt", "SKEW-T LOG-P  hPa / °C"] {
+            assert!(
+                !out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+            );
+        }
+        screen.click(&a, "Fetch Live NWS RAOB");
+        assert_eq!(screen.action, SharpUiAction::FetchNearestRaob);
+        screen.frame(&a, vec![]);
+        assert_eq!(screen.action, SharpUiAction::None);
+        screen.click(&a, "CLOSE");
+        assert_eq!(screen.action, SharpUiAction::Close);
+    }
+
+    #[test]
+    fn workstation_labels_do_not_overlap() {
+        for size in [vec2(920., 660.), vec2(760., 540.)] {
+            let mut screen = Screen::new();
+            // Leave room for egui's desktop margins around the default window.
+            if size.x == 760. {
+                screen.size = size;
+            }
+            let mut strong = supercell();
+            strong.sb_parcel.ecape_jkg = 10300.;
+            strong.hodo.srh_0_500m = -1100.;
+            for a in [SharpSoundingAnalysis::default(), supercell(), strong] {
+                let out = screen.settle(&a);
+                let window = screen
+                    .ctx
+                    .memory(|mem| mem.area_rect(egui::Id::new("sharppyrs_workstation")))
+                    .unwrap();
+                assert_eq!(window.size(), size);
+                let labels: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            let rect = t.visual_bounding_rect();
+                            assert!(
+                                s.clip_rect.expand(1.).contains_rect(rect),
+                                "{} {rect:?} clipped by {:?}",
+                                t.galley.text(),
+                                s.clip_rect
+                            );
+                            Some((t.galley.text(), rect))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.len() > 4);
+                for (i, (name, rect)) in labels.iter().enumerate() {
+                    assert!(
+                        window.contains_rect(*rect),
+                        "{name} {rect:?} outside {window:?}"
+                    );
+                    for (other, b) in &labels[i + 1..] {
+                        assert!(
+                            !rect.intersects(*b),
+                            "{size:?} {name} {rect:?} overlaps {other} {b:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn efficiency_compares_selected_ecape_to_surface_cape() {
+        let mut screen = Screen::new();
+        let mut a = supercell();
+        locate(&screen.render(&a), "75%");
+        screen.state.selected_parcel = SharpParcelKind::MixedLayer100hPa;
+        locate(&screen.frame(&a, vec![]), "68%");
+        a.ml_parcel.ecape_jkg = 4800.;
+        locate(&screen.frame(&a, vec![]), "104%");
+        for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+            a.sb_parcel.cape_jkg = invalid;
+            locate(&screen.frame(&a, vec![]), "--");
+        }
+    }
+
+    #[test]
+    fn single_and_extreme_profiles_tessellate() {
         let mut screen = Screen::new();
         let mut a = SharpSoundingAnalysis::default();
-        locate(&screen.render(&a), "NO SOUNDING DATA");
         a.levels.push(SharpLevel {
             p_hpa: 1000.,
             ..Default::default()

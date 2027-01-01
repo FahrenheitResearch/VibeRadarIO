@@ -20,7 +20,7 @@ use rs_arwen::cleanup::{
 use rs_arwen::flash_da_engine::{
     DaGpuIncrements, FlashDaCycleOutput, FlashDaGpuAccelerator, run_flash_da_cycle,
 };
-use rs_arwen::{ArwenInstallTask, WrfFullState3D};
+use rs_arwen::{ArwenInstallTask, RapidRefreshScheduler, TacticalRasterLayer, WrfFullState3D};
 use rs_core::{
     ArwenBootstrapStatus, ArwenLaunchMode, ArwenRunConfig, ArwenStatus, BackendTelemetry, Camera3D,
     CompactFrame, CrossSectionLine, CrossSectionParams, DetectionMarker, FrameRing, MercatorCamera,
@@ -32,6 +32,7 @@ use rs_ingest::{IngestError, SiteNetwork};
 use rs_map::{AlertManager, BasemapStyle, TileManager, VectorTileManager};
 
 use crate::crash_guard::guard_ui_pass;
+use crate::loop_export::{self, ExportFrame};
 use crate::state::{DataFeedMode, UiAction, UiCommand, UiState};
 use crate::toasts::ToastKind;
 
@@ -174,7 +175,9 @@ enum EngineEvent {
         output: Box<FlashDaCycleOutput>,
         base: DateTime<Utc>,
         standalone: bool,
+        rapid: Option<Box<RapidRefreshScheduler>>,
     },
+    RapidFailed(String),
     ArwenExported(usize),
     ArwenProgress(String, String),
     RadarDaProgress(rs_arwen::RadarDaProgress),
@@ -195,13 +198,14 @@ enum BackgroundResult {
     Warning(String),
     SharpAnalysis(u64, Result<Box<rs_core::SharpSoundingAnalysis>, String>),
     Reclaimed(u64),
-    Barnes(u64, Result<(Arc<MesoGrid2D>, String), String>),
+    Barnes(u64, Result<BarnesAnalysis, String>),
     CudaReady(Result<Arc<CudaEngine>, String>),
     Tracks(TrackKey, Result<Vec<RotationTrackPoint>, String>),
     Probe(u64, Result<Box<ArwenBootstrapStatus>, String>),
     InstallProgress(String, f32),
     Installed(Result<String, String>),
     Export(Result<PathBuf, String>),
+    ImageSaved(Result<(PathBuf, usize), String>),
 }
 
 // Route both OS thread creation failures and unwinds through each job's
@@ -258,6 +262,7 @@ fn update_texture(
 }
 
 type Analysis = (Arc<MesoGrid2D>, Arc<WrfFullState3D>);
+type BarnesAnalysis = (Arc<MesoGrid2D>, String, Vec<SurfaceStationOb>);
 
 /// This receiver is independent of the running feed. Replacing it also discards
 /// queued results from a superseded window, even if a download is still in flight.
@@ -341,10 +346,10 @@ struct MesoCacheKey {
 // Only the small analysis results survive scrubbing, never the source volumes.
 struct OverlayCache<K, T> {
     active: Option<K>,
-    recent: VecDeque<(K, Vec<T>)>,
+    recent: VecDeque<(K, T)>,
 }
 
-impl<K: Eq, T> OverlayCache<K, T> {
+impl<K: Eq, T: Default> OverlayCache<K, T> {
     fn new() -> Self {
         Self {
             active: None,
@@ -353,17 +358,17 @@ impl<K: Eq, T> OverlayCache<K, T> {
     }
 
     /// Return true only when the new selection needs to be computed.
-    fn select(&mut self, key: Option<K>, displayed: &mut Vec<T>) -> bool {
+    fn select(&mut self, key: Option<K>, displayed: &mut T) -> bool {
         if self.active == key {
             if key.is_none() {
-                displayed.clear();
+                *displayed = T::default();
             }
             return false;
         }
         let Some(key) = key else {
             self.active = None;
             self.recent.clear();
-            displayed.clear();
+            *displayed = T::default();
             return false;
         };
         let cached = self
@@ -417,8 +422,9 @@ pub struct RadarEngine {
     pub rotation_tracks: Vec<RotationTrackPoint>,
     toast_queue: Vec<(ToastKind, String, Option<String>)>,
     sharp_generation: u64,
-    storms: OverlayCache<StormWindow, rs_arwen::TrackedStormCell>,
-    boundaries: OverlayCache<u64, rs_arwen::MesoscaleBoundary>,
+    storms: OverlayCache<StormWindow, Vec<rs_arwen::TrackedStormCell>>,
+    boundaries: OverlayCache<u64, Vec<rs_arwen::MesoscaleBoundary>>,
+    dualpol: OverlayCache<(u64, i32), rs_arwen::DualPolNowcastReport>,
     track_key: Option<TrackKey>,
     tracks_pending: bool,
     pub arwen_status: ArwenStatus,
@@ -433,7 +439,14 @@ pub struct RadarEngine {
     pub current_meso_grid: Option<Arc<MesoGrid2D>>,
     barnes_generation: u64,
     barnes_active: bool,
+    surface_obs: Vec<SurfaceStationOb>,
+    rapid_scheduler: RapidRefreshScheduler,
+    rapid_pending: bool,
     current_wrf_state: Option<Arc<WrfFullState3D>>,
+    da_bounds: Option<ViewportBounds>,
+    tactical_raster_texture: Option<egui::TextureHandle>,
+    tactical_bounds: Option<ViewportBounds>,
+    tactical_key: Option<(TacticalRasterLayer, u32)>,
     meso_texture: Option<egui::TextureHandle>,
     meso_cache_key: Option<MesoCacheKey>,
     pub meso_contours: Vec<(f32, Vec<(f64, f64)>)>,
@@ -606,6 +619,7 @@ impl RadarEngine {
             sharp_generation: 0,
             storms: OverlayCache::new(),
             boundaries: OverlayCache::new(),
+            dualpol: OverlayCache::new(),
             track_key: None,
             tracks_pending: false,
             arwen_status: ArwenStatus {
@@ -625,7 +639,14 @@ impl RadarEngine {
             current_meso_grid: None,
             barnes_generation: 0,
             barnes_active: false,
+            surface_obs: Vec::new(),
+            rapid_scheduler: RapidRefreshScheduler::default(),
+            rapid_pending: false,
             current_wrf_state: None,
+            da_bounds: None,
+            tactical_raster_texture: None,
+            tactical_bounds: None,
+            tactical_key: None,
             meso_texture: None,
             meso_cache_key: None,
             meso_contours: Vec::new(),
@@ -1152,6 +1173,7 @@ impl RadarEngine {
                         self.barnes_active = false;
                         self.current_meso_grid = Some(grid);
                         self.current_wrf_state = Some(wrf);
+                        self.tactical_key = None;
                     }
                 }
                 EngineEvent::ArwenNowcast {
@@ -1175,10 +1197,17 @@ impl RadarEngine {
                     self.arwen_status.da.active = true;
                     self.arwen_status.da.stage_label = stage;
                 }
+                EngineEvent::RapidFailed(err) => {
+                    self.rapid_pending = false;
+                    self.arwen_status.da.active = false;
+                    self.arwen_status.da.stage_label = "Rapid cycle failed".into();
+                    self.toast(ToastKind::Error, "Rapid FlashDA", err);
+                }
                 EngineEvent::FlashDaComplete {
                     output,
                     base,
                     standalone,
+                    rapid,
                 } => {
                     let FlashDaCycleOutput {
                         analysis_state,
@@ -1186,9 +1215,19 @@ impl RadarEngine {
                         telemetry,
                         nowcast_frames,
                     } = *output;
+                    let is_rapid = rapid.is_some();
+                    let title = if let Some(scheduler) = rapid {
+                        self.rapid_pending = false;
+                        self.rapid_scheduler = *scheduler;
+                        state.rapid_cycle_metrics = self.rapid_scheduler.metrics.clone();
+                        state.da_hud_open = true;
+                        "Rapid FlashDA Complete"
+                    } else {
+                        "FlashDA + 4DEnVar Complete"
+                    };
                     self.toast(
                         ToastKind::Success,
-                        "FlashDA + 4DEnVar Complete",
+                        title,
                         format!(
                             "Cycle {} · {} superobs · {:.1} ms",
                             telemetry.cycle_index, telemetry.superobs_count, telemetry.total_da_ms
@@ -1196,7 +1235,22 @@ impl RadarEngine {
                     );
                     self.arwen_status.da = telemetry;
                     self.arwen_status.da.active = false;
+                    self.da_bounds = wrf_bounds(&analysis_state, state.camera);
+                    self.tactical_key = None;
                     state.last_da_increments = Some(increments_2d);
+                    if is_rapid {
+                        // Feed the analysis into the next cycle unless a newer model
+                        // volume arrived while the worker was assimilating this scan.
+                        if self
+                            .current_wrf_state
+                            .as_ref()
+                            .is_some_and(|w| w.timestamp_utc == analysis_state.timestamp_utc)
+                        {
+                            self.current_wrf_state = Some(Arc::new(analysis_state));
+                        }
+                        self.refresh_rapid_leads(state, nowcast_frames);
+                        continue;
+                    }
                     // HRRR may have overtaken a slow CPU cycle. Keep its newer model clock.
                     if self.showing_nowcast || self.sim_ring.is_empty() {
                         self.current_wrf_state = Some(Arc::new(analysis_state));
@@ -1370,7 +1424,8 @@ impl RadarEngine {
                         continue;
                     }
                     state.barnes_status = Some(match result {
-                        Ok((grid, status)) => {
+                        Ok((grid, status, stations)) => {
+                            self.surface_obs = stations;
                             self.toast(ToastKind::Success, "Barnes Surface OI", &status);
                             self.barnes_active = true;
                             self.current_meso_grid = Some(grid);
@@ -1488,6 +1543,21 @@ impl RadarEngine {
                     state.status_banner.clone_from(&health.install_stage);
                     self.probe_arwen(&state.arwen_config);
                 }
+                BackgroundResult::ImageSaved(result) => match result {
+                    Ok((path, bytes)) => {
+                        let title = if has_extension(&path, "apng") {
+                            "Nowcast Loop Saved"
+                        } else {
+                            "Snapshot Saved"
+                        };
+                        self.toast(
+                            ToastKind::Success,
+                            title,
+                            format!("{} · {} KB", path.display(), bytes.div_ceil(1024)),
+                        );
+                    }
+                    Err(err) => self.toast(ToastKind::Error, "Image Export", err),
+                },
                 BackgroundResult::Export(result) => {
                     state.status_banner = match result {
                         Ok(path) => format!("Saved scan to {}", path.display()),
@@ -1530,6 +1600,9 @@ impl RadarEngine {
         match cmd {
             UiCommand::FetchMatchingObsForSim => self.fetch_matching_obs_for_sim(state),
             UiCommand::StartArwenSim => self.start_arwen(state),
+            UiCommand::TriggerRapidDaCycle => self.trigger_rapid_cycle(state),
+            UiCommand::ExportSnapshotPng => self.export_image(state, false),
+            UiCommand::ExportNowcastLoopApng => self.export_image(state, true),
             UiAction::LaunchFlashDaNowcast => {
                 state.arwen_config.launch_mode = ArwenLaunchMode::FlashDaNowcast;
                 self.start_arwen(state);
@@ -2089,6 +2162,29 @@ impl RadarEngine {
         }
     }
 
+    fn export_image(&mut self, state: &UiState, animated: bool) {
+        let export = match PaneExport::capture(self, state, animated) {
+            Ok(export) => export,
+            Err(err) => {
+                self.toast(ToastKind::Warn, "Image Export", err);
+                return;
+            }
+        };
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        spawn_worker(
+            "rs-image-export",
+            &self.repaint_ctx,
+            &self.background_tx,
+            |err| BackgroundResult::ImageSaved(Err(err)),
+            move || {
+                let result = export.save(&loop_export::default_export_dir());
+                let _ = tx.send(BackgroundResult::ImageSaved(result));
+                ctx.request_repaint();
+            },
+        );
+    }
+
     fn clear_sounding(&mut self, state: &mut UiState) {
         self.sharp_generation = self.sharp_generation.wrapping_add(1);
         state.active_sounding = None;
@@ -2165,6 +2261,34 @@ impl RadarEngine {
     }
 
     fn refresh_science_overlays(&mut self, state: &mut UiState) {
+        let frame = state
+            .show_dualpol_badges
+            .then(|| self.focused_frame(state))
+            .flatten();
+        let freezing_level_km_agl = state
+            .active_sharp_analysis
+            .as_ref()
+            .map(|a| a.freezing_level_m / 1000.0)
+            .filter(|km| km.is_finite() && *km > 0.0)
+            .unwrap_or(3.8);
+        let key = frame
+            .as_ref()
+            .map(|f| (f.id, (freezing_level_km_agl * 10.0).round() as i32));
+        if self.dualpol.select(key, &mut state.dualpol_report)
+            && let Some(frame) = frame
+        {
+            state.dualpol_report = guard_ui_pass("dual-pol analysis", || {
+                rs_arwen::analyze_dualpol_volume(
+                    &frame,
+                    rs_arwen::DualPolConfig {
+                        freezing_level_km_agl,
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap_or_default();
+        }
+
         let frames = self.timeline(state).frames();
         let index = state.current_frame_idx.min(frames.len().saturating_sub(1));
         let range = index.saturating_sub(5)..=index;
@@ -2237,6 +2361,11 @@ impl RadarEngine {
         self.barnes_active = false;
         state.barnes_status = None;
         state.last_da_increments = None;
+        self.da_bounds = None;
+        self.clear_tactical_raster();
+        self.rapid_scheduler = RapidRefreshScheduler::default();
+        state.rapid_cycle_metrics = Default::default();
+        self.dualpol.select(None, &mut state.dualpol_report);
         self.current_meso_grid = None;
         self.current_wrf_state = None;
         self.arwen_status.meso_ready = false;
@@ -2287,6 +2416,111 @@ impl RadarEngine {
                 .as_ref()
                 .zip(self.grid_for_frame(state))
                 .is_some_and(|(latest, selected)| latest.id == selected.id)
+    }
+
+    fn clear_tactical_raster(&mut self) {
+        self.tactical_raster_texture = None;
+        self.tactical_bounds = None;
+        self.tactical_key = None;
+    }
+
+    pub fn tactical_raster_overlay(&self) -> Option<(egui::TextureId, ViewportBounds)> {
+        Some((
+            self.tactical_raster_texture.as_ref()?.id(),
+            self.tactical_bounds?,
+        ))
+    }
+
+    pub fn ensure_tactical_raster(&mut self, ctx: &egui::Context, state: &UiState) {
+        use TacticalRasterLayer::*;
+        let Some(layer) = state.active_tactical_layer else {
+            self.clear_tactical_raster();
+            return;
+        };
+        let members = match layer {
+            ProbRefl45 | ProbUh75 => state.arwen_config.flash_da.ensemble_members.clamp(4, 24),
+            _ => 0,
+        };
+        // Source replacements invalidate the key. Camera changes only affect
+        // the destination rectangle of this native-resolution grid.
+        let key = (layer, members);
+        if self.tactical_key == Some(key) {
+            if let Some(bounds) = &mut self.tactical_bounds {
+                bounds.world_px = state.camera.world_px();
+            }
+            return;
+        }
+        let raster = guard_ui_pass("tactical raster", || {
+            let wrf = self.current_wrf_state.as_deref();
+            let increments = state.last_da_increments.as_ref();
+            let budget;
+            let probabilities;
+            let (values, nx, ny, bounds) = match layer {
+                FlashDaDeltaDbz | FlashDaDeltaUpdraft | FlashDaSpreadDbz => {
+                    let inc = increments?;
+                    let values = match layer {
+                        FlashDaDeltaDbz => &inc.delta_dbz,
+                        FlashDaDeltaUpdraft => &inc.delta_w_mps,
+                        _ => &inc.spread_dbz,
+                    };
+                    let bounds = self.da_bounds.or_else(|| {
+                        let w = wrf.filter(|w| (w.nx, w.ny) == (inc.nx, inc.ny))?;
+                        wrf_bounds(w, state.camera)
+                    })?;
+                    (values, inc.nx, inc.ny, bounds)
+                }
+                VortTilting | VortStretching | TornadogenesisIndex => {
+                    let w = wrf?;
+                    let bounds = wrf_bounds(w, state.camera)?;
+                    budget = rs_arwen::compute_vorticity_budget_2d(w);
+                    let values = match layer {
+                        VortTilting => &budget.tilting_0_2km,
+                        VortStretching => &budget.stretching_0_2km,
+                        _ => &budget.tornadogenesis_index,
+                    };
+                    (values, w.nx, w.ny, bounds)
+                }
+                ProbRefl45 | ProbUh75 => {
+                    let w = wrf?;
+                    let bounds = wrf_bounds(w, state.camera)?;
+                    let spread = increments
+                        .filter(|inc| {
+                            (inc.nx, inc.ny) == (w.nx, w.ny) && inc.spread_dbz.len() == w.nx * w.ny
+                        })
+                        .map(|inc| inc.spread_dbz.as_slice());
+                    // Only one 3D state is retained. Use paired perturbations of
+                    // that state instead of counting different valid times as members.
+                    let base = rs_arwen::member_from_wrf_and_meso(w, None);
+                    let ensemble =
+                        rs_arwen::synthesize_perturbed_members(&base, spread, members as usize);
+                    probabilities =
+                        rs_arwen::compute_neighborhood_probabilities(&ensemble, Default::default());
+                    let values = if layer == ProbRefl45 {
+                        &probabilities.prob_refl_45
+                    } else {
+                        &probabilities.prob_uh_75
+                    };
+                    (values, w.nx, w.ny, bounds)
+                }
+            };
+            let rgba = rs_arwen::rasterize_tactical_layer_rgba(layer, values, nx, ny, 0.78);
+            (!rgba.is_empty()).then_some((rgba, nx, ny, bounds))
+        });
+        let Some(Some((rgba, nx, ny, mut bounds))) = raster else {
+            self.clear_tactical_raster();
+            return;
+        };
+        update_texture(
+            ctx,
+            &mut self.tactical_raster_texture,
+            "tactical-raster",
+            nx as u32,
+            ny as u32,
+            &rgba,
+        );
+        bounds.world_px = state.camera.world_px();
+        self.tactical_bounds = Some(bounds);
+        self.tactical_key = Some(key);
     }
 
     pub fn meso_fill(&self) -> Option<(egui::TextureId, ViewportBounds)> {
@@ -2505,8 +2739,7 @@ impl RadarEngine {
                 (0, 0)
             };
 
-            let dealias_active = state.dealias_enabled
-                && (product.is_velocity() || product == Product::AzimuthalShear);
+            let params = pane_render_params(state, product, width, height);
 
             let cache_key = RenderCacheKey {
                 frame_id: frame.id,
@@ -2514,7 +2747,7 @@ impl RadarEngine {
                 product,
                 render_mode: effective_mode,
                 smooth_bilinear: state.smooth_bilinear,
-                dealias: dealias_active,
+                dealias: params.dealias,
                 opacity_u8,
                 storm_u_q,
                 storm_v_q,
@@ -2530,16 +2763,6 @@ impl RadarEngine {
             {
                 continue;
             }
-
-            let params = RenderParams {
-                width,
-                height,
-                product,
-                smooth_bilinear: state.smooth_bilinear,
-                dealias: dealias_active,
-                opacity: state.radar_opacity,
-                storm_motion: state.storm_motion,
-            };
 
             let Some(sweep) = frame.sweeps.get(sweep_idx) else {
                 *pane = None;
@@ -2570,22 +2793,13 @@ impl RadarEngine {
             };
 
             if !rendered_with_cuda {
-                self.last_cpu_render_us = if derived {
-                    rs_cpu::render_derived_mercator_cpu(
-                        frame,
-                        &state.camera,
-                        &params,
-                        &mut self.reusable_rgba,
-                    )
-                } else {
-                    rs_cpu::render_sweep_cpu(
-                        frame,
-                        sweep,
-                        &state.camera,
-                        &params,
-                        &mut self.reusable_rgba,
-                    )
-                };
+                self.last_cpu_render_us = render_pane_cpu(
+                    frame,
+                    sweep_idx,
+                    &state.camera,
+                    &params,
+                    &mut self.reusable_rgba,
+                );
             }
 
             let expected_bytes = (width as usize)
@@ -2978,6 +3192,129 @@ impl RadarEngine {
         );
     }
 
+    fn trigger_rapid_cycle(&mut self, state: &mut UiState) {
+        if self.rapid_pending || self.arwen_status.da.active {
+            self.toast(
+                ToastKind::Warn,
+                "Rapid FlashDA",
+                "An analysis is already running",
+            );
+            return;
+        }
+        let Some(wrf) = self.current_wrf_state.clone() else {
+            self.toast(
+                ToastKind::Warn,
+                "Rapid FlashDA",
+                "Load a WRF background first",
+            );
+            return;
+        };
+        let Some(latest) = self
+            .obs_ring
+            .frames()
+            .iter()
+            .rev()
+            .find(|frame| !frame.is_arwen_model() && !frame.sweeps.is_empty())
+        else {
+            self.toast(
+                ToastKind::Warn,
+                "Rapid FlashDA",
+                "Load a radar observation first",
+            );
+            return;
+        };
+        if !self.rapid_scheduler.should_trigger(latest.timestamp_utc) {
+            self.toast(
+                ToastKind::Warn,
+                "Rapid FlashDA",
+                "Waiting for the next radar window",
+            );
+            return;
+        }
+        let mut scheduler = self.rapid_scheduler.clone();
+        let mut cfg = state.arwen_config.flash_da.clone();
+        cfg.enabled = true;
+        let job = FlashDaJob::new(
+            &self.obs_ring,
+            latest,
+            &cfg,
+            scheduler.metrics.completed_cycles.saturating_add(1),
+        );
+        // Live station reports must not be blended into historical radar replays.
+        let stations: Vec<_> = self
+            .surface_obs
+            .iter()
+            .filter(|ob| (ob.timestamp_utc - job.base).abs() <= chrono::Duration::hours(1))
+            .cloned()
+            .collect();
+        let cuda = self.cuda.clone();
+        let tx = self.tx_events.clone();
+        let ctx = self.repaint_ctx.clone();
+        self.rapid_pending = true;
+        self.arwen_status.da.active = true;
+        self.arwen_status.da.stage_label = "Rapid FlashDA".into();
+        spawn_worker(
+            "rs-rapid-cycle",
+            &self.repaint_ctx,
+            &self.tx_events,
+            EngineEvent::RapidFailed,
+            move || {
+                let scans = job.scan_refs();
+                let adapter = cuda.as_deref().map(CudaFlashDaAdapter);
+                let output = scheduler.run_rapid_cycle(
+                    &wrf,
+                    &[],
+                    &scans,
+                    &stations,
+                    &cfg,
+                    adapter
+                        .as_ref()
+                        .map(|gpu| gpu as &dyn FlashDaGpuAccelerator),
+                    &mut |stage| {
+                        let _ = tx.send(EngineEvent::FlashDaStage(stage.into()));
+                        ctx.request_repaint();
+                    },
+                );
+                let _ = tx.send(EngineEvent::FlashDaComplete {
+                    output: Box::new(output),
+                    base: job.base,
+                    standalone: false,
+                    rapid: Some(Box::new(scheduler)),
+                });
+                ctx.request_repaint();
+            },
+        );
+    }
+
+    // Replace extrapolated leads without moving the camera or advancing the model clock.
+    fn refresh_rapid_leads(&mut self, state: &UiState, frames: Vec<CompactFrame>) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut retained: Vec<_> = self
+            .sim_ring
+            .frames()
+            .iter()
+            .filter(|f| !self.da_leads.contains(&f.id))
+            .cloned()
+            .collect();
+        let model = retained.last().cloned();
+        self.da_leads.clear();
+        for frame in frames {
+            if model
+                .as_ref()
+                .is_none_or(|m| m.site_id == frame.site_id && m.timestamp_utc < frame.timestamp_utc)
+            {
+                self.da_leads.insert(frame.id);
+                retained.push(Arc::new(frame));
+            }
+        }
+        self.sim_ring.replace_all(retained);
+        if state.feed_mode == DataFeedMode::ArwenSim {
+            self.ring.replace_all(self.sim_ring.frames().to_vec());
+        }
+    }
+
     fn start_arwen(&mut self, state: &mut UiState) {
         let mut cfg = state.arwen_config.clone();
         let flash = cfg.launch_mode == ArwenLaunchMode::FlashDaNowcast;
@@ -3164,6 +3501,10 @@ impl RadarEngine {
     }
 
     fn cancel_active_job(&mut self) {
+        if self.rapid_pending {
+            self.rapid_pending = false;
+            self.arwen_status.da.active = false;
+        }
         if let Some(flag) = self.active_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -3342,7 +3683,30 @@ impl Drop for RadarEngine {
     }
 }
 
-fn fetch_barnes_grid(lat: f64, lon: f64) -> Result<(Arc<MesoGrid2D>, String), String> {
+fn wrf_bounds(wrf: &WrfFullState3D, camera: MercatorCamera) -> Option<ViewportBounds> {
+    let n = wrf.nx.checked_mul(wrf.ny)?;
+    if n == 0 || wrf.lats.len() != n || wrf.lons.len() != n {
+        return None;
+    }
+    let extent = |values: &[f32]| {
+        values
+            .iter()
+            .fold((f32::NAN, f32::NAN), |(lo, hi), &x| (lo.min(x), hi.max(x)))
+    };
+    let (south, north) = extent(&wrf.lats);
+    let (west, east) = extent(&wrf.lons);
+    let (mx_min, my_min) = rs_core::lat_lon_to_merc_norm(north.into(), west.into());
+    let (mx_max, my_max) = rs_core::lat_lon_to_merc_norm(south.into(), east.into());
+    (mx_min < mx_max && my_min < my_max).then_some(ViewportBounds {
+        mx_min,
+        my_min,
+        mx_max,
+        my_max,
+        world_px: camera.world_px(),
+    })
+}
+
+fn fetch_barnes_grid(lat: f64, lon: f64) -> Result<BarnesAnalysis, String> {
     let raw = rs_ingest::surface_obs::fetch_live_surface_obs(
         (lat - 3.5).max(-90.0),
         (lon - 3.5).max(-180.0),
@@ -3356,7 +3720,7 @@ fn barnes_grid(
     raw: Vec<rs_ingest::surface_obs::RawSurfaceOb>,
     lat: f64,
     lon: f64,
-) -> Result<(Arc<MesoGrid2D>, String), String> {
+) -> Result<BarnesAnalysis, String> {
     let stations: Vec<_> = raw
         .into_iter()
         .map(|ob| SurfaceStationOb {
@@ -3396,7 +3760,153 @@ fn barnes_grid(
     Ok((
         Arc::new(rs_arwen::meso_compute::meso_grid_from_barnes(&grid, valid)),
         status,
+        stations,
     ))
+}
+
+fn pane_render_params(state: &UiState, product: Product, width: u32, height: u32) -> RenderParams {
+    RenderParams {
+        width,
+        height,
+        product,
+        smooth_bilinear: state.smooth_bilinear,
+        dealias: state.dealias_enabled
+            && (product.is_velocity() || product == Product::AzimuthalShear),
+        opacity: state.radar_opacity,
+        storm_motion: state.storm_motion,
+    }
+}
+
+fn render_pane_cpu(
+    frame: &CompactFrame,
+    sweep_idx: usize,
+    camera: &MercatorCamera,
+    params: &RenderParams,
+    rgba: &mut Vec<u8>,
+) -> f64 {
+    if params.product.is_multi_tilt_derived() {
+        rs_cpu::render_derived_mercator_cpu(frame, camera, params, rgba)
+    } else {
+        rs_cpu::render_sweep_cpu(frame, &frame.sweeps[sweep_idx], camera, params, rgba)
+    }
+}
+
+// Freeze the view and retain just the selected scans while the UI keeps playing.
+struct PaneExport {
+    frames: Vec<(Arc<CompactFrame>, usize)>,
+    camera: MercatorCamera,
+    params: RenderParams,
+    delay_ms: Option<u16>,
+}
+
+impl PaneExport {
+    fn capture(engine: &RadarEngine, state: &UiState, animated: bool) -> Result<Self, String> {
+        let product = state.active_product();
+        let tilt = if product.is_multi_tilt_derived() {
+            0.0
+        } else {
+            state.target_tilt_deg
+        };
+        let mut frames = Vec::new();
+        if animated {
+            let timeline = if state.comparing() && state.active_pane == 0 {
+                &engine.obs_ring
+            } else if engine.timeline(state).is_empty() {
+                &engine.sim_ring
+            } else {
+                engine.timeline(state)
+            };
+            frames.extend(
+                timeline
+                    .frames()
+                    .iter()
+                    .rev()
+                    .filter_map(|frame| {
+                        Some((frame.clone(), frame.sweep_index_for(product, tilt)?))
+                    })
+                    .take(12),
+            );
+            frames.reverse();
+        } else if let Some(frame) = engine.focused_frame(state)
+            && let Some(idx) = frame.sweep_index_for(product, tilt)
+        {
+            frames.push((frame, idx));
+        }
+        if frames.is_empty() {
+            return Err(format!(
+                "No {} scan available to export",
+                product.short_code()
+            ));
+        }
+        let (w, h) = engine
+            .pane_slot(state.active_pane)
+            .map(|slot| (slot.cache_key.width, slot.cache_key.height))
+            .unwrap_or((1280, 720));
+        // Scale world pixels along with the raster to preserve the pane's extent.
+        // Bound the 12 simultaneous animation buffers even on large displays.
+        let scale = if animated {
+            (1920.0 / f64::from(w.max(h))).min(1.0)
+        } else {
+            (3840.0 / f64::from(w.max(h))).min(2.0)
+        };
+        let dimension = |px| (f64::from(px) * scale).round().max(1.0) as u32;
+        let mut camera = state.camera;
+        camera.zoom += scale.log2();
+        Ok(Self {
+            frames,
+            camera,
+            params: pane_render_params(state, product, dimension(w), dimension(h)),
+            delay_ms: animated.then(|| (1000.0 / state.clamped_fps()).round() as u16),
+        })
+    }
+
+    fn save(&self, directory: &Path) -> Result<(PathBuf, usize), String> {
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S-%fZ").to_string();
+        let RenderParams {
+            width,
+            height,
+            product,
+            ..
+        } = self.params;
+        let render = |(frame, idx): &(Arc<CompactFrame>, usize)| {
+            let mut rgba = Vec::new();
+            render_pane_cpu(frame, *idx, &self.camera, &self.params, &mut rgba);
+            rgba
+        };
+        if let Some(delay) = self.delay_ms {
+            let path = directory.join(format!("Nowcast-{stamp}.apng"));
+            let rendered: Vec<_> = self
+                .frames
+                .iter()
+                .map(|entry| {
+                    let frame = &entry.0;
+                    let label = format!(
+                        "{} {} {} UTC",
+                        frame.site_id,
+                        product.short_code(),
+                        frame.timestamp_utc.format("%H:%M")
+                    );
+                    (render(entry), label)
+                })
+                .collect();
+            let frames: Vec<_> = rendered
+                .iter()
+                .map(|(rgba, label)| ExportFrame {
+                    width,
+                    height,
+                    rgba,
+                    label,
+                })
+                .collect();
+            let bytes = loop_export::write_nowcast_loop_apng(&path, &frames, delay)?;
+            Ok((path, bytes))
+        } else {
+            let path = directory.join(format!("Snapshot-{stamp}.png"));
+            let bytes =
+                loop_export::write_snapshot_png(&path, width, height, &render(&self.frames[0]))?;
+            Ok((path, bytes))
+        }
+    }
 }
 
 fn export_directory(cfg: &ArwenRunConfig) -> PathBuf {
@@ -3420,6 +3930,13 @@ struct FlashDaJob {
 }
 
 impl FlashDaJob {
+    fn scan_refs(&self) -> Vec<(u32, &CompactFrame)> {
+        self.scans
+            .iter()
+            .map(|(slot, frame)| (*slot, frame.as_ref()))
+            .collect()
+    }
+
     fn new(
         ring: &FrameRing,
         latest: &CompactFrame,
@@ -3558,11 +4075,7 @@ impl ArwenWorker {
         if self.cancelled() {
             return;
         }
-        let scans: Vec<_> = job
-            .scans
-            .iter()
-            .map(|(slot, frame)| (*slot, frame.as_ref()))
-            .collect();
+        let scans = job.scan_refs();
         let adapter = self.cuda.as_deref().map(CudaFlashDaAdapter);
         // The engine retains one 3D volume. The solver synthesizes ensemble
         // tendencies when no prior WRF trajectory is available.
@@ -3582,6 +4095,7 @@ impl ArwenWorker {
                 output: Box::new(output),
                 base: job.base,
                 standalone,
+                rapid: None,
             });
         }
     }
@@ -3902,6 +4416,171 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dualpol_caches_scan_and_freezing_level_across_replay() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        seed_test_scan(&mut engine);
+        state.show_dualpol_badges = true;
+        let first = engine.ring.get(0).unwrap().clone();
+        engine.refresh_science_overlays(&mut state);
+        assert_eq!(engine.dualpol.active, Some((first.id, 38)));
+        assert_eq!(state.dualpol_report.freezing_level_km_agl, 3.8);
+        state.dualpol_report.elapsed_ms = -1.0;
+        state.active_sharp_analysis = Some(rs_core::SharpSoundingAnalysis {
+            freezing_level_m: 3820.0,
+            ..Default::default()
+        });
+        engine.refresh_science_overlays(&mut state);
+        assert_eq!(state.dualpol_report.elapsed_ms, -1.0);
+        state
+            .active_sharp_analysis
+            .as_mut()
+            .unwrap()
+            .freezing_level_m = 4100.0;
+        engine.refresh_science_overlays(&mut state);
+        assert_eq!(state.dualpol_report.freezing_level_km_agl, 4.1);
+        let mut next = (*first).clone();
+        next.timestamp_utc += chrono::Duration::minutes(5);
+        next.id = rs_core::frame::next_frame_id();
+        state.current_frame_idx = engine.ring.push_chronological(Arc::new(next));
+        state
+            .active_sharp_analysis
+            .as_mut()
+            .unwrap()
+            .freezing_level_m = f32::NAN;
+        engine.refresh_science_overlays(&mut state);
+        assert_eq!(state.dualpol_report.freezing_level_km_agl, 3.8);
+        assert!(state.dualpol_report.elapsed_ms >= 0.0);
+        state.current_frame_idx = 0;
+        engine.refresh_science_overlays(&mut state);
+        assert_eq!(state.dualpol_report.elapsed_ms, -1.0);
+        state.show_dualpol_badges = false;
+        engine.refresh_science_overlays(&mut state);
+        assert!(engine.dualpol.active.is_none());
+        assert_eq!(state.dualpol_report.freezing_level_km_agl, 0.0);
+    }
+
+    fn test_wrf() -> Arc<WrfFullState3D> {
+        let path = std::env::temp_dir().join(format!(
+            "wrfout-test-{}-{}",
+            std::process::id(),
+            rs_core::frame::next_frame_id()
+        ));
+        std::fs::write(
+            &path,
+            wrfout_fixture::fixture(false, true, &["REFL_10CM", "T2", "U10", "V10"]),
+        )
+        .unwrap();
+        let wrf = rs_arwen::read_wrfout_full_state(&path, None).unwrap();
+        std::fs::remove_file(path).unwrap();
+        Arc::new(wrf)
+    }
+
+    #[test]
+    fn tactical_raster_uploads_native_grid_and_tracks_layer_selection() {
+        use TacticalRasterLayer::*;
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        engine.current_wrf_state = Some(test_wrf());
+        state.last_da_increments = Some(rs_arwen::FlashDaIncrements2D {
+            nx: 3,
+            ny: 2,
+            delta_dbz: vec![10.0; 6],
+            delta_w_mps: vec![2.0; 6],
+            spread_dbz: vec![4.0; 6],
+            ..Default::default()
+        });
+        for layer in [
+            FlashDaDeltaDbz,
+            FlashDaDeltaUpdraft,
+            FlashDaSpreadDbz,
+            ProbRefl45,
+            ProbUh75,
+            VortTilting,
+            VortStretching,
+            TornadogenesisIndex,
+        ] {
+            state.active_tactical_layer = Some(layer);
+            engine.ensure_tactical_raster(&ctx, &state);
+            let (id, bounds) = engine.tactical_raster_overlay().unwrap();
+            assert_eq!(
+                engine.tactical_raster_texture.as_ref().unwrap().size(),
+                [3, 2]
+            );
+            assert_eq!(
+                (bounds.mx_min, bounds.my_min),
+                rs_core::lat_lon_to_merc_norm(37.0, -101.0)
+            );
+            state.camera.zoom += 0.1;
+            engine.ensure_tactical_raster(&ctx, &state);
+            let (cached, zoomed) = engine.tactical_raster_overlay().unwrap();
+            assert_eq!(id, cached);
+            assert_eq!(zoomed.world_px, state.camera.world_px());
+        }
+        state.active_tactical_layer = None;
+        engine.ensure_tactical_raster(&ctx, &state);
+        assert!(engine.tactical_raster_overlay().is_none());
+    }
+
+    #[test]
+    fn pane_export_writes_double_resolution_png_and_bounded_apng() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        seed_test_scan(&mut engine);
+        engine.ensure_pane_textures(&ctx, &state, &[(0, (160, 96))]);
+        let snapshot = PaneExport::capture(&engine, &state, false).unwrap();
+        let screen = state.camera.viewport_bounds(160., 96.);
+        let saved = snapshot.camera.viewport_bounds(320., 192.);
+        assert!((saved.world_px / screen.world_px - 2.0).abs() < 1e-12);
+        assert_eq!(
+            saved,
+            ViewportBounds {
+                world_px: saved.world_px,
+                ..screen
+            }
+        );
+        let directory = std::env::temp_dir();
+        let (path, size) = snapshot.save(&directory).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(size, png.len());
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[16..20], &320u32.to_be_bytes());
+        assert_eq!(&png[20..24], &192u32.to_be_bytes());
+        engine
+            .background_tx
+            .send(BackgroundResult::ImageSaved(Ok((path, size))))
+            .unwrap();
+        engine.poll_events(&mut state);
+        assert!(
+            engine
+                .take_toast_events()
+                .iter()
+                .any(|(kind, title, detail)| {
+                    *kind == ToastKind::Success
+                        && title == "Snapshot Saved"
+                        && detail.as_ref().unwrap().contains(".png")
+                })
+        );
+        let first = engine.ring.get(0).unwrap().clone();
+        for i in 1..14 {
+            let mut next = (*first).clone();
+            next.timestamp_utc += chrono::Duration::minutes(5 * i);
+            next.id = rs_core::frame::next_frame_id();
+            engine.ring.push_chronological(Arc::new(next));
+        }
+        let animation = PaneExport::capture(&engine, &state, true).unwrap();
+        assert_eq!(animation.frames[0].0.id, engine.ring.get(2).unwrap().id);
+        let (path, size) = animation.save(&directory).unwrap();
+        let apng = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(size, apng.len());
+        assert!(apng.windows(8).any(|w| w == b"acTL\x00\x00\x00\x0c"));
+    }
+
+    #[test]
     #[ignore = "requires the complete KTLX Moore Level II disk cache"]
     fn cached_startup_showcase_budget() {
         let started = Instant::now();
@@ -4033,6 +4712,80 @@ mod tests {
     }
 
     #[test]
+    fn rapid_cycles_keep_history_blend_stations_and_reject_replayed_scans() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        let wrf = test_wrf();
+        let base = wrf.timestamp_utc;
+        engine.current_wrf_state = Some(wrf);
+        state.arwen_config.flash_da.nowcast_lead_minutes = 10;
+        engine.surface_obs.push(SurfaceStationOb {
+            station_id: "TEST".into(),
+            lat: 36.5,
+            lon: -100.,
+            elev_m: 400.,
+            temp_f: Some(72.),
+            dewpoint_f: Some(55.),
+            mslp_hpa: None,
+            u10_mps: None,
+            v10_mps: None,
+            timestamp_utc: base,
+        });
+        for cycle in 1..=2 {
+            let time = base + chrono::Duration::minutes(5 * (cycle - 1) as i64);
+            engine
+                .obs_ring
+                .push_chronological(Arc::new(flash_observation(time)));
+            engine.execute_command(UiCommand::TriggerRapidDaCycle, &mut state, &ctx);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while engine.rapid_pending {
+                assert!(Instant::now() < deadline);
+                engine.poll_events(&mut state);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(state.rapid_cycle_metrics.completed_cycles, cycle);
+            assert_eq!(state.rapid_cycle_metrics.last_cycle_utc, Some(time));
+            assert_eq!(state.rapid_cycle_metrics.surface_stations_blended, 1);
+            assert!(state.da_hud_open && state.last_da_increments.is_some());
+            assert!(
+                engine
+                    .take_toast_events()
+                    .iter()
+                    .any(|(kind, title, _)| *kind == ToastKind::Success
+                        && title == "Rapid FlashDA Complete")
+            );
+            assert_eq!(engine.sim_ring.len(), 2);
+            engine.execute_command(UiCommand::TriggerRapidDaCycle, &mut state, &ctx);
+            assert!(!engine.rapid_pending);
+        }
+        assert_eq!(state.rapid_cycle_metrics.bg_dbz_rms_history.len(), 2);
+    }
+
+    fn flash_observation(base: DateTime<Utc>) -> CompactFrame {
+        CompactFrame {
+            id: rs_core::frame::next_frame_id(),
+            site_id: DEFAULT_SITE_ID.into(),
+            site_lat: 36.5,
+            site_lon: -100.0,
+            site_elev_m: 400.0,
+            timestamp_utc: base,
+            source_label: "NEXRAD".into(),
+            vcp: Some(12),
+            sweeps: vec![rs_core::CompactSweep::from_f32_grid(
+                Product::Reflectivity,
+                0.5,
+                0.0,
+                0.0,
+                1000.0,
+                &[0.0, 90.0, 180.0, 270.0],
+                &[35.0; 4 * 120],
+                None,
+            )],
+        }
+    }
+
+    #[test]
     fn flash_cycle_uses_cached_wrf_and_replaces_preview_leads() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
@@ -4068,26 +4821,7 @@ mod tests {
             std::fs::write(dir.join("events.jsonl"), b"test").unwrap();
         }
         assert!(!dir.exists());
-        let mut latest = CompactFrame {
-            id: rs_core::frame::next_frame_id(),
-            site_id: DEFAULT_SITE_ID.into(),
-            site_lat: 36.5,
-            site_lon: -100.0,
-            site_elev_m: 400.0,
-            timestamp_utc: base,
-            source_label: "NEXRAD".into(),
-            vcp: Some(12),
-            sweeps: vec![rs_core::CompactSweep::from_f32_grid(
-                Product::Reflectivity,
-                0.5,
-                0.0,
-                0.0,
-                1000.0,
-                &[0.0, 90.0, 180.0, 270.0],
-                &[35.0; 4 * 120],
-                None,
-            )],
-        };
+        let mut latest = flash_observation(base);
         for lag in [20, 10, 5, 0] {
             latest.id = rs_core::frame::next_frame_id();
             latest.timestamp_utc = base - chrono::Duration::minutes(lag);

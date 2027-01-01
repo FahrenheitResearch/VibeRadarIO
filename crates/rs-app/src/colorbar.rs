@@ -3,6 +3,7 @@
 use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, Shadow};
 use egui::{Align2, Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use rs_arwen::TacticalRasterLayer;
 use rs_core::{MesoField, Product, colorbar_range_with_palette, display_ramp_256_with_palette};
 
 use crate::theme::{ACCENT_CYAN, TEXT_PRIMARY, TEXT_SECONDARY};
@@ -156,9 +157,25 @@ fn meso_ramp(field: MesoField) -> [[u8; 4]; 256] {
     })
 }
 
+fn tactical_ticks(layer: TacticalRasterLayer) -> &'static [TickSpec] {
+    use TacticalRasterLayer::*;
+    match layer {
+        FlashDaDeltaDbz => ticks!(-25, -10, 0, 10, 25),
+        FlashDaDeltaUpdraft => ticks!(-8, -4, 0, 4, 8),
+        FlashDaSpreadDbz => ticks!(0, 4, 9, 14, 20),
+        // Keep every probability band boundary marked, even on narrow strips.
+        ProbRefl45 => ticks!(0, 5, 15, 30, 45, 60, 75, 90, 100),
+        ProbUh75 => ticks!(0, 2, 5, 10, 15, 30, 45, 60, 100),
+        VortTilting => ticks!(0, 3, 8, 14, 20),
+        VortStretching => ticks!(0, 4, 10, 17, 25),
+        TornadogenesisIndex => ticks!(0, 1, 2, 3.5, 5),
+    }
+}
+
 enum Strip {
     Radar(Product, bool),
     Meso(MesoField),
+    Tactical(TacticalRasterLayer),
 }
 
 fn paint_glass(painter: &Painter, rect: Rect) {
@@ -248,15 +265,31 @@ pub fn draw_colorbar_strip(
     draw_strip(ui, Strip::Radar(product, arwen_palette), width, height);
 }
 
+/// Paint a floating tactical legend without moving the layout cursor.
+/// Allow at least 110 by 26 points to separate the 0% and 2% marks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn draw_tactical_layer_colorbar(ui: &mut egui::Ui, rect: Rect, layer: TacticalRasterLayer) {
+    if rect.width() < 110.0 || rect.height() < 26.0 {
+        return;
+    }
+    let response = ui.interact(rect, ui.next_auto_id(), Sense::hover());
+    ui.skip_ahead_auto_ids(1);
+    paint_strip(ui, Strip::Tactical(layer), rect, response);
+}
+
 fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     let w = width.max(140.0);
     let h = height.max(28.0);
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    paint_strip(ui, strip, rect, response);
+}
 
+fn paint_strip(ui: &egui::Ui, strip: Strip, rect: Rect, response: egui::Response) {
     if !ui.is_rect_visible(rect) {
         return;
     }
 
+    let h = rect.height();
     let (code, name, unit, (lo, hi), ticks) = match strip {
         Strip::Radar(product, arwen) => (
             product.short_code(),
@@ -275,6 +308,17 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
                 meso_ticks(field),
             )
         }
+        Strip::Tactical(layer) => (
+            layer.code(),
+            layer.label(),
+            if layer.unit().is_empty() {
+                "index"
+            } else {
+                layer.unit()
+            },
+            layer.range(),
+            tactical_ticks(layer),
+        ),
     };
     let painter = ui.painter();
 
@@ -282,7 +326,7 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     let inner = rect.shrink2(vec2(7.0, 0.0));
 
     // Stack the unit under the code to keep both ramp ends readable in small panes.
-    let meso = matches!(strip, Strip::Meso(_));
+    let model = matches!(strip, Strip::Meso(_) | Strip::Tactical(_));
     let code_size = if h < 32.0 { 9.0 } else { 10.5 };
     let badge = painter.layout_no_wrap(code.into(), FontId::monospace(code_size), ACCENT_CYAN);
     let units = (!unit.is_empty())
@@ -316,6 +360,10 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     let ramp = match strip {
         Strip::Radar(product, arwen) => display_ramp_256_with_palette(product, arwen),
         Strip::Meso(field) => meso_ramp(field),
+        Strip::Tactical(layer) => std::array::from_fn(|i| {
+            let value = lo + (hi - lo) * (i as f32 / 255.0);
+            rs_arwen::sample_tactical_layer_rgba(layer, value, 1.0)
+        }),
     };
     paint_ramp(painter, bar_rect, &ramp, false);
 
@@ -338,8 +386,11 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             let mut left = (x - width * 0.5)
                 .min(bar_rect.right() - width)
                 .max(bar_rect.left());
-            // Keep the 90% label under its mark while leaving room for 100%.
-            if meso && i + 2 == ticks.len() && last_left - 3.0 >= x {
+            // Let closely spaced probability labels shift while still covering their marks.
+            if matches!(strip, Strip::Tactical(_)) && unit == "%" && x >= next_left {
+                left = left.max(next_left);
+            }
+            if model && i + 2 == ticks.len() && last_left - 3.0 >= x {
                 left = left.min(last_left - 3.0 - width);
             }
             if left < next_left || (i + 1 < ticks.len() && left + width + 3.0 > last_left) {
@@ -355,7 +406,8 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
         let format_value = |value: f32| match strip {
             Strip::Radar(product, _) => format_product_value(product, value),
             Strip::Meso(field) if field.unit().is_empty() => format!("{value:.2}"),
-            Strip::Meso(_) => format!("{value:.1} {unit}"),
+            Strip::Tactical(layer) if layer.unit().is_empty() => format!("{value:.2}"),
+            Strip::Meso(_) | Strip::Tactical(_) => format!("{value:.1} {unit}"),
         };
         if bar_rect.contains(hover_pos) {
             let t = ((hover_pos.x - bar_rect.left()) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -472,6 +524,164 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
 #[cfg(test)]
 mod tests {
     use super::*;
+    use TacticalRasterLayer::*;
+
+    const TACTICAL_LAYERS: [TacticalRasterLayer; 8] = [
+        FlashDaDeltaDbz,
+        FlashDaDeltaUpdraft,
+        FlashDaSpreadDbz,
+        ProbRefl45,
+        ProbUh75,
+        VortTilting,
+        VortStretching,
+        TornadogenesisIndex,
+    ];
+
+    fn ramp_mesh(out: &egui::FullOutput) -> &Mesh {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.as_ref()),
+                _ => None,
+            })
+            .expect("continuous ramp")
+    }
+
+    #[test]
+    fn tactical_ticks_span_each_layer_in_native_units() {
+        for layer in TACTICAL_LAYERS {
+            let ticks = tactical_ticks(layer);
+            let (lo, hi) = layer.range();
+            assert!(!layer.label().trim().is_empty());
+            assert!(!layer.code().trim().is_empty());
+            assert_eq!(ticks.first().unwrap().value, lo);
+            assert_eq!(ticks.last().unwrap().value, hi);
+            assert!(ticks.windows(2).all(|w| w[0].value < w[1].value));
+            assert!(ticks.iter().any(|t| t.value == 0.0));
+            for tick in ticks {
+                assert_eq!(tick.label.parse::<f32>(), Ok(tick.value), "{layer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tactical_strips_keep_exact_marks_and_legible_labels() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        for layer in TACTICAL_LAYERS {
+            for (width, height) in [(110.0, 26.0), (140.0, 28.0), (290.0, 34.0), (680.0, 34.0)] {
+                let rect = Rect::from_min_size(pos2(37.0, 56.0), vec2(width, height));
+                let out = ctx.run_ui(Default::default(), |ui| {
+                    let cursor = ui.cursor();
+                    draw_tactical_layer_colorbar(ui, rect, layer);
+                    assert_eq!(ui.cursor(), cursor);
+                });
+                let bar = ramp_mesh(&out).calc_bounds();
+                assert!(rect.contains_rect(bar));
+                let mut labels = Vec::new();
+                let mut bounds = vec![bar];
+                let mut marks = Vec::new();
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == TEXT_PRIMARY =>
+                        {
+                            marks.push(points[0].x);
+                        }
+                        egui::Shape::Text(text) => {
+                            let r = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(rect.contains_rect(r), "{layer:?} {r:?}");
+                            assert!(bounds.iter().all(|&b| !r.intersects(b)), "{layer:?}");
+                            bounds.push(r);
+                            assert!(!text.galley.text().trim().is_empty());
+                            labels.push(text.galley.text());
+                        }
+                        _ => {}
+                    }
+                }
+                let unit = if layer == TornadogenesisIndex {
+                    "index"
+                } else {
+                    layer.unit()
+                };
+                assert!(labels.contains(&layer.code()) && labels.contains(&unit));
+                let ticks = tactical_ticks(layer);
+                let (lo, hi) = layer.range();
+                assert_eq!(marks.len(), ticks.len());
+                assert!(
+                    marks.windows(2).all(|w| w[0] < w[1]),
+                    "{layer:?} at {width}: {marks:?}"
+                );
+                for (tick, x) in ticks.iter().zip(marks) {
+                    let expected = egui::remap(tick.value, lo..=hi, bar.x_range());
+                    assert!((x - expected).abs() <= 0.51, "{layer:?} at {width}");
+                    if width == 680.0 || [lo, 0.0, hi].contains(&tick.value) {
+                        assert!(
+                            labels.contains(&tick.label),
+                            "{layer:?} at {width}: {labels:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tactical_ramps_preserve_alpha_and_report_hover_values() {
+        for layer in TACTICAL_LAYERS {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|style| {
+                style.interaction.tooltip_delay = 0.0;
+                style.interaction.show_tooltips_only_when_still = false;
+            });
+            let rect = Rect::from_min_size(pos2(50.0, 80.0), vec2(290.0, 34.0));
+            let frame = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        draw_tactical_layer_colorbar(ui, rect, layer);
+                    },
+                )
+            };
+            let out = frame(vec![]);
+            let mesh = ramp_mesh(&out);
+            assert!(mesh.is_valid());
+            assert_eq!(mesh.vertices.len(), 512);
+            let (lo, hi) = layer.range();
+            for (i, edge) in mesh.vertices.chunks_exact(2).enumerate() {
+                let value = lo + (hi - lo) * (i as f32 / 255.0);
+                let [r, g, b, a] = rs_arwen::sample_tactical_layer_rgba(layer, value, 1.0);
+                let expected = Color32::from_rgba_unmultiplied(r, g, b, a);
+                assert!(
+                    edge.iter().all(|v| v.color == expected),
+                    "{layer:?} at {value}"
+                );
+            }
+            let bar = mesh.calc_bounds();
+            let pos = pos2(bar.left() + bar.width() * 0.2, bar.center().y);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let hovered = frame(vec![]);
+            let value = match layer {
+                FlashDaDeltaDbz => "-15.0 dBZ",
+                FlashDaDeltaUpdraft => "-4.8 m/s",
+                FlashDaSpreadDbz => "4.0 dBZ",
+                ProbRefl45 | ProbUh75 => "20.0 %",
+                VortTilting => "4.0 10⁻⁵ s⁻²",
+                VortStretching => "5.0 10⁻⁵ s⁻²",
+                TornadogenesisIndex => "1.00",
+            };
+            let tip = format!("{} ({})  {value}", layer.label(), layer.code());
+            assert!(
+                hovered.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == tip)
+                }),
+                "{tip}"
+            );
+        }
+    }
 
     #[test]
     fn slim_ramps_preserve_all_palette_samples_and_scale_direction() {
@@ -487,14 +697,7 @@ mod tests {
                     draw_colorbar_strip(ui, product, true, 240.0, height);
                 }
             });
-            let mesh = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Mesh(mesh) => Some(mesh),
-                    _ => None,
-                })
-                .expect("continuous ramp");
+            let mesh = ramp_mesh(&out);
             assert!(mesh.is_valid());
             let bounds = mesh.calc_bounds();
             assert_eq!(bounds.width().min(bounds.height()), thickness);

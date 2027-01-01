@@ -7,6 +7,7 @@ use egui::{
     Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea,
     Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
+use rs_arwen::TacticalRasterLayer;
 use rs_core::{BackendTelemetry, CompactFrame, Product, RenderMode};
 use rs_ingest::find_site;
 use rs_map::{AlertKind, BasemapStyle, WeatherAlert};
@@ -14,13 +15,13 @@ use rs_map::{AlertKind, BasemapStyle, WeatherAlert};
 use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
 use crate::theme::*;
 use crate::ui_kit::{
-    glass_frame, paint_glass_panel, paint_pulse_dot, pill_button, section_eyebrow,
-    segmented_control, telemetry_chip,
+    badge_pill, glass_frame, paint_glass_panel, paint_pulse_dot, paint_sparkline, pill_button,
+    section_eyebrow, segmented_control, telemetry_chip,
 };
 
 /// Live engine snapshot. The host can also publish shared snapshots in egui temp data:
-/// "hud_alerts" (Arc<Vec<WeatherAlert>>) and "hud_frame_times" (Arc<Vec<DateTime<Utc>>>).
-/// Neither list needs to be cloned into the UI on every paint.
+/// "hud_alerts" (Arc<Vec<WeatherAlert>>), "hud_frame_times" (Arc<Vec<DateTime<Utc>>>)
+/// and "render_latency_history_ms" (Arc<Vec<f32>>).
 pub struct ChromeContext<'a> {
     pub frame: Option<&'a CompactFrame>,
     pub frame_count: usize,
@@ -121,12 +122,16 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
         open_search(state);
     }
 
-    for mode in [
-        DataFeedMode::Live,
-        DataFeedMode::Archive,
-        DataFeedMode::ArwenSim,
+    for (mode, hint) in [
+        (DataFeedMode::Live, "Fetch the latest radar scan"),
+        (DataFeedMode::Archive, "Browse archived radar scans"),
+        (
+            DataFeedMode::ArwenSim,
+            "Open ArWen Studio (A) or FlashDA Nowcast (F)",
+        ),
     ] {
-        let button = pill_button(ui, mode.label(), state.feed_mode == mode, accent);
+        let button =
+            pill_button(ui, mode.label(), state.feed_mode == mode, accent).on_hover_text(hint);
         if button.clicked() {
             match mode {
                 DataFeedMode::Live => commands.push(UiCommand::FetchLiveNow),
@@ -137,10 +142,13 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
         }
     }
 
-    let (search, response) = ui.allocate_exact_size(
-        vec2(if compact { 100.0 } else { 134.0 }, 26.0),
-        Sense::click(),
-    );
+    // Stack the shortcut like the site readout to leave room for both dock badges.
+    let size = if compact {
+        vec2(64.0, 32.0)
+    } else {
+        vec2(134.0, 26.0)
+    };
+    let (search, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Search"));
     let p = ui.painter();
     p.rect(
@@ -150,23 +158,43 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
         Stroke::new(1.0, if response.hovered() { SKY } else { GLASS_RIM }),
         StrokeKind::Inside,
     );
+    let (label, align, key) = if compact {
+        (
+            search.center() - vec2(0.0, 6.0),
+            Align2::CENTER_CENTER,
+            search.center() + vec2(0.0, 7.0),
+        )
+    } else {
+        let key = search.right_center() - vec2(24.0, 0.0);
+        p.rect_filled(
+            Rect::from_center_size(key, vec2(40.0, 17.0)),
+            7.0,
+            BG_ELEVATED,
+        );
+        (
+            search.left_center() + vec2(9.0, 0.0),
+            Align2::LEFT_CENTER,
+            key,
+        )
+    };
     p.text(
-        search.left_center() + vec2(9.0, 0.0),
-        Align2::LEFT_CENTER,
+        label,
+        align,
         "Search...",
         FontId::proportional(11.5),
         TEXT_MUTED,
     );
-    let key = Rect::from_center_size(search.right_center() - vec2(24.0, 0.0), vec2(40.0, 17.0));
-    p.rect_filled(key, 7.0, BG_ELEVATED);
     p.text(
-        key.center(),
+        key,
         Align2::CENTER_CENTER,
         "Ctrl+K",
         FontId::monospace(10.0),
         TEXT_SECONDARY,
     );
-    if response.on_hover_text("Open command palette").clicked() {
+    if response
+        .on_hover_text("Open command palette (Ctrl+K)")
+        .clicked()
+    {
         open_search(state);
     }
 }
@@ -184,7 +212,7 @@ fn tool_dock(
         state.toggle_meso(cctx.meso_ready);
     }
     if pill_button(ui, "SHARPpy", state.sharppyrs_open, ACCENT_EMERALD)
-        .on_hover_text("Sounding analysis")
+        .on_hover_text("Open SHARPpy sounding analysis (S)")
         .clicked()
     {
         commands.push(UiCommand::OpenSharpPyRs);
@@ -195,10 +223,20 @@ fn tool_dock(
         cctx.arwen_running || state.arwen_modal_open,
         ACCENT_AMBER,
     )
-    .on_hover_text("ArWen Studio (A)")
+    .on_hover_text("Open ArWen Studio (A) or FlashDA Nowcast (F)")
     .clicked()
     {
         state.arwen_modal_open = true;
+    }
+    // The engine publishes increments on completion, even with the inspector closed.
+    if (state.da_hud_open
+        || state.rapid_cycle_metrics.completed_cycles > 0
+        || state.last_da_increments.is_some())
+        && pill_button(ui, "DA", true, ACCENT_EMERALD)
+            .on_hover_text("Toggle FlashDA telemetry (D)")
+            .clicked()
+    {
+        state.da_hud_open = !state.da_hud_open;
     }
     if pill_button(ui, "Compare", state.comparing(), SKY)
         .on_hover_text("Compare observed and simulated radar (C)")
@@ -213,7 +251,7 @@ fn tool_dock(
         commands.push(UiCommand::RefreshBarnesSurface);
     }
     if pill_button(ui, "3D", state.view_mode != ViewMode::Map2D, SKY)
-        .on_hover_text("Toggle volume view (3)")
+        .on_hover_text("Toggle volume view · Cycle 2D, split and 3D (3)")
         .clicked()
     {
         state.view_mode = if state.view_mode == ViewMode::Map2D {
@@ -236,7 +274,7 @@ fn tool_dock(
         }
     }
     let mut toggle = pill_button(ui, "Inspector", state.show_right_drawer, SKY)
-        .on_hover_text("Layers, telemetry and warnings (Tab)")
+        .on_hover_text("Toggle Inspector (Tab)\nCursor probe (I)\nStorm cones and boundaries (T)")
         .clicked();
     if cctx.alert_count > 0 {
         let (rect, badge) = ui.allocate_exact_size(vec2(30.0, 20.0), Sense::click());
@@ -265,10 +303,10 @@ fn tool_dock(
 fn island_row(ui: &mut Ui, compact: bool, contents: impl FnOnce(&mut Ui)) {
     // Reset the content limit when the previous frame used a shorter set of labels.
     ui.set_max_width(640.0);
-    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
+    ui.spacing_mut().item_spacing.x = if compact { 3.0 } else { 6.0 };
     ui.spacing_mut().interact_size.y = 32.0;
     glass_frame(11.0, true)
-        .inner_margin(Margin::symmetric(7, 5))
+        .inner_margin(Margin::symmetric(if compact { 5 } else { 7 }, 5))
         .show(ui, |ui| {
             ui.horizontal(contents);
         });
@@ -291,11 +329,15 @@ pub fn draw_top_bar(
                 command_island(ui, state, commands, compact)
             })
         });
-    Area::new(Id::new("hud_top_right"))
+    let right = Area::new(Id::new("hud_top_right"))
         .anchor(Align2::RIGHT_TOP, vec2(-14.0, 12.0))
         .show(ctx, |ui| {
             island_row(ui, compact, |ui| tool_dock(ui, state, cctx, commands))
         });
+    // Optional badges and compact spacing can change the previous pass's anchor.
+    if (right.response.rect.right() - (ctx.content_rect().right() - 14.0)).abs() > 1.0 {
+        ctx.request_discard("Align radar tools");
+    }
     Area::new(Id::new("hud_product_rail"))
         .anchor(Align2::LEFT_CENTER, vec2(14.0, 0.0))
         .show(ctx, |ui| product_rail(ui, state, cctx.frame));
@@ -517,6 +559,48 @@ fn seek(state: &mut UiState, idx: usize, commands: &mut Vec<UiCommand>) {
     commands.push(UiCommand::JumpToFrame(idx));
 }
 
+#[derive(Clone, Copy)]
+enum TimelineSource {
+    Observed,
+    Forecast,
+    Nowcast,
+}
+
+impl TimelineSource {
+    fn for_frame(state: &UiState, frame: Option<&CompactFrame>) -> Self {
+        // Forecasts can replace FlashDA leads one at a time. Compare also
+        // follows the simulation clock whenever a simulation is available.
+        if let Some(frame) = frame {
+            if frame.source_label.starts_with("ArWen Nowcast")
+                || frame.source_label.starts_with("FlashDA")
+            {
+                return Self::Nowcast;
+            }
+            if frame.is_arwen_model() {
+                return Self::Forecast;
+            }
+            if state.comparing() {
+                return Self::Observed;
+            }
+        }
+        if state.feed_mode != DataFeedMode::ArwenSim {
+            Self::Observed
+        } else if state.arwen_config.launch_mode == rs_core::ArwenLaunchMode::FlashDaNowcast {
+            Self::Nowcast
+        } else {
+            Self::Forecast
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        match self {
+            Self::Observed => SKY,
+            Self::Forecast => ACCENT_AMBER,
+            Self::Nowcast => ACCENT_EMERALD,
+        }
+    }
+}
+
 fn preview_time(
     ui: &Ui,
     cctx: &ChromeContext<'_>,
@@ -536,6 +620,71 @@ fn preview_time(
     times.get(hovered).copied()
 }
 
+fn paint_frame_preview(
+    ui: &Ui,
+    cctx: &ChromeContext<'_>,
+    current: usize,
+    hovered: usize,
+    anchor: egui::Pos2,
+    accent: Color32,
+) {
+    let time = preview_time(ui, cctx, current, hovered);
+    let offset = if let (Some(time), Some(frame)) = (time, cctx.frame) {
+        let delta = (time - frame.timestamp_utc).num_seconds();
+        let sign = if delta < 0 { '-' } else { '+' };
+        let seconds = delta.unsigned_abs();
+        format!(
+            "{sign}{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        let delta = hovered as i64 - current as i64;
+        let unit = if delta.abs() == 1 { "frame" } else { "frames" };
+        format!("{delta:+} {unit}")
+    };
+    // A paint-only layer follows the pointer immediately, even while dragging.
+    let p = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ui.id().with("frame_preview"),
+    ));
+    let mut labels = vec![p.layout_no_wrap(
+        format!("Frame {} / {}", hovered + 1, cctx.frame_count),
+        FontId::proportional(12.0),
+        TEXT_PRIMARY,
+    )];
+    if let Some(time) = time {
+        labels.push(p.layout_no_wrap(
+            time.format("%H:%M:%SZ").to_string(),
+            FontId::monospace(11.5),
+            TEXT_SECONDARY,
+        ));
+    }
+    labels.push(p.layout_no_wrap(offset, FontId::monospace(11.5), accent));
+    let width = labels.iter().map(|g| g.size().x + 12.0).sum::<f32>() + 12.0;
+    let size = vec2(width, 30.0);
+    let bounds = ui.ctx().content_rect().shrink(6.0);
+    let mut center = anchor - vec2(0.0, size.y * 0.5);
+    if bounds.width() >= width {
+        center.x = bounds.shrink(width * 0.5).x_range().clamp(center.x);
+    }
+    let pill = Rect::from_center_size(center, size);
+    paint_glass_panel(&p, pill, 15.0, true);
+    p.rect_stroke(
+        pill,
+        15.0,
+        Stroke::new(1.0, accent.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    let mut x = pill.left() + 12.0;
+    for label in labels {
+        let size = label.size();
+        p.galley(pos2(x, pill.center().y - size.y * 0.5), label, TEXT_PRIMARY);
+        x += size.x + 12.0;
+    }
+}
+
 fn scrubber(
     ui: &mut Ui,
     state: &mut UiState,
@@ -553,6 +702,7 @@ fn scrubber(
         ui.allocate_exact_size(vec2(ui.available_width().max(20.0), 30.0), sense);
     response.widget_info(|| WidgetInfo::slider(last > 0, current as f64, "Radar frame"));
     let track = rect.shrink2(vec2(7.0, 12.0));
+    let accent = TimelineSource::for_frame(state, cctx.frame).accent();
     let y = track.center().y;
     let x_at = |i: usize| egui::lerp(track.x_range(), i as f32 / last.max(1) as f32);
     if cctx.frame_count > 0
@@ -575,20 +725,15 @@ fn scrubber(
                 seek(state, idx, commands);
             }
         }
-        ui.painter().vline(
-            x_at(idx),
-            y - 9.0..=y + 9.0,
-            Stroke::new(1.0, TEXT_SECONDARY),
-        );
-        egui::Tooltip::for_widget(&response)
-            .at_pointer()
-            .gap(12.0)
-            .show(|ui| {
-                let label = preview_time(ui, cctx, current, idx)
-                    .map(|time| time.format("%H:%M:%SZ").to_string())
-                    .unwrap_or_else(|| "Time unavailable".to_owned());
-                telemetry_chip(ui, &format!("Frame {}", idx + 1), &label, SKY);
-            });
+        let x = track.x_range().clamp(pos.x);
+        ui.painter()
+            .vline(x, y - 10.0..=y + 10.0, Stroke::new(1.0, accent));
+        let gap = if state.loading_progress.is_some() {
+            44.0
+        } else {
+            16.0
+        };
+        paint_frame_preview(ui, cctx, current, idx, pos2(x, rect.top() - gap), accent);
     }
     let p = ui.painter();
     p.rect(
@@ -606,7 +751,7 @@ fn scrubber(
         p.hline(
             track.left()..=x,
             y,
-            Stroke::new(width, SKY.gamma_multiply(alpha)),
+            Stroke::new(width, accent.gamma_multiply(alpha)),
         );
     }
     // Retain one notch per scan until they would merge into a solid band.
@@ -624,16 +769,22 @@ fn scrubber(
         );
     }
     let thumb = pos2(x, y);
-    p.circle_filled(thumb, 9.0, SKY.gamma_multiply(0.17));
-    p.circle_filled(thumb, if response.dragged() { 7.0 } else { 5.5 }, SKY);
+    p.circle_filled(thumb, 9.0, accent.gamma_multiply(0.17));
+    p.circle_filled(thumb, if response.dragged() { 7.0 } else { 5.5 }, accent);
     p.circle_filled(thumb, 3.5, TEXT_PRIMARY);
 }
 
 fn compact_gpu_name(raw: &str) -> &str {
     let name = raw.trim();
-    name.strip_prefix("NVIDIA GeForce ")
+    let name = name
+        .strip_prefix("NVIDIA GeForce ")
         .or_else(|| name.strip_prefix("NVIDIA "))
-        .unwrap_or(name)
+        .unwrap_or(name);
+    if name.is_empty() || name.len() > 15 {
+        "CUDA"
+    } else {
+        name
+    }
 }
 
 fn transport_readouts(
@@ -652,15 +803,9 @@ fn transport_readouts(
     // A right-to-left allocation leaves exactly the residual space for the track.
     if !stacked && ui.available_width() > 460.0 {
         if gpu {
-            let name = compact_gpu_name(&t.cuda_device_name);
-            let name = if name.is_empty() || name.len() > 15 {
-                "CUDA"
-            } else {
-                name
-            };
             telemetry_chip(
                 ui,
-                name,
+                compact_gpu_name(&t.cuda_device_name),
                 &format!("{:.1}ms", t.last_render_us / 1000.0),
                 ACCENT_EMERALD,
             );
@@ -691,7 +836,26 @@ fn transport_readouts(
             .find(|v| *v > fps)
             .unwrap_or(FPS_PRESETS[0]);
     }
-    telemetry_chip(ui, "", &count, SKY);
+    if stacked && state.comparing() {
+        // A toast can leave only 260 points for the second row.
+        ui.label(
+            RichText::new(&count)
+                .font(FontId::monospace(11.0))
+                .color(SKY),
+        );
+    } else {
+        telemetry_chip(ui, "", &count, SKY);
+    }
+    if state.comparing() {
+        let source = TimelineSource::for_frame(state, cctx.frame);
+        let label = match source {
+            TimelineSource::Observed => "OBS",
+            TimelineSource::Forecast | TimelineSource::Nowcast => "SIM",
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(37.0, 18.0), Sense::hover());
+        badge_pill(ui.painter(), rect.left_center(), label, source.accent());
+        response.on_hover_text("Source of the timeline's UTC clock");
+    }
     let utc = cctx.frame.map_or_else(
         || "--:--:--Z".into(),
         |f| f.timestamp_utc.format("%H:%M:%SZ").to_string(),
@@ -882,18 +1046,12 @@ fn display_settings(
 ) {
     section_eyebrow(ui, "Display & layout");
     let mut layout = (!state.comparing()).then_some(state.layout);
-    if segmented_control(
-        ui,
-        "layout",
-        &[
-            (Some(PaneLayout::Single), "1-Pane"),
-            (Some(PaneLayout::Dual), "Dual"),
-            (Some(PaneLayout::Quad), "Quad"),
-            (None, "Compare"),
-        ],
-        &mut layout,
-        SKY,
-    ) {
+    let layouts: Vec<_> = PaneLayout::ALL
+        .iter()
+        .map(|&pane| (Some(pane), pane.label()))
+        .chain([(None, "Compare")])
+        .collect();
+    if segmented_control(ui, "layout", &layouts, &mut layout, SKY) {
         if let Some(layout) = layout {
             state.set_layout(layout);
         } else {
@@ -969,6 +1127,10 @@ fn overlay_settings(ui: &mut Ui, state: &mut UiState) {
             ("mPING", &mut overlays.show_mping),
         ),
         (
+            ("Dual-Pol ZDR/TDS", &mut state.show_dualpol_badges),
+            ("DA Telemetry (D)", &mut state.da_hud_open),
+        ),
+        (
             ("Cities & Roads", &mut overlays.show_cities),
             ("Range Rings", &mut overlays.show_range_rings),
         ),
@@ -978,32 +1140,131 @@ fn overlay_settings(ui: &mut Ui, state: &mut UiState) {
             toggle(&mut columns[1], right, b);
         });
     }
+
+    section_eyebrow(ui, "Tactical raster");
+    segmented_control(
+        ui,
+        "tactical_raster",
+        &[
+            (None, "Off"),
+            (Some(TacticalRasterLayer::FlashDaDeltaDbz), "ΔdBZ"),
+            (Some(TacticalRasterLayer::ProbRefl45), "P(45)"),
+            (Some(TacticalRasterLayer::ProbUh75), "P(UH75)"),
+            (Some(TacticalRasterLayer::TornadogenesisIndex), "TPI"),
+        ],
+        &mut state.active_tactical_layer,
+        SKY,
+    );
+}
+
+fn export_controls(ui: &mut Ui, commands: &mut Vec<UiCommand>) {
+    section_eyebrow(ui, "Export & capture");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding = vec2(5.0, 4.0);
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = GLASS_PILL;
+        for (label, command) in [
+            ("Snapshot PNG (Ctrl+P)", UiCommand::ExportSnapshotPng),
+            ("5m APNG Loop", UiCommand::ExportNowcastLoopApng),
+            ("Run DA Cycle", UiCommand::TriggerRapidDaCycle),
+        ] {
+            let pill = egui::Button::new(RichText::new(label).size(11.0)).corner_radius(12.0);
+            if ui.add(pill).clicked() {
+                commands.push(command);
+            }
+        }
+    });
+}
+
+fn median_latency(samples: &[f32]) -> Option<f32> {
+    // Keep the shared samples in chronological order for the plot.
+    let mut sorted: Vec<_> = samples
+        .iter()
+        .copied()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mid = sorted.len() / 2;
+    Some(sorted[mid].midpoint(sorted[(sorted.len() - 1) / 2]))
+}
+
+fn render_latency(ui: &mut Ui, state: &mut UiState, t: &BackendTelemetry) {
+    let history: Option<Arc<Vec<f32>>> = ui
+        .ctx()
+        .data(|d| d.get_temp(Id::new("render_latency_history_ms")));
+    let samples = history.as_deref().map_or(&[][..], Vec::as_slice);
+    let median = median_latency(samples);
+    let latest = samples
+        .iter()
+        .rev()
+        .copied()
+        .find(|ms| ms.is_finite() && *ms >= 0.0)
+        .unwrap_or((t.last_render_us / 1000.0) as f32);
+    let accent = match median.unwrap_or(latest) {
+        ms if ms < 4.0 => ACCENT_EMERALD,
+        ms if ms <= 16.0 => ACCENT_AMBER,
+        _ => ACCENT_CRIMSON,
+    };
+    let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
+    let backend = if gpu {
+        format!("{} PTX", compact_gpu_name(&t.cuda_device_name))
+    } else {
+        "CPU Rayon".to_owned()
+    };
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 26.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            if t.cuda_available
+                && pill_button(ui, if gpu { "Use CPU" } else { "Use GPU" }, false, SKY)
+                    .on_hover_text(format!("Switch renderer (G)\n{}", t.cuda_device_name))
+                    .clicked()
+            {
+                state.toggle_renderer();
+            }
+            let (label, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            clipped_line(
+                ui,
+                label,
+                &format!("{backend} · {latest:.2} ms"),
+                FontId::monospace(12.0),
+                accent,
+            );
+        },
+    );
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        7.0,
+        BG_CANVAS,
+        Stroke::new(1.0, GLASS_RIM),
+        StrokeKind::Inside,
+    );
+    if let Some(ms) = median {
+        paint_sparkline(p, rect, samples, accent, 62);
+        response.on_hover_text(format!(
+            "Median render time · {ms:.2} ms\n{} samples",
+            samples.len()
+        ));
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Waiting for render history",
+            FontId::proportional(11.5),
+            TEXT_MUTED,
+        );
+    }
 }
 
 fn engine_telemetry(ui: &mut Ui, state: &mut UiState, cctx: &ChromeContext<'_>) {
     section_eyebrow(ui, "Engine telemetry");
     let t = cctx.telemetry;
-    let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
-    ui.horizontal(|ui| {
-        let backend = if gpu { "CUDA PTX" } else { "CPU" };
-        if ui
-            .add_enabled_ui(t.cuda_available, |ui| {
-                pill_button(ui, backend, gpu, ACCENT_EMERALD)
-            })
-            .inner
-            .on_hover_text("Switch renderer (G)")
-            .on_disabled_hover_text("CUDA unavailable")
-            .clicked()
-        {
-            state.toggle_renderer();
-        }
-        telemetry_chip(
-            ui,
-            "Render",
-            &format!("{:.2} ms", t.last_render_us / 1000.0),
-            SKY,
-        );
-    });
+    render_latency(ui, state, t);
     if t.cuda_available {
         let used = t.vram_total_mb.saturating_sub(t.vram_free_mb) as f64 / 1024.0;
         let total = t.vram_total_mb as f64 / 1024.0;
@@ -1352,6 +1613,7 @@ pub fn draw_right_drawer(
                         display_settings(ui, state, cctx.basemap_style, commands);
                         ui.separator();
                         overlay_settings(ui, state);
+                        export_controls(ui, commands);
                         ui.separator();
                         engine_telemetry(ui, state, cctx);
                         ui.separator();
@@ -1515,7 +1777,10 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text().trim() == label => Some(t.visual_bounding_rect()),
+                Shape::Text(t) if t.galley.text().trim() == label => {
+                    assert!(!t.galley.elided, "truncated {label}");
+                    Some(t.visual_bounding_rect())
+                }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {label}"))
@@ -1523,7 +1788,7 @@ mod tests {
 
     #[test]
     fn islands_fit_and_preserve_the_full_map() {
-        for width in [960.0, 1600.0] {
+        for width in [960.0, 1280.0, 1600.0, 2560.0] {
             let mut hud = Hud::new(width);
             hud.state.show_right_drawer = true;
             hud.state.loading_progress = Some((12, 24, "Loading radar data ".repeat(30)));
@@ -1545,6 +1810,7 @@ mod tests {
                 }
             }
             assert_eq!(left.min, pos2(14.0, 12.0));
+            assert!(left.right() + 8.0 <= right.left(), "{left:?} {right:?}");
             assert!(right.right_top().distance(pos2(width - 14.0, 12.0)) <= 0.5);
             assert_eq!(rail.width(), 58.0);
             assert_eq!(transport.width(), (width - 280.0).min(740.0));
@@ -1556,6 +1822,7 @@ mod tests {
             assert!(sheet.height() <= hud.screen.height() - 150.0);
             for label in [
                 "KTLX",
+                "Search...",
                 "Ctrl+K",
                 "Meso",
                 "SHARPpy",
@@ -1583,6 +1850,14 @@ mod tests {
                 "DISPLAY & LAYOUT",
                 "Storm Cones (T)",
                 "Range Rings",
+                "Dual-Pol ZDR/TDS",
+                "DA Telemetry (D)",
+                "TACTICAL RASTER",
+                "P(UH75)",
+                "EXPORT & CAPTURE",
+                "Snapshot PNG (Ctrl+P)",
+                "5m APNG Loop",
+                "Run DA Cycle",
             ] {
                 let text = text_rect(&out, label);
                 assert!(
@@ -1601,6 +1876,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn da_indicator_tracks_hud_and_completed_cycles_without_crowding_the_dock() {
+        for width in [960.0, 1280.0, 1600.0, 2560.0] {
+            let mut hud = Hud::new(width);
+            let initial = hud.settle();
+            assert!(
+                !initial
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "DA"))
+            );
+            assert!(!text_rect(&initial, "Search...").intersects(text_rect(&initial, "Ctrl+K")));
+            hud.state.da_hud_open = true;
+            hud.click("DA");
+            assert!(!hud.state.da_hud_open);
+            hud.state.rapid_cycle_metrics.completed_cycles = 1;
+            let output = hud.settle();
+            let left = hud.area("hud_top_left");
+            let right = hud.area("hud_top_right");
+            assert!(left.right() + 8.0 <= right.left(), "{left:?} {right:?}");
+            assert!(right.contains_rect(text_rect(&output, "DA")));
+            assert!(right.contains_rect(text_rect(&output, "Inspector")));
+            hud.click("DA");
+            assert!(hud.state.da_hud_open);
+            hud.state.da_hud_open = false;
+            hud.state.rapid_cycle_metrics.completed_cycles = 0;
+            hud.state.last_da_increments = Some(Default::default());
+            hud.click("DA");
+            assert!(hud.state.da_hud_open);
+        }
+    }
+
+    #[test]
+    fn inspector_selects_tactical_layers_and_dispatches_capture_actions() {
+        let mut hud = Hud::new(960.0);
+        hud.state.show_right_drawer = true;
+        let badges = hud.state.show_dualpol_badges;
+        hud.click("Dual-Pol ZDR/TDS");
+        assert_ne!(hud.state.show_dualpol_badges, badges);
+        hud.click("DA Telemetry (D)");
+        assert!(hud.state.da_hud_open);
+        for (label, expected) in [
+            ("ΔdBZ", Some(TacticalRasterLayer::FlashDaDeltaDbz)),
+            ("P(45)", Some(TacticalRasterLayer::ProbRefl45)),
+            ("P(UH75)", Some(TacticalRasterLayer::ProbUh75)),
+            ("TPI", Some(TacticalRasterLayer::TornadogenesisIndex)),
+            ("Off", None),
+        ] {
+            hud.click(label);
+            assert_eq!(hud.state.active_tactical_layer, expected);
+        }
+        hud.click("Snapshot PNG (Ctrl+P)");
+        hud.click("5m APNG Loop");
+        hud.click("Run DA Cycle");
+        assert_eq!(
+            hud.commands,
+            [
+                UiCommand::ExportSnapshotPng,
+                UiCommand::ExportNowcastLoopApng,
+                UiCommand::TriggerRapidDaCycle,
+            ]
+        );
     }
 
     #[test]
@@ -1702,6 +2041,81 @@ mod tests {
     }
 
     #[test]
+    fn timeline_matches_the_displayed_source_in_compare() {
+        let mut hud = Hud::new(960.0);
+        // Inspect full-opacity colors independently of the area fade-in.
+        hud.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        hud.state.toggle_compare_mode();
+        hud.state.current_frame_idx = 12;
+        for (source, badge, accent) in [
+            ("LIVE", "OBS", SKY),
+            ("ArWen Nowcast +15m", "SIM", ACCENT_EMERALD),
+            ("ArWen WRF", "SIM", ACCENT_AMBER),
+        ] {
+            hud.frame.source_label = source.into();
+            let out = hud.settle();
+            let clock = text_rect(&out, "20:16:42Z");
+            let tag = text_rect(&out, badge);
+            assert!(hud.area("hud_transport").contains_rect(tag));
+            assert!(tag.left() > clock.right() && tag.left() - clock.right() < 22.0);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Circle(c) if c.radius == 5.5 && c.fill == accent)));
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::LineSegment { stroke, .. } if stroke.width == 2.5 && stroke.color == accent)));
+        }
+        hud.count = 6000;
+        hud.state.current_frame_idx = 5999;
+        hud.toasts.push_info("Frames ready");
+        let out = hud.settle();
+        let transport = hud.area("hud_transport");
+        assert!(
+            transport.right() < hud.screen.right() - 328.0,
+            "{transport:?}"
+        );
+        for label in ["6000 / 6000", "SIM", "20:16:42Z", "12 fps"] {
+            assert!(transport.contains_rect(text_rect(&out, label)), "{label}");
+        }
+    }
+
+    #[test]
+    fn inspector_plots_history_in_order_and_colors_by_median() {
+        let mut hud = Hud::new(1280.0);
+        hud.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        hud.state.show_right_drawer = true;
+        text_rect(&hud.settle(), "Waiting for render history");
+        for (samples, accent) in [
+            (vec![20.0_f32, 1.0, 0.21], ACCENT_EMERALD),
+            (vec![5.0, 3.0], ACCENT_AMBER),
+            (vec![16.0, 20.0, 0.21], ACCENT_AMBER),
+            (vec![17.0, 20.0, 0.21], ACCENT_CRIMSON),
+        ] {
+            let latest = *samples.last().unwrap();
+            hud.ctx.data_mut(|d| {
+                d.insert_temp(Id::new("render_latency_history_ms"), Arc::new(samples))
+            });
+            let out = hud.settle();
+            let label = text_rect(&out, &format!("RTX 3080 PTX · {latest:.2} ms"));
+            let plot = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.rect.height() == 42.0 && r.fill == BG_CANVAS => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(hud.area("hud_inspector").contains_rect(plot));
+            assert!(plot.top() > label.bottom());
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Circle(c) if c.fill == accent && c.center.distance(plot.shrink(3.5).right_bottom()) < 0.5)));
+        }
+        hud.click("Use CPU");
+        text_rect(&hud.settle(), "CPU Rayon · 0.21 ms");
+        assert_eq!(hud.state.render_mode, RenderMode::CpuRayon);
+    }
+
+    #[test]
     fn timeline_seeks_pauses_and_avoids_visible_toasts() {
         let mut hud = Hud::new(960.0);
         hud.count = 3;
@@ -1739,6 +2153,10 @@ mod tests {
         let middle = start_pos.lerp(end_pos, 0.5);
         hud.render(vec![Event::PointerMoved(middle)]);
         let preview = hud.render(vec![]);
+        let index = text_rect(&preview, "Frame 2 / 3");
+        let offset = text_rect(&preview, "+00:01:23");
+        assert!(index.union(offset).bottom() < hud.area("hud_transport").top());
+        assert!((index.union(offset).center().x - middle.x).abs() < 2.0);
         text_rect(&preview, "20:18:05Z");
         hud.state.playing = true;
         hud.click_at(middle);

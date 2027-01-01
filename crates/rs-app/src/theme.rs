@@ -5,8 +5,8 @@ use egui::epaint::Shadow;
 use egui::style::{HandleShape, ScrollStyle, Selection, TextCursorStyle, WidgetVisuals, Widgets};
 use egui::vec2;
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke,
-    StrokeKind, TextStyle, Visuals,
+    Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, StrokeKind,
+    TextStyle, Visuals,
 };
 
 /// Opaque backing for radar and map viewports.
@@ -45,6 +45,7 @@ pub const ACCENT_CYAN: Color32 = ACCENT_PRIMARY;
 pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
 pub const ACCENT_PHOSPHOR: Color32 = ACCENT_EMERALD;
 pub const ACCENT_CUDA: Color32 = ACCENT_PHOSPHOR;
+#[allow(dead_code, reason = "Semantic color for live feed indicators")]
 pub const ACCENT_LIVE: Color32 = ACCENT_PHOSPHOR;
 /// Simulation, severe thunderstorms, and assimilation in progress.
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
@@ -89,9 +90,70 @@ pub fn glass_pill_frame() -> Frame {
         .inner_margin(Margin::symmetric(8, 3))
 }
 
+fn fallback_fonts() -> egui::FontDefinitions {
+    use egui::FontFamily::{Monospace, Proportional};
+
+    let mut fonts = egui::FontDefinitions::default();
+    // egui's proportional stack lacks U+2192. Its bundled monospace face has it.
+    if let Some(mono) = fonts.families[&Monospace].first().cloned() {
+        fonts.families.entry(Proportional).or_default().push(mono);
+    }
+    fonts
+}
+
+fn workstation_fonts() -> &'static egui::FontDefinitions {
+    use std::sync::OnceLock;
+
+    // Cache misses too. Cloned definitions share the font bytes across contexts.
+    static FONTS: OnceLock<egui::FontDefinitions> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let fonts = fallback_fonts();
+        #[cfg(windows)]
+        let fonts = prepend_windows_fonts(fonts);
+        fonts
+    })
+}
+
+#[cfg(windows)]
+fn prepend_windows_fonts(mut fonts: egui::FontDefinitions) -> egui::FontDefinitions {
+    use egui::{FontData, FontFamily};
+
+    let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    for (family, candidates) in [
+        (
+            FontFamily::Proportional,
+            ["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"],
+        ),
+        (
+            FontFamily::Monospace,
+            ["CascadiaMono.ttf", "CascadiaCode.ttf", "consola.ttf"],
+        ),
+    ] {
+        for name in candidates {
+            let Ok(bytes) = std::fs::read(dir.join(name)) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            fonts
+                .font_data
+                .insert(name.into(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, name.into());
+            break;
+        }
+    }
+    fonts
+}
+
 /// Configure the global `egui::Context` for a dense radar workstation.
 pub fn apply_radarscope_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    ctx.set_fonts(workstation_fonts().clone());
 
     let window = glass_window_frame();
     let mut visuals = Visuals::dark();
@@ -178,29 +240,18 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
             ..ScrollStyle::floating()
         };
 
-        style.text_styles.insert(
-            TextStyle::Small,
-            FontId::new(10.5, FontFamily::Proportional),
-        );
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(12.5, FontFamily::Proportional));
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(12.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(15.5, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(14.0, FontFamily::Monospace),
-        );
+        style.text_styles.extend([
+            (TextStyle::Heading, FontId::proportional(17.0)),
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(12.5)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
+        ]);
     });
 }
 
 /// Legacy panel painter. A transparent fill preserves the chart or control underneath.
+#[allow(dead_code, reason = "Compatibility painter for legacy panel layouts")]
 pub fn draw_bevel_rect(painter: &egui::Painter, rect: egui::Rect, fill: Color32, inset: bool) {
     let scale = painter.pixels_per_point();
     let rect = rect.round_to_pixels(scale);
@@ -233,12 +284,13 @@ pub fn draw_bevel_rect(painter: &egui::Painter, rect: egui::Rect, fill: Color32,
     }
 }
 
-/// Keep telemetry compact alongside larger monospace editors and numeric inputs.
+/// Keep telemetry at a consistent size even in locally restyled panels.
 pub fn mono_readout(text: impl Into<String>, color: Color32) -> egui::RichText {
     RichText::new(text).monospace().size(12.0).color(color)
 }
 
 /// A six-point square status lamp with a matching, readable text indicator.
+#[allow(dead_code, reason = "Reusable status indicator for telemetry panels")]
 pub fn tactical_led(ui: &mut egui::Ui, color: Color32, label: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
@@ -266,7 +318,7 @@ pub fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, val_color: Color32) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(key)
-                .font(FontId::new(11.5, FontFamily::Proportional))
+                .font(FontId::proportional(11.5))
                 .color(TEXT_MUTED),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -285,6 +337,7 @@ pub fn card_frame() -> Frame {
 }
 
 /// Compact section header for right-hand drawers and modals.
+#[allow(dead_code, reason = "Shared compact heading for drawers and modals")]
 pub fn section_header(ui: &mut egui::Ui, title: &str) {
     ui.label(mono_readout(title, TEXT_SECONDARY).size(11.0).strong());
 }
@@ -336,6 +389,42 @@ mod tests {
             assert!(contrast_ratio(ACCENT_WARN_TOR, bg) >= min_text);
             assert!(contrast_ratio(ACCENT_VIOLET, bg) >= 3.0);
         }
+    }
+
+    #[test]
+    fn workstation_typography_preserves_telemetry_glyphs_and_fallbacks() {
+        let ctx = egui::Context::default();
+        apply_radarscope_theme(&ctx);
+        let style = ctx.global_style();
+        for (role, font) in [
+            (TextStyle::Heading, FontId::proportional(17.0)),
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(12.5)),
+            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Monospace, FontId::monospace(12.0)),
+        ] {
+            assert_eq!(style.text_styles[&role], font);
+        }
+
+        let defaults = fallback_fonts();
+        let check_fonts = |expected: &egui::FontDefinitions| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.fonts_mut(|fonts| {
+                    assert_eq!(fonts.definitions().families, expected.families);
+                    for role in [TextStyle::Body, TextStyle::Monospace] {
+                        let font = &style.text_styles[&role];
+                        let names = &fonts.definitions().families[&font.family];
+                        assert!(names.ends_with(&defaults.families[&font.family]));
+                        assert!(fonts.has_glyphs(font, "−12° · 65 dBZ →"));
+                    }
+                    let mono = &style.text_styles[&TextStyle::Monospace];
+                    assert_eq!(fonts.glyph_width(mono, '1'), fonts.glyph_width(mono, '8'));
+                });
+            });
+        };
+        check_fonts(workstation_fonts());
+        ctx.set_fonts(defaults.clone());
+        check_fonts(&defaults);
     }
 
     #[test]

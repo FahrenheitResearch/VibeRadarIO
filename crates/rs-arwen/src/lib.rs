@@ -7,6 +7,8 @@ pub mod bootstrap;
 pub mod boundary_detect;
 pub mod bridge;
 pub mod cleanup;
+pub mod da_overlay_grid;
+pub mod dualpol_nowcast;
 pub mod ens_probs;
 pub mod export;
 pub mod flash_da_4denvar;
@@ -21,6 +23,7 @@ pub mod meso_sota;
 pub mod nowcast_flow;
 pub mod progress;
 pub mod radar_da;
+pub mod rapid_cycle;
 pub mod sharppyrs_engine;
 pub mod storm_tracker;
 pub mod storm_verify;
@@ -45,6 +48,13 @@ pub use bridge::{
 pub use cleanup::{
     CleanupPolicy, CleanupReport, disk_usage_bytes, prune_ingested_wrfout, purge_run_dir,
     sweep_stale_arwen_runs,
+};
+pub use da_overlay_grid::{
+    TacticalLayerStats, TacticalRasterLayer, rasterize_tactical_layer_rgba,
+    sample_tactical_layer_rgba, summarize_layer_stats,
+};
+pub use dualpol_nowcast::{
+    DualPolConfig, DualPolNowcastReport, Tds3DSignature, ZdrColumnSignature, analyze_dualpol_volume,
 };
 pub use ens_probs::{
     EnsProbConfig, EnsembleMember2D, EnsembleProbabilityGrid, compute_neighborhood_probabilities,
@@ -75,6 +85,10 @@ pub use nowcast_flow::{
 };
 pub use progress::{ParsedProgress, SimPhase, SimProgressTracker};
 pub use radar_da::*;
+pub use rapid_cycle::{
+    RapidCycleConfig, RapidCycleMetrics, RapidRefreshScheduler, blend_barnes_surface_into_wrf,
+    compute_adaptive_localization_km,
+};
 pub use sharppyrs_engine::{
     analyze_sounding_from_levels, analyze_sounding_from_profile, analyze_sounding_from_wrf,
 };

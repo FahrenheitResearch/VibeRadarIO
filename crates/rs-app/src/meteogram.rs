@@ -1,6 +1,7 @@
 //! Five-minute point forecasts. The index in the chart is always the source frame index.
 
-use egui::{Align2, Color32, FontId, Painter, Rect, Sense, Shape, Stroke, pos2, vec2};
+use crate::ui_kit;
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use rs_core::MesoGrid2D;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,7 +131,7 @@ pub fn build_meteogram_from_grids(
     covered.then(|| PointMeteogram {
         lat,
         lon,
-        location_label: format!("{lat:.4}°, {lon:.4}°"),
+        location_label: "Map point".into(),
         points,
     })
 }
@@ -267,25 +268,38 @@ fn fill_band(p: &Painter, top: &[egui::Pos2], bottom: impl Fn(usize) -> f32, col
     }
 }
 
+fn marker(p: &Painter, pt: Pos2, color: Color32, focused: bool) {
+    if !pt.is_finite() {
+        return;
+    }
+    let r = if focused { 3.5 } else { 2.5 };
+    p.circle_filled(pt, r + 4.0, color.gamma_multiply(0.11));
+    p.circle_filled(pt, r + 2.0, color.gamma_multiply(0.22));
+    p.circle(pt, r, color, Stroke::new(1.0, WELL));
+    p.circle_filled(pt, r * 0.46, Color32::WHITE);
+}
+
 fn trace(p: &Painter, path: &[egui::Pos2], color: Color32, focus: Option<usize>) {
+    let focused = focus.and_then(|i| path.get(i)).copied();
     for run in path.split(|v| !v.y.is_finite()) {
-        match run {
-            [] => (),
-            [pt] => {
-                p.circle_filled(*pt, 2.5, color);
+        let Some((&first, tail)) = run.split_first() else {
+            continue;
+        };
+        if let Some(&last) = tail.last() {
+            if color == CRIMSON {
+                p.line(run.to_vec(), (5.5, color.gamma_multiply(0.19)));
             }
-            _ => {
-                if color == CRIMSON {
-                    p.line(run.to_vec(), (5.5, color.gamma_multiply(0.19)));
-                }
-                p.line(run.to_vec(), (1.8, color));
+            p.line(run.to_vec(), (1.8, color));
+            if Some(last) != focused {
+                marker(p, last, color, false);
             }
         }
+        if Some(first) != focused {
+            marker(p, first, color, false);
+        }
     }
-    if let Some(i) = focus
-        && let Some(pt) = path.get(i).filter(|v| v.y.is_finite())
-    {
-        p.circle(*pt, 3.0, WELL, Stroke::new(1.6, color));
+    if let Some(pt) = focused {
+        marker(p, pt, color, true);
     }
 }
 
@@ -318,36 +332,34 @@ fn number(value: f32, precision: usize) -> String {
 }
 
 fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
-    p.rect(
-        rect,
-        12,
-        Color32::from_rgb(18, 32, 46),
-        (
-            1.0,
-            if preview {
-                CYAN.gamma_multiply(0.55)
-            } else {
-                GRID
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
-    // Leave the longer reflectivity and helicity units room at minimum width.
-    let col = (rect.width() - 82.0 - 16.0) / 4.0;
+    ui_kit::paint_glass_panel(p, rect, 12.0, true);
     let center = rect.center().y;
-    let left = rect.left() + 82.0;
-    p.vline(
-        left,
-        rect.y_range().shrink(7.0),
-        (1.0, CYAN.gamma_multiply(0.32)),
-    );
-    let time = p.with_clip_rect(Rect::from_min_max(
-        rect.min,
-        pos2(left - 2.0, rect.bottom()),
-    ));
+    let separator = (p.pixels_per_point().recip(), CYAN.gamma_multiply(0.32));
+    let (time_box, fields_box) = if preview {
+        p.rect_stroke(rect, 12, separator, egui::StrokeKind::Inside);
+        let y = rect.top() + 28.0;
+        p.hline(rect.x_range().shrink(10.0), y, separator);
+        (
+            rect.with_max_y(y),
+            rect.with_min_y(y + 4.0).shrink2(vec2(5.0, 0.0)),
+        )
+    } else {
+        let x = rect.left() + 82.0;
+        p.vline(x, rect.y_range().shrink(7.0), separator);
+        (rect.with_max_x(x), rect.with_min_x(x))
+    };
+    let time = p.with_clip_rect(time_box.shrink(2.0));
     time.text(
-        pos2(rect.left() + 41.0, center - 8.0),
-        Align2::CENTER_CENTER,
+        if preview {
+            time_box.left_center() + vec2(12.0, 0.0)
+        } else {
+            time_box.center() - vec2(0.0, 8.0)
+        },
+        if preview {
+            Align2::LEFT_CENTER
+        } else {
+            Align2::CENTER_CENTER
+        },
         time_label(point),
         FontId::monospace(14.0),
         CYAN,
@@ -360,8 +372,16 @@ fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
         "FORECAST".into()
     };
     time.text(
-        pos2(rect.left() + 41.0, center + 9.0),
-        Align2::CENTER_CENTER,
+        if preview {
+            time_box.right_center() - vec2(12.0, 0.0)
+        } else {
+            time_box.center() + vec2(0.0, 9.0)
+        },
+        if preview {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::CENTER_CENTER
+        },
         lead,
         FontId::monospace(10.5),
         MUTED,
@@ -371,17 +391,42 @@ fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
         ("Td2", point.td2_f, 1, "°F", MINT),
         ("Wind", point.wind10_kt, 1, " kt", CYAN),
         ("Core", point.dbz, 1, " dBZ", reflectivity(point.dbz)),
-        ("ECAPE", point.ecape, 0, "", AMBER),
+        (
+            "ECAPE",
+            point.ecape,
+            0,
+            if preview { " J/kg" } else { "" },
+            AMBER,
+        ),
         ("STP-Eff", point.stp_eff, 2, "", CRIMSON),
-        ("VPPGF", point.vppgf, 2, "", VIOLET),
+        (
+            "VPPGF",
+            point.vppgf,
+            2,
+            if preview { " cm/s²" } else { "" },
+            VIOLET,
+        ),
         ("SRH05", point.srh05, 0, " m²/s²", INK),
     ];
     for (i, (label, value, digits, unit, color)) in fields.into_iter().enumerate() {
-        let x = left + (i % 4) as f32 * col;
-        let width = if i % 4 == 3 { col + 16.0 } else { col };
-        let y = center + if i < 4 { -9.0 } else { 9.0 };
+        let (x, y, width) = if preview {
+            let col = fields_box.width() * 0.5;
+            (
+                fields_box.left() + (i / 4) as f32 * col,
+                fields_box.top() + (i % 4) as f32 * 19.0 + 9.5,
+                col,
+            )
+        } else {
+            // Reserve extra room for the longer reflectivity and helicity units.
+            let col = (fields_box.width() - 16.0) / 4.0;
+            (
+                fields_box.left() + (i % 4) as f32 * col,
+                center + if i < 4 { -9.0 } else { 9.0 },
+                if i % 4 == 3 { col + 16.0 } else { col },
+            )
+        };
         let cell = p.with_clip_rect(Rect::from_min_size(pos2(x, y - 9.0), vec2(width, 18.0)));
-        cell.text(
+        let name = cell.text(
             pos2(x + 7.0, y),
             Align2::LEFT_CENTER,
             label,
@@ -389,24 +434,43 @@ fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
             color,
         );
         let text = if value.is_finite() {
-            format!("{}{unit}", number(value, digits))
+            format!("{value:.digits$}{unit}")
         } else {
             "—".into()
         };
-        cell.text(
-            pos2(x + width - 6.0, y),
-            Align2::RIGHT_CENTER,
-            text,
-            FontId::monospace(11.0),
-            INK,
-        );
+        cell.with_clip_rect(cell.clip_rect().with_min_x(name.right() + 3.0))
+            .text(
+                pos2(x + width - 6.0, y),
+                Align2::RIGHT_CENTER,
+                text,
+                FontId::monospace(11.0),
+                INK,
+            );
     }
 }
 
-fn track(p: &Painter, rect: Rect, name: &str, legend: &[(&str, Color32)], scale: Scale) {
+fn track(
+    p: &Painter,
+    rect: Rect,
+    name: &str,
+    unit: &str,
+    legend: &[(&str, Color32)],
+    scale: Scale,
+) {
+    let frame = Rect::from_min_max(rect.min - vec2(46.0, 25.0), rect.max + vec2(12.0, 8.0));
+    ui_kit::paint_glass_panel(p, frame, 10.0, false);
     let y = rect.top() - 13.0;
+    let tag = Rect::from_center_size(pos2(rect.left() - 22.0, y), vec2(36.0, 15.0));
+    p.rect_filled(tag, 5, CYAN.gamma_multiply(0.10));
     p.text(
-        pos2(rect.left() - 32.0, y),
+        tag.center(),
+        Align2::CENTER_CENTER,
+        unit,
+        FontId::monospace(10.5),
+        CYAN,
+    );
+    p.text(
+        pos2(rect.left() + 3.0, y),
         Align2::LEFT_CENTER,
         name,
         FontId::proportional(11.0),
@@ -442,39 +506,68 @@ fn track(p: &Painter, rect: Rect, name: &str, legend: &[(&str, Color32)], scale:
     }
 }
 
+fn empty_meteogram(p: &Painter, bounds: Rect) {
+    let center = bounds.center();
+    let card = Rect::from_center_size(center, vec2((bounds.width() - 24.).min(482.), 174.));
+    ui_kit::paint_glass_panel(p, card, 18., true);
+    let origin = center - vec2(0., 46.);
+    p.circle_filled(origin, 22., CYAN.gamma_multiply(0.07));
+    let trace = [
+        origin + vec2(-14., 7.),
+        origin + vec2(-6., -2.),
+        origin + vec2(1., 3.),
+        origin + vec2(10., -9.),
+    ];
+    p.add(Shape::line(trace.to_vec(), (1.7, CYAN)));
+    p.circle(trace[3], 3., WELL, (1.5, CYAN));
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        "No forecast frames at this location",
+        FontId::proportional(19.),
+        INK,
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        "Right-click any map location during an ArWen 5-min simulation or Live Barnes SFC analysis to plot a meteogram".into(),
+        FontId::proportional(14.),
+        MUTED,
+        card.width() - 60.,
+    );
+    job.halign = egui::Align::Center;
+    p.galley(center + vec2(0., 21.), p.layout_job(job), MUTED);
+}
+
 fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) -> Option<usize> {
     let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
     let p = ui.painter_at(bounds);
     if points.is_empty() {
-        p.text(
-            bounds.center(),
-            Align2::CENTER_CENTER,
-            "No forecast frames at this location",
-            FontId::proportional(14.0),
-            MUTED,
-        );
+        empty_meteogram(&p, bounds);
         return None;
     }
 
     let axis = Timeline {
-        rect: Rect::from_min_max(bounds.min + vec2(33.0, 73.0), bounds.max - vec2(20.0, 23.0)),
+        rect: Rect::from_min_max(bounds.min + vec2(50.0, 78.0), bounds.max - vec2(22.0, 26.0)),
         count: points.len(),
     };
-    let height = (axis.rect.height() - 56.0) * 0.4;
+    let gap = 38.0;
+    let height = (axis.rect.height() - gap * 2.0) * 0.36;
+    if height <= 0.0 || !axis.rect.is_positive() {
+        return None;
+    }
     let size = vec2(axis.rect.width(), height);
     let air = Rect::from_min_size(axis.rect.min, size);
-    let severe = air.translate(vec2(0.0, height + 28.0));
-    let core = Rect::from_min_max(severe.left_bottom() + vec2(0.0, 28.0), axis.rect.max);
+    let severe = air.translate(vec2(0.0, height + gap));
+    let core = Rect::from_min_max(severe.left_bottom() + vec2(0.0, gap), axis.rect.max);
     // The tick labels scrub the same frames as the columns directly above them.
     let hit_area = Rect::from_min_max(axis.rect.min, pos2(axis.rect.right(), bounds.bottom()));
     let response = ui
         .interact(hit_area, ui.id().with("time_axis"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::Crosshair);
-    let hover = response.hover_pos().map(|pt| axis.index(pt.x));
+    let pointer = response.hover_pos();
+    let hover = pointer.map(|pt| axis.index(pt.x));
     let active = active.filter(|&i| i < points.len());
-    let selected = hover.or(active).unwrap_or(0);
-    let pill = Rect::from_min_size(bounds.min, vec2(bounds.width(), 46.0));
-    readout(&p, pill, &points[selected], hover.is_some());
+    let pill = Rect::from_min_size(bounds.min, vec2(bounds.width(), 46.0)).shrink2(vec2(4.0, 0.0));
+    readout(&p, pill, &points[active.unwrap_or(0)], false);
 
     let thermal = Scale::fit(points.iter().flat_map(|pt| [pt.t2_f, pt.td2_f]), 2.0, 10.0);
     let magnitude = |field: fn(&MeteogramPoint) -> f32, quantum| {
@@ -501,9 +594,10 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         &p,
         air,
         "BOUNDARY LAYER",
+        "°F",
         &[
-            ("T2 °F", CORAL),
-            ("Td2 °F", MINT),
+            ("T2", CORAL),
+            ("Td2", MINT),
             (&format!("10 m wind  0–{:.0} kt", wind.high), CYAN),
         ],
         thermal,
@@ -512,14 +606,12 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         &p,
         severe,
         "SEVERE & SUCTION",
+        "J/kg",
         &[
-            ("ECAPE  J/kg", AMBER),
+            ("ECAPE", AMBER),
             (&format!("STP-Eff  0–{:.0}", stp.high), CRIMSON),
             (
-                &format!(
-                    "VPPGF  {:.0}–{:.0}  (0.01 m/s²)",
-                    pressure.low, pressure.high
-                ),
+                &format!("VPPGF  {:.0}–{:.0} cm/s²", pressure.low, pressure.high),
                 VIOLET,
             ),
         ],
@@ -529,8 +621,8 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         &p,
         core,
         "STORM CORE",
+        "dBZ",
         &[
-            ("dBZ", MUTED),
             ("0+", MINT),
             ("35+", reflectivity(35.0)),
             ("50+", reflectivity(50.0)),
@@ -548,7 +640,7 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
                 p.vline(x, rect.y_range(), (1.0, GRID));
             }
             p.text(
-                pos2(x, core.bottom() + 14.0),
+                pos2(x, core.bottom() + 17.0),
                 Align2::CENTER_CENTER,
                 time_label(point),
                 FontId::monospace(10.5),
@@ -625,11 +717,144 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         trace(&p, &path, color, hover);
     }
 
+    for i in (0..=last).step_by(last.max(1)) {
+        if hover == Some(i) {
+            continue;
+        }
+        let pt = &points[i];
+        if pt.dbz > 0.0 {
+            marker(
+                &p,
+                pos2(axis.x(i), dbz.y(core, pt.dbz)),
+                reflectivity(pt.dbz),
+                false,
+            );
+        }
+        if pt.wind10_kt > 0.0 {
+            marker(&p, pos2(axis.x(i), wind.y(air, pt.wind10_kt)), CYAN, false);
+        }
+    }
+    if let (Some(i), Some(pos)) = (hover, pointer) {
+        let point = &points[i];
+        let x = axis.x(i);
+        marker(&p, pos2(x, wind.y(air, point.wind10_kt)), CYAN, true);
+        marker(
+            &p,
+            pos2(x, dbz.y(core, point.dbz)),
+            reflectivity(point.dbz),
+            true,
+        );
+
+        // Paint on the chart layer so the preview never captures a scrub click.
+        let size = vec2(292.0, 116.0);
+        let left = if x < bounds.center().x {
+            x + 14.0
+        } else {
+            x - 14.0 - size.x
+        };
+        let top = if pos.y < bounds.center().y {
+            pos.y + 14.0
+        } else {
+            pos.y - 14.0 - size.y
+        };
+        let origins = Rect::from_min_max(bounds.min, bounds.max - size).shrink(4.0);
+        if !origins.is_negative() {
+            let tooltip = Rect::from_min_size(origins.clamp(pos2(left, top)), size);
+            readout(&p, tooltip, point, true);
+        }
+    }
+
     if response.clicked() {
         response.interact_pointer_pos().map(|pt| axis.index(pt.x))
     } else {
         None
     }
+}
+
+fn peak_badges(p: &Painter, strip: Rect, points: &[MeteogramPoint]) {
+    let peak = |field: fn(&MeteogramPoint) -> f32| {
+        points
+            .iter()
+            .map(field)
+            .filter(|v| v.is_finite())
+            .reduce(f32::max)
+            .unwrap_or(f32::NAN)
+    };
+    let dbz = peak(|pt| pt.dbz);
+    let peaks = [
+        ("Peak dBZ", dbz, 1, "", reflectivity(dbz)),
+        ("Peak ECAPE", peak(|pt| pt.ecape), 0, " J/kg", AMBER),
+        ("Peak Wind kt", peak(|pt| pt.wind10_kt), 1, "", CYAN),
+    ];
+    let width = strip.width() / peaks.len() as f32;
+    for (i, (label, value, digits, unit, accent)) in peaks.into_iter().enumerate() {
+        let badge = Rect::from_min_size(
+            strip.min + vec2(i as f32 * width, 0.),
+            vec2(width, strip.height()),
+        )
+        .shrink2(vec2(3., 0.));
+        let color = if value.is_finite() { accent } else { MUTED };
+        p.rect(
+            badge,
+            7.,
+            color.gamma_multiply(0.08),
+            (p.pixels_per_point().recip(), color.gamma_multiply(0.35)),
+            egui::StrokeKind::Inside,
+        );
+        let inner = badge.shrink2(vec2(9., 0.));
+        let name = p.text(
+            inner.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            INK,
+        );
+        let reading = if value.is_finite() {
+            format!("{value:.digits$}{unit}")
+        } else {
+            "—".into()
+        };
+        p.with_clip_rect(badge.with_min_x(name.right() + 4.)).text(
+            inner.right_center(),
+            Align2::RIGHT_CENTER,
+            reading,
+            FontId::monospace(12.),
+            color,
+        );
+    }
+}
+
+fn location_header(ui: &mut egui::Ui, m: &PointMeteogram) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+    let rect = rect.shrink2(vec2(4.0, 0.0));
+    let p = ui.painter_at(rect);
+    ui_kit::paint_glass_panel(&p, rect, 13.0, false);
+    let (location, strip) = rect.split_top_bottom_at_y(rect.top() + 26.);
+    peak_badges(
+        &p,
+        strip.shrink2(vec2(4., 3.)).translate(vec2(0., -2.)),
+        &m.points,
+    );
+    let mut name = location.shrink2(vec2(12.0, 0.0));
+    if (-90.0..=90.0).contains(&m.lat) && (-180.0..=180.0).contains(&m.lon) {
+        let ns = if m.lat < 0.0 { 'S' } else { 'N' };
+        let ew = if m.lon < 0.0 { 'W' } else { 'E' };
+        let coords = p.text(
+            name.right_center(),
+            Align2::RIGHT_CENTER,
+            format!("{:.2}°{ns}  {:.2}°{ew}", m.lat.abs(), m.lon.abs()),
+            FontId::monospace(12.0),
+            CYAN,
+        );
+        name.set_right(coords.left() - 12.0);
+    }
+    p.with_clip_rect(name).text(
+        name.left_center(),
+        Align2::LEFT_CENTER,
+        &m.location_label,
+        FontId::proportional(12.5),
+        INK,
+    );
 }
 
 /// Draw the floating chart and return a source frame index only on a primary click.
@@ -653,19 +878,21 @@ pub fn draw_meteogram_window(
             spread: 2,
             color: Color32::from_black_alpha(105),
         });
-    let title = format!(
-        "5-minute point meteogram    /    {}",
-        meteogram.location_label
-    );
+    let title = "5-minute point meteogram";
     egui::Window::new(egui::RichText::new(title).size(14.0).color(INK))
         .id(egui::Id::new("point_meteogram"))
         .open(open)
         .frame(frame)
         .collapsible(false)
         .resizable(true)
-        .min_size(vec2(518.0, 288.0))
-        .default_size(vec2(618.0, 330.0))
-        .show(ctx, |ui| chart(ui, &meteogram.points, active_step_idx))?
+        .min_size(vec2(518.0, 320.0))
+        .default_size(vec2(618.0, 374.0))
+        .show(ctx, |ui| {
+            if !meteogram.points.is_empty() {
+                location_header(ui, meteogram);
+            }
+            chart(ui, &meteogram.points, active_step_idx)
+        })?
         .inner?
 }
 
@@ -895,6 +1122,56 @@ mod tests {
     }
 
     #[test]
+    fn header_pairs_location_with_hemispheres_and_omits_invalid_coordinates() {
+        let mut m = forecast(1);
+        for (lat, lon, expected) in [
+            (35.333, -97.278, "35.33°N  97.28°W"),
+            (-12.5, 132.7, "12.50°S  132.70°E"),
+        ] {
+            m.lat = lat;
+            m.lon = lon;
+            let out = render(&Context::default(), &m);
+            assert!(has_text(&out, &m.location_label));
+            assert!(has_text(&out, expected));
+        }
+        m.lat = f64::NAN;
+        let out = render(&Context::default(), &m);
+        assert!(has_text(&out, &m.location_label));
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("NaN")))
+        );
+    }
+
+    #[test]
+    fn peak_strip_uses_independent_finite_maxima_across_the_forecast() {
+        let mut m = forecast(4);
+        m.points[0].ecape = 3825.;
+        m.points[1].wind10_kt = 47.6;
+        m.points[2].dbz = f32::INFINITY;
+        m.points[3].ecape = f32::NAN;
+        let out = render(&Context::default(), &m);
+        for text in [
+            "Peak dBZ",
+            "60.0",
+            "Peak ECAPE",
+            "3825 J/kg",
+            "Peak Wind kt",
+            "47.6",
+        ] {
+            assert!(has_text(&out, text), "missing {text}");
+        }
+        for pt in &mut m.points {
+            pt.dbz = -9.5;
+            pt.ecape = f32::NAN;
+        }
+        let out = render(&Context::default(), &m);
+        assert!(has_text(&out, "-9.5"));
+        assert!(has_text(&out, "—"));
+    }
+
+    #[test]
     fn renders_three_tracks_for_short_and_full_forecasts() {
         for count in [1, 2, 12, 36] {
             let ctx = Context::default();
@@ -909,6 +1186,9 @@ mod tests {
                 "BOUNDARY LAYER",
                 "SEVERE & SUCTION",
                 "STORM CORE",
+                "°F",
+                "J/kg",
+                "dBZ",
                 "SRH05",
                 "STP-Eff",
                 "VPPGF",
@@ -934,6 +1214,29 @@ mod tests {
             for (i, color) in bars.into_iter().enumerate() {
                 assert_eq!(color, reflectivity([15.0, 35.0, 50.0, 60.0][i % 4]));
             }
+        }
+    }
+
+    #[test]
+    fn hover_card_shows_all_eight_fields_without_replacing_the_selected_step() {
+        let ctx = Context::default();
+        let m = forecast(12);
+        let row = tracks(&render(&ctx, &m))[1];
+        let pos = pos2(row.left() + row.width() / 24.0, row.center().y);
+        let (out, action) = frame(&ctx, &m, vec![Event::PointerMoved(pos)]);
+        assert_eq!(action, None);
+        assert!(has_text(&out, "71.0°F"));
+        for value in [
+            "70.0°F",
+            "60.0°F",
+            "10.0 kt",
+            "15.0 dBZ",
+            "1000 J/kg",
+            "0.00",
+            "0.00 cm/s²",
+            "80 m²/s²",
+        ] {
+            assert!(has_text(&out, value), "missing {value}");
         }
     }
 
@@ -1036,18 +1339,30 @@ mod tests {
     #[test]
     fn compact_chart_keeps_labels_separate() {
         let ctx = Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
         let mut m = forecast(36);
         m.points[0].srh05 = -1200.0;
         m.points[0].dbz = -10.0;
+        m.points[1].ecape = 10300.;
         let out = ctx.run_ui(RawInput::default(), |ui| {
-            ui.set_max_size(vec2(518.0, 288.0));
+            ui.set_max_size(vec2(518.0, 320.0));
+            location_header(ui, &m);
             chart(ui, &m.points, Some(0));
         });
         let labels: Vec<_> = out
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some((t.galley.text(), t.visual_bounding_rect())),
+                Shape::Text(t) => {
+                    let rect = t.visual_bounding_rect();
+                    assert!(
+                        s.clip_rect.expand(1.).contains_rect(rect),
+                        "{} {rect:?} clipped by {:?}",
+                        t.galley.text(),
+                        s.clip_rect
+                    );
+                    Some((t.galley.text(), rect))
+                }
                 _ => None,
             })
             .collect();
@@ -1064,6 +1379,12 @@ mod tests {
         let ctx = Context::default();
         let out = render(&ctx, &PointMeteogram::default());
         assert!(has_text(&out, "No forecast frames at this location"));
+        assert!(has_text(
+            &out,
+            "Right-click any map location during an ArWen 5-min simulation or Live Barnes SFC analysis to plot a meteogram"
+        ));
+        assert!(!has_text(&out, "Peak dBZ"));
+        assert!(tracks(&out).is_empty());
         let mut open = false;
         assert_eq!(
             draw_meteogram_window(&ctx, &mut open, &forecast(1), Some(0)),

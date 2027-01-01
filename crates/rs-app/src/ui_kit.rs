@@ -17,6 +17,8 @@ use egui::{
 
 const ICE: Color32 = Color32::from_rgb(228, 237, 247);
 const MUTED: Color32 = Color32::from_rgb(143, 165, 189);
+const PANEL_RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+const PANEL_SHEEN: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 14);
 const TRANSITION: f32 = 0.14;
 const PILL_HEIGHT: f32 = 24.0;
 
@@ -24,7 +26,7 @@ fn obsidian(elevated: bool) -> Color32 {
     if elevated {
         Color32::from_rgba_unmultiplied(14, 20, 34, 238)
     } else {
-        Color32::from_rgba_unmultiplied(9, 13, 22, 220)
+        Color32::from_rgba_unmultiplied(9, 13, 22, 232)
     }
 }
 
@@ -56,23 +58,40 @@ pub fn paint_glass_panel(painter: &Painter, rect: Rect, radius: f32, elevated: b
     }
     painter.rect_filled(rect, r, obsidian(elevated));
 
-    // Clip the original rounded silhouette so even a shallow strip follows both corners.
-    let mut sheen = rect;
-    sheen.max.y = rect.top() + rect.height() * 0.24;
-    painter
-        .with_clip_rect(sheen)
-        .rect_filled(rect, r, Color32::from_white_alpha(12));
-    painter.rect_stroke(
-        rect,
-        r,
-        Stroke::new(px, Color32::from_white_alpha(20)),
-        StrokeKind::Inside,
-    );
+    // A dark inner keyline separates the rim from bright radar returns.
+    let inner = rect.shrink(px);
+    if inner.is_positive() {
+        painter.rect_stroke(
+            inner,
+            (r - px).max(0.0),
+            Stroke::new(px, Color32::from_black_alpha(64)),
+            StrokeKind::Inside,
+        );
+    }
+    painter.rect_stroke(rect, r, Stroke::new(px, PANEL_RIM), StrokeKind::Inside);
     if rect.width() > 2.0 * r {
+        let left = rect.left() + r;
+        let right = rect.right() - r;
+        // Fade the reflection into the body and taper it before the curved corners.
+        let depth = (rect.height() * 0.25).min(18.0);
+        if depth > px {
+            let fade = depth.min((right - left) * 0.5);
+            let top = rect.top() + px;
+            let bottom = rect.top() + depth;
+            let mut sheen = Mesh::default();
+            sheen.colored_vertex(pos2(left, top), Color32::TRANSPARENT);
+            sheen.colored_vertex(pos2(left + fade, top), PANEL_SHEEN);
+            sheen.colored_vertex(pos2(left, bottom), Color32::TRANSPARENT);
+            sheen.colored_vertex(pos2(right - fade, top), PANEL_SHEEN);
+            sheen.colored_vertex(pos2(right, bottom), Color32::TRANSPARENT);
+            sheen.colored_vertex(pos2(right, top), Color32::TRANSPARENT);
+            sheen.indices.extend([0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+            painter.add(sheen);
+        }
         painter.hline(
-            rect.left() + r..=rect.right() - r,
+            left..=right,
             rect.top() + 0.5 * px,
-            Stroke::new(px, Color32::from_white_alpha(42)),
+            Stroke::new(px, Color32::from_white_alpha(54)),
         );
     }
 }
@@ -83,7 +102,7 @@ pub fn glass_frame(radius: f32, elevated: bool) -> Frame {
         .inner_margin(Margin::symmetric(10, 8))
         .corner_radius(radius.max(0.0))
         .fill(obsidian(elevated))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(20)))
+        .stroke(Stroke::new(1.0, PANEL_RIM))
         .shadow(Shadow {
             offset: [0, 2],
             blur: if elevated { 14 } else { 8 },
@@ -678,25 +697,68 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
-                    Shape::Rect(r) => Some((r, s.clip_rect)),
+                    Shape::Rect(r) => Some(r),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(layers[0].0.rect, rect.expand(4.0));
-            assert_eq!(layers[1].0.rect, rect.expand(1.5));
-            assert_eq!(layers[2].0.fill, glass_frame(14.0, elevated).fill);
-            assert_eq!(layers[2].0.fill.a(), if elevated { 238 } else { 220 });
-            assert_eq!(layers[3].0.corner_radius, layers[2].0.corner_radius);
-            assert_eq!(layers[3].0.fill, Color32::from_white_alpha(12));
-            assert_eq!(layers[3].1.height(), 24.0);
+            assert_eq!(layers[0].rect, rect.expand(4.0));
+            assert_eq!(layers[1].rect, rect.expand(1.5));
+            let frame = glass_frame(14.0, elevated);
+            assert_eq!(layers[2].fill, frame.fill);
+            assert_eq!(layers[2].fill.a(), if elevated { 238 } else { 232 });
+            assert_eq!(layers[3].rect, rect.shrink(0.5));
             assert_eq!(
-                layers[4].0.stroke,
-                Stroke::new(0.5, Color32::from_white_alpha(20))
+                layers[3].stroke,
+                Stroke::new(0.5, Color32::from_black_alpha(64))
             );
-            let highlight = Stroke::new(0.5, Color32::from_white_alpha(42));
+            assert_eq!(layers[4].stroke, Stroke::new(0.5, frame.stroke.color));
+            let sheen = shapes(&out)
+                .find_map(|shape| match shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .expect("top reflection");
+            let bounds = Rect::from_min_max(pos2(24.0, 10.5), pos2(236.0, 28.0));
+            assert!(sheen.vertices.iter().all(|v| bounds.contains(v.pos)));
+            assert!(sheen.vertices.iter().any(|v| v.color == PANEL_SHEEN));
+            assert!(
+                sheen
+                    .vertices
+                    .iter()
+                    .all(|v| v.pos.y == bounds.top() || v.color.a() == 0)
+            );
+            let highlight = Stroke::new(0.5, Color32::from_white_alpha(54));
             assert!(shapes(&out).any(|s| {
                 matches!(s, Shape::LineSegment { stroke, .. } if *stroke == highlight)
             }));
+        }
+    }
+
+    #[test]
+    fn glass_keeps_telemetry_legible_over_dark_and_saturated_maps() {
+        let luminance = |color| {
+            let rgb = egui::Rgba::from(color);
+            0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
+        };
+        for elevated in [false, true] {
+            for map in [
+                Color32::BLACK,
+                Color32::RED,
+                Color32::YELLOW,
+                Color32::WHITE,
+            ] {
+                // Ignore the shadows to exercise the brightest possible background.
+                let body = map.blend(obsidian(elevated));
+                for bg in [body, body.blend(PANEL_SHEEN)] {
+                    for (ink, minimum) in [(ICE, 7.0), (MUTED, 4.5)] {
+                        let ratio = (luminance(ink) + 0.05) / (luminance(bg) + 0.05);
+                        assert!(
+                            ratio >= minimum,
+                            "{ink:?} on {bg:?} has contrast {ratio:.2}:1"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -23,6 +23,7 @@ const RADIUS: u8 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
+    #[allow(dead_code)]
     Info,
     Success,
     Warn,
@@ -30,6 +31,15 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Success => "OK",
+            Self::Warn => "WARN",
+            Self::Error => "ERR",
+        }
+    }
+
     fn color(self) -> Color32 {
         match self {
             Self::Info => Color32::from_rgb(0x38, 0xBD, 0xF8),
@@ -100,10 +110,12 @@ impl ToastManager {
         self.next_id = self.next_id.wrapping_add(1);
     }
 
+    #[allow(dead_code)]
     pub fn push_info(&mut self, title: impl Into<String>) {
         self.push(ToastKind::Info, title, None);
     }
 
+    #[allow(dead_code)]
     pub fn push_success(&mut self, title: impl Into<String>) {
         self.push(ToastKind::Success, title, None);
     }
@@ -112,6 +124,7 @@ impl ToastManager {
         self.push(ToastKind::Warn, title, None);
     }
 
+    #[allow(dead_code)]
     pub fn push_error(&mut self, title: impl Into<String>) {
         self.push(ToastKind::Error, title, None);
     }
@@ -220,27 +233,30 @@ fn paint_pill(
     hovered: bool,
 ) {
     let accent = item.kind.color();
-    let shadow = Shadow {
-        offset: [0, 3],
-        blur: 12,
-        spread: 0,
-        color: Color32::from_black_alpha(78),
-    };
-    painter.add(shadow.as_shape(rect, RADIUS));
-    let rim = Color32::from_white_alpha(if hovered { 72 } else { 36 });
+    for (drop, blur, alpha) in [(6, 20, 92), (2, 5, 68)] {
+        let shadow = Shadow {
+            offset: [0, drop],
+            blur,
+            spread: 0,
+            color: Color32::from_black_alpha(alpha),
+        };
+        painter.add(shadow.as_shape(rect, RADIUS));
+    }
+    let rim = Color32::from_rgba_unmultiplied(180, 210, 244, if hovered { 94 } else { 54 });
     painter.rect(
         rect,
         RADIUS,
-        Color32::from_rgba_unmultiplied(11, 16, 26, 232),
+        Color32::from_rgba_unmultiplied(13, 20, 32, 236),
         Stroke::new(1.0, rim),
         StrokeKind::Inside,
     );
+    painter.hline(
+        rect.left() + 11.0..=rect.right() - 11.0,
+        rect.top() + 0.5,
+        Stroke::new(1.0, Color32::from_white_alpha(42)),
+    );
 
     let bar = Rect::from_min_size(rect.min + vec2(8.0, 10.0), vec2(3.0, rect.height() - 20.0));
-    painter.add(
-        egui::epaint::RectShape::filled(bar.expand(2.0), 4, accent.gamma_multiply(0.35))
-            .with_blur_width(8.0),
-    );
     painter.rect_filled(bar, 2, accent);
 
     let left = rect.left() + 12.0;
@@ -251,7 +267,27 @@ fn paint_pill(
         Stroke::new(1.0, accent.gamma_multiply(0.6)),
     );
 
-    let text_rect = Rect::from_min_max(rect.min + vec2(21.0, 3.0), rect.max - vec2(12.0, 3.0));
+    let title_y = rect.top() + HEIGHT * 0.5;
+    let mut text_left = rect.left() + 21.0;
+    // Keep the title readable on narrow viewports, where the accent alone fits.
+    if rect.width() >= 200.0 {
+        let ink = Color32::from_white_alpha(if hovered { 230 } else { 192 });
+        let dot = pos2(text_left + 3.0, title_y);
+        painter.circle_filled(dot, 5.0, Color32::from_white_alpha(16));
+        painter.circle_filled(dot, 2.5, ink);
+        painter.text(
+            dot + vec2(9.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            item.kind.label(),
+            FontId::monospace(10.5),
+            ink,
+        );
+        text_left += 48.0;
+    }
+    let text_rect = Rect::from_min_max(
+        pos2(text_left, rect.top() + 3.0),
+        rect.max - vec2(12.0, 3.0),
+    );
     let text = painter.with_clip_rect(text_rect);
     let line = |value: &str, y: f32, size: f32, color: Color32| {
         let mut job =
@@ -261,7 +297,6 @@ fn paint_pill(
         let pos = pos2(text_rect.left(), y - galley.size().y * 0.5);
         text.galley(pos, galley, color);
     };
-    let title_y = rect.top() + HEIGHT * 0.5;
     line(&item.title, title_y, 14.0, Color32::from_rgb(237, 243, 252));
     if show_detail && let Some(detail) = &item.detail {
         line(
@@ -366,7 +401,18 @@ mod tests {
         assert_eq!(rects.len(), 4);
         assert_eq!(rects[3].max, h.anchor);
         assert!(rects.windows(2).all(|r| r[0].bottom() + GAP == r[1].top()));
-        for (item, rect) in h.manager.items.iter().zip(&rects) {
+        for ((item, rect), label) in h
+            .manager
+            .items
+            .iter()
+            .zip(&rects)
+            .zip(["INFO", "OK", "WARN", "ERR"])
+        {
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == label && rect.contains(t.pos))));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Circle(dot) if dot.radius == 2.5 && rect.contains(dot.center)
+                    && dot.fill == Color32::from_white_alpha(192))));
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 Shape::Text(t) if t.galley.text() == item.title && rect.contains(t.pos))));
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,

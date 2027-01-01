@@ -20,6 +20,8 @@ use rs_map::{
 
 use crate::colorbar::draw_colorbar_strip;
 use crate::cursor_probe::{draw_cursor_probe, sample_cursor_probe};
+use crate::dualpol_hud::{Tds3DBadge, ZdrColBadge, draw_dualpol_map_badges};
+use crate::layout_engine::HudSlotRects;
 use crate::overlays::{
     draw_cities, draw_crosshair, draw_cursor_inspector, draw_detections, draw_mping_reports,
     draw_nws_warnings, draw_radar_sites, draw_range_rings, draw_rhi_baseline, draw_rotation_tracks,
@@ -38,7 +40,10 @@ use crate::theme::{
 use crate::ui_kit::{badge_pill, glass_frame, paint_glass_panel, paint_pulse_dot};
 
 const MAX_GPU_TILE_TEXTURES: usize = 320;
+// Keep the renderer's two-point gutter. The visible divider is one physical pixel.
 const PANE_DIVIDER_PX: f32 = 2.0;
+const ZOOM_BUTTON: f32 = 32.0;
+const SCALE_WIDTH: f32 = 154.0;
 const SWIPE_GRIP_SIZE: Vec2 = vec2(124.0, 34.0);
 const COMMAND_CLEARANCE: f32 = 62.0;
 const TIMELINE_CLEARANCE: f32 = 88.0;
@@ -364,6 +369,33 @@ fn storm_item(cell: &rs_arwen::TrackedStormCell) -> StormConeOverlayItem<'_> {
     }
 }
 
+fn dualpol_badges(report: &rs_arwen::DualPolNowcastReport) -> (Vec<ZdrColBadge>, Vec<Tds3DBadge>) {
+    let columns = report
+        .zdr_columns
+        .iter()
+        .map(|c| ZdrColBadge {
+            lat: c.lat,
+            lon: c.lon,
+            depth_above_0c_km: c.max_height_above_0c_km,
+            peak_zdr_db: c.peak_zdr_db,
+            tilts: c.tilts_detected,
+        })
+        .collect();
+    let debris = report
+        .tds_3d
+        .iter()
+        .map(|d| Tds3DBadge {
+            lat: d.lat,
+            lon: d.lon,
+            debris_top_km: d.debris_top_km_agl,
+            min_cc: d.min_cc,
+            delta_vr_mps: d.max_delta_vr_mps,
+            tilts: d.tilts_detected,
+        })
+        .collect();
+    (columns, debris)
+}
+
 /// Render the synchronized 1 / 2 / 4-pane RadarScope Pro slippy-map viewport.
 ///
 /// Returns `Vec<(pane_index, (width_px, height_px))>` so the CUDA/CPU renderer can size each
@@ -398,24 +430,8 @@ pub fn draw_multi_pane_viewport(
     if state.active_pane >= state.pane_count() {
         state.active_pane = 0;
     }
-
-    // Draw crisp 2px obsidian divider lines between panes in Dual / Quad layouts
-    if visible_count > 1 {
-        let div_color = Color32::from_rgb(0x16, 0x20, 0x33);
-        let v_div = Rect::from_min_max(
-            pos2(top_left.right(), total_rect.top()),
-            pos2(top_left.right() + PANE_DIVIDER_PX, total_rect.bottom()),
-        );
-        ui.painter().rect_filled(v_div, 0.0, div_color);
-
-        if visible_count == 4 {
-            let h_div = Rect::from_min_max(
-                pos2(total_rect.left(), top_left.bottom()),
-                pos2(total_rect.right(), top_left.bottom() + PANE_DIVIDER_PX),
-            );
-            ui.painter().rect_filled(h_div, 0.0, div_color);
-        }
-    }
+    // The engine analyzed the focused frame before this pass accepts new clicks.
+    let dualpol_side = state.active_pane;
 
     // Pass 1: Process canvas pointer interactions across panes so shared camera & hover_lat_lon
     // are 100% synchronized across ALL panes on this exact frame!
@@ -619,7 +635,17 @@ pub fn draw_multi_pane_viewport(
     let mut right = total_rect;
     right.min.x = split_x;
 
-    // Build the borrowed view models once, even in Quad. Only ring records need copying.
+    let active_tactical_raster: Option<(egui::TextureId, ViewportBounds)> = ui.ctx().data(|d| {
+        let id = egui::Id::new("active_tactical_raster");
+        // The optional snapshot takes precedence over a cached texture pair.
+        d.get_temp::<Option<_>>(id)
+            .unwrap_or_else(|| d.get_temp(id))
+    });
+
+    // Build the overlay data once, even in Quad.
+    let report = &state.dualpol_report;
+    let has_badges = !report.zdr_columns.is_empty() || !report.tds_3d.is_empty();
+    let badges = (state.show_dualpol_badges && has_badges).then(|| dualpol_badges(report));
     let boundaries = if state.show_boundaries && !state.detected_boundaries.is_empty() {
         state
             .detected_boundaries
@@ -636,7 +662,8 @@ pub fn draw_multi_pane_viewport(
     };
     for (pane_idx, (&pane_rect, resp)) in pane_rects.iter().zip(&pane_responses).enumerate() {
         let pane_data = input.pane(pane_idx, state);
-        let show_meso = state.meso.enabled && (!state.comparing() || swipe || pane_idx == 1);
+        let model_side = !state.comparing() || swipe || pane_idx == 1;
+        let show_meso = state.meso.enabled && model_side;
         let meso_painter = ui
             .painter()
             .with_clip_rect(if swipe { right } else { pane_rect });
@@ -712,6 +739,16 @@ pub fn draw_multi_pane_viewport(
             }
         } else if !plot_only {
             draw_radar(pane_data, pane_rect);
+        }
+
+        // Model overlays share the meso clip, even when the meso fill is disabled.
+        // Project against the full pane so moving the curtain never scales the grid.
+        if model_side
+            && state.active_tactical_layer.is_some()
+            && let Some((tex_id, bounds)) = active_tactical_raster
+        {
+            let dest = radar_destination_rect(pane_rect, &state.camera, Some(bounds));
+            meso_painter.image(tex_id, dest, UV_FULL, Color32::from_white_alpha(200));
         }
 
         // 3. Vector borders/highways/labels ON TOP of radar sweep (or embedded US Census states
@@ -803,6 +840,24 @@ pub fn draw_multi_pane_viewport(
             );
         }
 
+        if (!state.comparing() || swipe || pane_idx == dualpol_side)
+            && let Some((zdr_badges, tds_badges)) = &badges
+        {
+            let clip = if swipe {
+                [left, right][dualpol_side]
+            } else {
+                pane_rect
+            };
+            draw_dualpol_map_badges(
+                &pane_painter.with_clip_rect(clip),
+                pane_rect,
+                &state.camera,
+                zdr_badges,
+                tds_badges,
+                ui.input(|i| i.time),
+            );
+        }
+
         // 8. Interactive global radar site pins (returns hovered site ID if within 9 px)
         let hovered_site_id = if state.overlays.show_sites {
             draw_radar_sites(
@@ -883,16 +938,7 @@ pub fn draw_multi_pane_viewport(
             }
         }
 
-        // 11. Active pane cyan border highlight (subtle hairline border on inactive panes)
-        let is_active = pane_idx == state.active_pane;
-        if visible_count > 1 {
-            let border = if is_active {
-                Stroke::new(1.6, ACCENT_CYAN)
-            } else {
-                Stroke::new(1.0, BORDER_SUBTLE)
-            };
-            pane_painter.rect_stroke(pane_rect, 0.0, border, StrokeKind::Inside);
-        } else {
+        if visible_count == 1 {
             pane_painter.rect_stroke(
                 pane_rect,
                 0.0,
@@ -906,39 +952,118 @@ pub fn draw_multi_pane_viewport(
         }
     }
 
+    // Paint after click handling so the focus accent moves on the same frame.
+    if visible_count > 1 {
+        draw_pane_dividers(ui.painter(), total_rect, &pane_rects, state.active_pane);
+    }
+
     // Full-bleed maps extend beneath the floating controls. Inset only the HUD.
+    let hud_slots: Option<HudSlotRects> = ui
+        .ctx()
+        .data(|d| d.get_temp(egui::Id::new("hud_slot_rects")));
     let mut header_top = total_rect.top() + COMMAND_CLEARANCE;
+    if let Some(slots) = hud_slots {
+        header_top = slots.top_left_command.bottom() + 8.0;
+        if let Some(sim) = slots.top_center_sim {
+            header_top = header_top.max(sim.bottom() + 8.0);
+        }
+    }
     if state.comparing()
         && let Some(rep) = &state.verify_report
     {
-        let mut area = total_rect.shrink2(vec2(8.0, 0.0));
-        area.min.y = header_top;
-        area.max.y = total_rect.center().y - HEADER_HEIGHT - 12.0;
-        if swipe {
-            area.max.y -= SWIPE_GRIP_SIZE.y * 0.5;
-        }
-        if let Some(strip) = draw_verification_strip(ui.painter(), area, rep) {
-            header_top = strip.bottom() + 8.0;
+        let area = match hud_slots {
+            Some(slots) => slots.verify_strip,
+            None => {
+                let mut area = total_rect.shrink2(vec2(8.0, 0.0));
+                area.min.y = header_top;
+                area.max.y = total_rect.center().y - HEADER_HEIGHT - 12.0;
+                if swipe {
+                    area.max.y -= SWIPE_GRIP_SIZE.y * 0.5;
+                }
+                Some(area)
+            }
+        };
+        if let Some(area) = area
+            && let Some(strip) = draw_verification_strip(ui.painter(), area, rep)
+        {
+            let reserved = if hud_slots.is_some() { area } else { strip };
+            header_top = header_top.max(reserved.bottom() + 8.0);
         }
     }
 
-    // Chrome paints after the map. Use the previous area sizes for the rail and
-    // stacked transport, with room for a loading row on its first frame.
-    let (rail, transport) = ui.ctx().memory(|m| {
-        (
-            m.area_rect(egui::Id::new("hud_product_rail")),
-            m.area_rect(egui::Id::new("hud_transport")),
+    if let Some(layer) = state.active_tactical_layer
+        && let Some((pill, close)) = draw_tactical_layer_pill(
+            ui,
+            total_rect,
+            header_top,
+            hud_slots,
+            swipe.then(|| swipe_grip_rect(total_rect, split_x)),
+            layer,
         )
-    });
-    let bottom_clearance = TIMELINE_CLEARANCE
-        + if state.loading_progress.is_some() {
-            28.0
-        } else {
-            0.0
-        };
-    let hud_bottom = transport.map_or(total_rect.bottom() - bottom_clearance, |rect| {
-        (total_rect.bottom() - bottom_clearance).min(rect.top())
-    });
+    {
+        header_top = pill.bottom() + 8.0;
+        if close {
+            state.active_tactical_layer = None;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let (rail, hud_bottom, scale_bar, zoom_pill) = if let Some(slots) = hud_slots {
+        (
+            Some(slots.product_rail),
+            slots.bottom_timeline.top(),
+            Some(slots.scale_bar_rect()),
+            Some(slots.zoom_pill_rect()),
+        )
+    } else {
+        // Without solver data, use last frame's chrome measurements.
+        let (rail, transport, toasts) = ui.ctx().memory(|m| {
+            let mut toasts = Rect::NOTHING;
+            for slot in 0..4usize {
+                let id = egui::Id::new(("system_toast", slot));
+                if m.areas()
+                    .is_visible(&egui::LayerId::new(egui::Order::Foreground, id))
+                    && let Some(rect) = m.area_rect(id)
+                {
+                    toasts = toasts.union(rect);
+                }
+            }
+            (
+                m.area_rect(egui::Id::new("hud_product_rail")),
+                m.area_rect(egui::Id::new("hud_transport")),
+                toasts,
+            )
+        });
+        let bottom_clearance = TIMELINE_CLEARANCE
+            + if state.loading_progress.is_some() {
+                28.0
+            } else {
+                0.0
+            };
+        let transport = transport.unwrap_or_else(|| {
+            // Before the first chrome pass, reserve the centered filmstrip's maximum width.
+            let screen = ui.ctx().content_rect();
+            Rect::from_center_size(
+                screen.center_bottom() - vec2(0.0, bottom_clearance * 0.5),
+                vec2(740.0, bottom_clearance),
+            )
+        });
+        let hud_bottom = (total_rect.bottom() - bottom_clearance).min(transport.top());
+        let mut available = top_left;
+        available.min.x += 84.0;
+        if let Some(rail) = rail {
+            available.min.x = available.left().max(rail.right() + 8.0);
+        }
+        available.min.y = header_top + HEADER_HEIGHT + 10.0;
+        let navigation = navigation_rect(available, hud_bottom, transport, toasts);
+        let zoom = navigation
+            .map(|nav| Rect::from_min_max(nav.right_top() - vec2(3.0 * ZOOM_BUTTON, 0.0), nav.max));
+        let scale = navigation.zip(zoom).and_then(|(nav, zoom)| {
+            (nav.width() > zoom.width() + 8.0)
+                .then(|| Rect::from_min_max(nav.min, zoom.left_bottom() - vec2(8.0, 0.0)))
+        });
+        (rail, hud_bottom, scale, zoom)
+    };
     for &(idx, _) in &sizes {
         let map_idx = if swipe { 0 } else { idx };
         let Some(&pane_rect) = pane_rects.get(map_idx) else {
@@ -982,7 +1107,19 @@ pub fn draw_multi_pane_viewport(
             && state.meso.plot_only
             && input.meso_fill.is_some()
             && (!state.comparing() || idx == 1);
+        for nav in [scale_bar, zoom_pill].into_iter().flatten() {
+            if nav.intersects(hud) {
+                hud.max.y = nav.top();
+            }
+        }
         draw_legends(ui, hud, idx, state, input, plot_only);
+    }
+
+    if let Some(scale) = scale_bar {
+        draw_scale_bar(ui.painter(), scale, state.camera);
+    }
+    if let Some(zoom) = zoom_pill {
+        draw_zoom_pill(ui, zoom, &mut state.camera, commands);
     }
 
     if probe_enabled
@@ -994,16 +1131,39 @@ pub fn draw_multi_pane_viewport(
         && let Some((lat, lon)) = state.hover_lat_lon
     {
         let product = input.pane(hovered_side, state).product;
-        // meso_fill is a GPU texture, not a sampleable MesoGrid2D.
-        let sample = sample_cursor_probe(
+        let active_meso_grid: Option<std::sync::Arc<rs_core::MesoGrid2D>> = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("active_meso_grid_probe")));
+        let mut sample = sample_cursor_probe(
             lat,
             lon,
             probe_frame,
             product,
             state.target_tilt_deg,
-            None,
+            active_meso_grid.as_deref(),
             state.meso.fill_field,
         );
+        // meso_grid_from_barnes zero-fills unavailable vertical diagnostics.
+        // Never present those placeholders as measured storm conditions.
+        if active_meso_grid
+            .as_ref()
+            .is_some_and(|g| g.source_label.starts_with("Barnes ASOS/METAR"))
+            && [
+                sample.sota_ecape,
+                sample.sota_srh500,
+                sample.sota_stp_eff,
+                sample.sota_vppgf,
+            ] == [Some(0.0); 4]
+        {
+            use rs_core::MesoField::{Ecape, Srh05, StpEff, Vppgf};
+            sample.sota_ecape = None;
+            sample.sota_srh500 = None;
+            sample.sota_stp_eff = None;
+            sample.sota_vppgf = None;
+            if matches!(state.meso.fill_field, Some(Ecape | Srh05 | StpEff | Vppgf)) {
+                sample.meso_primary_value = None;
+            }
+        }
         draw_cursor_probe(ui.painter(), resp.rect, pos, &sample);
     }
     // Keep the detailed inspector available without sampling a second time on every hover.
@@ -1024,6 +1184,299 @@ pub fn draw_multi_pane_viewport(
     }
 
     sizes
+}
+
+fn draw_pane_dividers(painter: &egui::Painter, area: Rect, panes: &[Rect], active: usize) {
+    let scale = painter.pixels_per_point();
+    let px = scale.recip();
+    let glass = Stroke::new(px, ACCENT_CYAN.gamma_multiply_u8(108));
+    let x = egui::lerp(panes[0].right()..=panes[1].left(), 0.5);
+    painter.vline(x.round_to_pixel_center(scale), area.y_range(), glass);
+    if let Some(lower) = panes.get(2) {
+        let y = egui::lerp(panes[0].bottom()..=lower.top(), 0.5);
+        painter.hline(area.x_range(), y.round_to_pixel_center(scale), glass);
+    }
+    if let Some(&pane) = panes.get(active) {
+        let p = painter.with_clip_rect(pane);
+        let y = pane.top().round_to_pixels(scale) + 0.5 * px;
+        for (width, alpha) in [(10.0, 14), (4.0, 32), (px, 230)] {
+            p.hline(
+                pane.x_range(),
+                y,
+                Stroke::new(width, ACCENT_CYAN.gamma_multiply_u8(alpha)),
+            );
+        }
+    }
+}
+
+/// One shared control for the model layer across all map panes.
+fn draw_tactical_layer_pill(
+    ui: &mut egui::Ui,
+    viewport: Rect,
+    top: f32,
+    slots: Option<HudSlotRects>,
+    grip: Option<Rect>,
+    layer: rs_arwen::TacticalRasterLayer,
+) -> Option<(Rect, bool)> {
+    use rs_arwen::TacticalRasterLayer::*;
+    let label = match layer {
+        FlashDaDeltaDbz => "FlashDA ΔdBZ",
+        FlashDaDeltaUpdraft => "FlashDA ΔW",
+        FlashDaSpreadDbz => "4DEnVar σdBZ",
+        ProbRefl45 => "P(≥45 dBZ)",
+        ProbUh75 => "P(UH ≥75)",
+        VortTilting => "Vorticity tilting",
+        VortStretching => "Vorticity stretching",
+        TornadogenesisIndex => "Vorticity TPI",
+    };
+    const HEIGHT: f32 = 28.0;
+    let mut row = Rect::from_min_max(
+        pos2(viewport.left() + 8.0, top),
+        pos2(viewport.right() - 8.0, top + HEIGHT),
+    );
+    let mut bottom = viewport.bottom() - TIMELINE_CLEARANCE;
+    if let Some(slots) = slots {
+        bottom = slots
+            .bottom_timeline
+            .top()
+            .min(slots.zoom_pill_rect().top())
+            - 8.0;
+        for left in [Some(slots.product_rail), slots.meso_dock]
+            .into_iter()
+            .flatten()
+        {
+            if left.intersects(row) {
+                row.min.x = row.left().max(left.right() + 8.0);
+            }
+        }
+        for right in [slots.right_inspector, Some(slots.toast_region())]
+            .into_iter()
+            .flatten()
+        {
+            if right.intersects(row) {
+                row.max.x = row.right().min(right.left() - 8.0);
+            }
+        }
+    }
+    if row.bottom() > bottom {
+        return None;
+    }
+    // A short map can put the swipe handle on the same row as the layer tag.
+    if let Some(grip) = grip.filter(|g| g.expand(8.0).intersects(row)) {
+        if grip.center().x >= row.center().x {
+            row.max.x = grip.left() - 8.0;
+        } else {
+            row.min.x = grip.right() + 8.0;
+        }
+    }
+    let padding = 14.0 + HEIGHT;
+    let galley = [label, layer.code()]
+        .into_iter()
+        .map(|text| {
+            ui.painter()
+                .layout_no_wrap(text.into(), FontId::monospace(12.0), ACCENT_CYAN)
+        })
+        .find(|g| g.size().x + padding <= row.width())?;
+    let rect = Rect::from_center_size(row.center(), vec2(galley.size().x + padding, HEIGHT))
+        .round_to_pixels(ui.painter().pixels_per_point());
+    let close = Rect::from_min_size(rect.right_top() - vec2(HEIGHT, 0.0), Vec2::splat(HEIGHT));
+    let response = ui
+        .interact(
+            close,
+            ui.id().with("clear_tactical_layer"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Hide {}", layer.label()));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide tactical layer")
+    });
+    let p = ui.painter();
+    paint_glass_panel(p, rect, HEIGHT * 0.5, true);
+    p.galley(
+        rect.left_center() + vec2(12.0, -galley.size().y * 0.5),
+        galley,
+        ACCENT_CYAN,
+    );
+    if response.hovered() {
+        p.circle_filled(close.center(), 10.0, ACCENT_CYAN.gamma_multiply_u8(48));
+    }
+    p.text(
+        close.center(),
+        egui::Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional(17.0),
+        TEXT_PRIMARY,
+    );
+    Some((rect, response.clicked()))
+}
+
+/// Prefer the bottom margin beside the transport. Lift the row as a unit on
+/// narrow windows, reserving its footprint before positioning the legends.
+fn navigation_rect(area: Rect, hud_bottom: f32, transport: Rect, toasts: Rect) -> Option<Rect> {
+    let row = |bottom: f32, width: f32| {
+        Rect::from_min_size(
+            pos2(area.left(), bottom - 22.0 - ZOOM_BUTTON * 0.5),
+            vec2(width, ZOOM_BUTTON),
+        )
+    };
+    let zoom_width = 3.0 * ZOOM_BUTTON;
+    let raised = hud_bottom.min(area.bottom());
+    // Shorten the ruler before moving the controls above the timeline.
+    let full = SCALE_WIDTH + 8.0 + zoom_width;
+    let compact = 120.0 + 8.0 + zoom_width;
+    [
+        row(area.bottom(), full),
+        row(area.bottom(), compact),
+        row(raised, full),
+        row(raised, compact),
+        row(area.bottom(), zoom_width),
+        row(raised, zoom_width),
+    ]
+    .into_iter()
+    .find(|rect| {
+        rect.top() >= area.top()
+            && rect.right() + 8.0 <= area.right()
+            && !rect.expand(8.0).intersects(toasts)
+            && (rect.bottom() <= hud_bottom || !rect.expand(8.0).intersects(transport))
+    })
+}
+
+/// Select the largest round distance that fits, including quarter-decade
+/// radar ranges such as 25 and 250 km. Return the label and its exact span.
+fn scale_step(km_per_point: f64, max_points: f32, metric: bool) -> (String, f32) {
+    let km = km_per_point * f64::from(max_points);
+    let (limit, unit) = match (metric, km) {
+        (true, d) if d < 1.0 => (d * 1000.0, "m"),
+        (true, d) => (d, "km"),
+        (false, d) if d < 1.609344 => (d * 1000.0 / 0.3048, "ft"),
+        (false, d) => (d / 1.609344, "mi"),
+    };
+    let decade = 10.0_f64.powf(limit.log10().floor());
+    let value = [5.0, 2.5, 2.0, 1.0]
+        .into_iter()
+        .map(|step| step * decade)
+        .find(|&n| n <= limit && n.fract() == 0.0)
+        .unwrap_or(decade);
+    (
+        format!("{value:.0} {unit}"),
+        max_points * (value / limit) as f32,
+    )
+}
+
+fn draw_scale_bar(painter: &egui::Painter, rect: Rect, camera: MercatorCamera) {
+    if rect.width() < 88.0 || rect.height() < 25.0 {
+        return;
+    }
+    // Ground distance across one point at the shared camera latitude. Using
+    // the radar geodesic keeps both scales consistent with the ruler tool.
+    let lat = camera.center_lat;
+    let km = rs_core::haversine_bearing_km(lat, 0.0, lat, 360.0 / camera.world_px()).0;
+    if !km.is_finite() || km <= 0.0 {
+        return;
+    }
+    paint_glass_panel(painter, rect, 12.0, false);
+    let scale = painter.pixels_per_point();
+    let x = (rect.left() + 11.0).round_to_pixel_center(scale);
+    for (metric, dy, color) in [(true, -6.5, ACCENT_CYAN), (false, 6.5, TEXT_PRIMARY)] {
+        let (label, span) = scale_step(km, rect.width() - 72.0, metric);
+        let y = (rect.center().y + dy).round_to_pixel_center(scale);
+        let end = (x + span).round_to_pixel_center(scale);
+        let stroke = Stroke::new(scale.recip(), color);
+        painter.hline(x..=end, y, stroke);
+        for tx in [x, end] {
+            painter.vline(tx, y - 3.0..=y + 3.0, stroke);
+        }
+        painter.text(
+            pos2(rect.right() - 11.0, y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            FontId::monospace(10.5),
+            color,
+        );
+    }
+}
+
+fn draw_zoom_pill(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    camera: &mut MercatorCamera,
+    commands: &mut Vec<UiCommand>,
+) {
+    let width = rect.width() / 3.0;
+    if width < 16.0 || rect.height() < 16.0 {
+        return;
+    }
+    paint_glass_panel(ui.painter(), rect, 14.0, true);
+    let px = ui.painter().pixels_per_point().recip();
+    for (idx, (label, hint, delta)) in [
+        ("+", "Zoom in", 1.0),
+        ("−", "Zoom out", -1.0),
+        ("FIT", "Recenter on radar site", 0.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let button = Rect::from_min_size(
+            rect.min + vec2(idx as f32 * width, 0.0),
+            vec2(width, rect.height()),
+        );
+        let response = ui
+            .interact(
+                button,
+                ui.id().with(("map_zoom", idx)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(hint);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
+        if response.clicked() {
+            if delta == 0.0 {
+                commands.push(UiCommand::RecenterOnSite);
+            } else {
+                camera.zoom =
+                    (camera.zoom + delta).clamp(MercatorCamera::MIN_ZOOM, MercatorCamera::MAX_ZOOM);
+            }
+            ui.ctx().request_repaint();
+        }
+        let p = ui.painter();
+        if idx > 0 {
+            p.vline(
+                button.left(),
+                button.shrink(8.0).y_range(),
+                Stroke::new(px, Color32::from_white_alpha(45)),
+            );
+        }
+        if response.hovered() || response.is_pointer_button_down_on() {
+            let alpha = if response.is_pointer_button_down_on() {
+                55
+            } else {
+                28
+            };
+            p.rect_filled(
+                button.shrink(3.0),
+                10.0,
+                ACCENT_CYAN.gamma_multiply_u8(alpha),
+            );
+        }
+        let color = if response.hovered() || delta == 0.0 {
+            ACCENT_CYAN
+        } else {
+            TEXT_PRIMARY
+        };
+        let font = if delta == 0.0 {
+            FontId::monospace(11.0_f32.min(width * 0.45))
+        } else {
+            FontId::proportional(19.0_f32.min(rect.height() - 2.0))
+        };
+        p.text(
+            button.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            color,
+        );
+    }
 }
 
 fn verification_color(score: f32) -> Color32 {
@@ -1084,6 +1537,22 @@ fn draw_verification_strip(
     }
     if galley.size().x + padding.x > area.width() {
         galley = layout("\n", "\n");
+    }
+    // A narrow solver slot may have room for just the two highlighted scores.
+    if galley.size().x + padding.x > area.width() || galley.size().y + padding.y > area.height() {
+        let font = FontId::monospace(11.0);
+        let mut compact = LayoutJob::simple_singleline(
+            format!("CSI35 {:.2}", scores.csi),
+            font.clone(),
+            verification_color(scores.csi),
+        );
+        compact.append(" | ", 0.0, TextFormat::simple(font.clone(), TEXT_MUTED));
+        compact.append(
+            &format!("FSS25 {fss25:.2}"),
+            0.0,
+            TextFormat::simple(font, verification_color(fss25)),
+        );
+        galley = painter.layout_job(compact);
     }
     let size = galley.size() + padding;
     if size.x > area.width() || size.y > area.height() {
@@ -1605,6 +2074,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scale_tracks_mercator_latitude_zoom_and_statute_distance() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(84.0, 100.0), vec2(SCALE_WIDTH, ZOOM_BUTTON));
+        let labels = |center_lat, zoom| {
+            let camera = MercatorCamera {
+                center_lat,
+                center_lon: -97.0,
+                zoom,
+            };
+            let out = ctx.run_ui(Default::default(), |ui| {
+                draw_scale_bar(ui.painter(), rect, camera)
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(0.0, 8.0), ["50 km", "25 mi"]);
+        assert_eq!(labels(60.0, 8.0), labels(0.0, 9.0));
+        assert_eq!(labels(0.0, 9.0), ["25 km", "10 mi"]);
+        assert_eq!(labels(0.0, MercatorCamera::MAX_ZOOM), ["250 m", "1000 ft"]);
+        for km in [10.0, 25.0, 50.0, 100.0, 250.0] {
+            let (label, length) = scale_step(km / 80.0, 82.0, true);
+            assert_eq!(label, format!("{km} km"));
+            assert!((length - 80.0).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn navigation_clears_transport_and_toasts_or_collapses() {
+        let area = Rect::from_min_max(pos2(84., 102.), pos2(1600., 800.));
+        let timeline = Rect::from_min_size(pos2(430., 720.), vec2(740., 66.));
+        let nav = navigation_rect(area, 712., timeline, Rect::NOTHING).unwrap();
+        assert_eq!(nav.left_center(), pos2(84., 778.));
+        let stacked = timeline.translate(vec2(-290., 0.));
+        let lifted = navigation_rect(area, 712., stacked, Rect::NOTHING).unwrap();
+        assert!(lifted.bottom() < 712.);
+        assert!(!lifted.intersects(stacked));
+        let toast = Rect::from_min_max(pos2(216., 600.), pos2(528., 776.));
+        let compact = navigation_rect(area, 712., stacked, toast).unwrap();
+        assert!(!compact.intersects(toast));
+        assert_eq!(compact.width(), ZOOM_BUTTON * 3.);
+        assert!(navigation_rect(Rect::ZERO, 0., Rect::NOTHING, Rect::NOTHING).is_none());
+    }
+
+    #[test]
+    fn zoom_pill_owns_clicks_clamps_zoom_and_dispatches_site_recenter() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(84., 140.), vec2(3. * ZOOM_BUTTON, ZOOM_BUTTON));
+        let mut camera = MercatorCamera::default();
+        let mut commands = Vec::new();
+        let mut tick = |camera: &mut MercatorCamera, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let canvas =
+                        ui.allocate_rect(ui.available_rect_before_wrap(), Sense::click_and_drag());
+                    assert!(!canvas.clicked());
+                    draw_zoom_pill(ui, rect, camera, &mut commands);
+                },
+            );
+        };
+        tick(&mut camera, vec![]);
+        let click = |index: f32| {
+            let pos = rect.left_center() + vec2((index + 0.5) * ZOOM_BUTTON, 0.);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let original = camera;
+        tick(&mut camera, click(0.));
+        assert_eq!(
+            camera,
+            MercatorCamera {
+                zoom: original.zoom + 1.,
+                ..original
+            }
+        );
+        tick(&mut camera, click(1.));
+        assert!((camera.zoom - original.zoom).abs() < 1e-9);
+        camera.zoom = MercatorCamera::MAX_ZOOM;
+        tick(&mut camera, click(0.));
+        assert_eq!(camera.zoom, MercatorCamera::MAX_ZOOM);
+        camera.zoom = MercatorCamera::MIN_ZOOM;
+        tick(&mut camera, click(1.));
+        assert_eq!(camera.zoom, MercatorCamera::MIN_ZOOM);
+        tick(&mut camera, click(2.));
+        assert!(matches!(&commands[..], [UiCommand::RecenterOnSite]));
+    }
+
+    #[test]
     fn verification_strip_fits_below_commands_and_highlights_independent_scores() {
         use rs_arwen::storm_verify::{ContingencyScores, FssScore, PairVerificationReport};
         let ctx = egui::Context::default();
@@ -1653,6 +2224,64 @@ mod tests {
                         .iter()
                         .any(|section| &text.text()[section.byte_range.clone()] == value
                             && section.format.color == color)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_verification_and_layer_pill_fit_beside_swipe_grip() {
+        let ctx = egui::Context::default();
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(720., 480.));
+        let grip = swipe_grip_rect(pane, pane.center().x);
+        let area = Rect::from_center_size(pos2(360., 184.), vec2(320., 44.));
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let strip = draw_verification_strip(ui.painter(), area, &Default::default()).unwrap();
+            assert!(area.contains_rect(strip));
+            let (pill, _) = draw_tactical_layer_pill(
+                ui,
+                pane,
+                area.bottom() + 8.,
+                None,
+                Some(grip),
+                rs_arwen::TacticalRasterLayer::ProbUh75,
+            )
+            .unwrap();
+            assert!(pane.contains_rect(pill));
+            assert!(!pill.intersects(grip));
+            assert!(!pill.intersects(area));
+        });
+    }
+
+    #[test]
+    fn pane_hairlines_are_one_physical_pixel_and_follow_focus() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        for scale in [1.0, 1.5, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            for layout in [PaneLayout::Dual, PaneLayout::Quad] {
+                let panes = compute_pane_rects(area, layout);
+                let active = panes.len() - 1;
+                let out = ctx.run_ui(Default::default(), |ui| {
+                    draw_pane_dividers(ui.painter(), area, &panes, active);
+                });
+                let hairlines: Vec<_> = out.shapes.iter().filter(|s| matches!(
+                    &s.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == scale.recip()
+                )).collect();
+                assert_eq!(
+                    hairlines.len(),
+                    if layout == PaneLayout::Quad { 3 } else { 2 }
+                );
+                let focus = hairlines.last().unwrap();
+                assert_eq!(focus.clip_rect, panes[active]);
+                let egui::Shape::LineSegment { points, .. } = &focus.shape else {
+                    unreachable!()
+                };
+                let expected_y = (panes[active].top() * scale).round() + 0.5;
+                assert_eq!(points[0].y, points[1].y);
+                assert!(
+                    (points[0].y * scale - expected_y).abs() < 0.001,
+                    "{points:?} at {scale}x"
                 );
             }
         }
@@ -1882,6 +2511,47 @@ mod tests {
         assert!(sim_labels.iter().any(|s| s.starts_with("0.0 km · ")));
         assert!(!obs_labels.iter().any(|s| s.starts_with("0.0 km · ")));
         assert!(sim_labels.iter().any(|s| s == "No data"));
+
+        // The live CPU grid can change independently of the map texture.
+        let surface = rs_arwen::run_barnes_surface_analysis(
+            &[],
+            site_lat,
+            site_lon,
+            3,
+            3,
+            1000.,
+            Default::default(),
+        );
+        let mut grid = rs_arwen::meso_grid_from_barnes(&surface, frame.timestamp_utc);
+        grid.t2_f.fill(82.);
+        grid.td2_f.fill(69.);
+        let id = egui::Id::new("active_meso_grid_probe");
+        ctx.data_mut(|d| d.insert_temp(id, std::sync::Arc::new(grid.clone())));
+        let (_, _, surface_labels) = tick(&mut state, hover(sim_pos));
+        assert!(surface_labels.iter().any(|s| s.starts_with("T2 82")));
+        assert!(surface_labels.iter().any(|s| s.starts_with("Td2 69")));
+        assert!(!surface_labels.iter().any(|s| s.starts_with("ECAPE ")));
+        grid.source_label = "ArWen".into();
+        grid.ecape.fill(1800.);
+        grid.srh05.fill(135.);
+        grid.stp_eff.fill(2.5);
+        grid.vppgf.fill(6.);
+        ctx.data_mut(|d| d.insert_temp(id, std::sync::Arc::new(grid)));
+        let (_, _, model_labels) = tick(&mut state, hover(sim_pos));
+        for reading in [
+            "ECAPE 1800",
+            "SRH500 135",
+            "STP-E 2.5",
+            "VPPGF +6.0",
+            "T2 82",
+            "Td2 69",
+        ] {
+            assert!(
+                model_labels.iter().any(|s| s.starts_with(reading)),
+                "{reading} absent from {model_labels:?}"
+            );
+        }
+        ctx.data_mut(|d| d.remove::<std::sync::Arc<rs_core::MesoGrid2D>>(id));
         state.ruler.active = true;
         assert!(
             !tick(&mut state, hover(sim_pos))
@@ -1947,6 +2617,174 @@ mod tests {
         assert_eq!(meso, [screen]);
     }
 
+    fn empty_map<'a>(
+        tiles: &'a TileManager,
+        vectors: &'a VectorTileManager,
+        site_lat_lon: (f64, f64),
+    ) -> PaneRenderInput<'a> {
+        PaneRenderInput {
+            panes: &[],
+            meso_fill: None,
+            meso_contours: &[],
+            meso_contour_field: None,
+            meso_barbs: &[],
+            basemap_style: BasemapStyle::VectorOnly,
+            tile_manager: tiles,
+            vector_tile_manager: vectors,
+            alerts: &[],
+            detections: &[],
+            rotation_tracks: &[],
+            mping_reports: &[],
+            current_frame: None,
+            obs_frame: None,
+            sim_frame: None,
+            compare_delta_min: None,
+            obs_count: 0,
+            sim_count: 0,
+            site_lat_lon,
+        }
+    }
+
+    #[test]
+    fn swipe_keeps_focused_badges_and_model_raster_separate_and_honors_hud_slots() {
+        use crate::layout_engine::{HudLayoutInput, solve_hud_layout};
+        use egui::{Event, Shape, TextureId};
+
+        let ctx = egui::Context::default();
+        let mut state = UiState {
+            compare_mode: CompareMode::Swipe,
+            compare_swipe_pos: 0.5,
+            active_pane: 0,
+            active_tactical_layer: Some(rs_arwen::TacticalRasterLayer::FlashDaDeltaDbz),
+            show_dualpol_badges: true,
+            verify_report: Some(Default::default()),
+            ..Default::default()
+        };
+        state.overlays.show_basemap = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.));
+        let slots = solve_hud_layout(HudLayoutInput {
+            screen,
+            rhi_dock_height: 150.,
+            sim_island_active: true,
+            compare_verify_active: true,
+            meso_dock_open: false,
+            right_inspector_open: true,
+            toasts_count: 4,
+        });
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(1280., 650.));
+        let texture = TextureId::User(91);
+        let bounds = state.camera.viewport_bounds(700., 400.);
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("hud_slot_rects"), slots);
+            data.insert_temp(
+                egui::Id::new("active_tactical_raster"),
+                Some((texture, bounds)),
+            );
+        });
+        let (lat, lon) = state.camera.screen_to_lat_lon(180., 320., 1280., 650.);
+        state
+            .dualpol_report
+            .zdr_columns
+            .push(rs_arwen::ZdrColumnSignature {
+                lat,
+                lon,
+                max_height_above_0c_km: 2.5,
+                peak_zdr_db: 3.1,
+                area_km2: 6.,
+                tilts_detected: 3,
+            });
+        let (lat, lon) = state.camera.screen_to_lat_lon(180., 420., 1280., 650.);
+        state.dualpol_report.tds_3d.push(rs_arwen::Tds3DSignature {
+            lat,
+            lon,
+            debris_top_km_agl: 1.8,
+            min_cc: 0.62,
+            peak_ref_dbz: 48.,
+            max_delta_vr_mps: 34.,
+            tilts_detected: 2,
+        });
+        let folder = rs_ingest::default_cache_dir().join("tiles");
+        let tiles = TileManager::new(folder.clone());
+        let vectors = VectorTileManager::new(folder);
+        let input = empty_map(&tiles, &vectors, (lat, lon));
+        let mut cache = TileTextureCache::new();
+        let mut render = |state: &mut UiState, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(pane),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut Vec::new());
+                },
+            )
+            .shapes
+        };
+        let shapes = render(&mut state, vec![]);
+        let (clip, raster) = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id == texture => Some((s.clip_rect, m)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(clip.left(), pane.center().x);
+        assert_eq!(
+            raster.calc_bounds(),
+            radar_destination_rect(pane, &state.camera, Some(bounds))
+        );
+        assert!(
+            raster
+                .vertices
+                .iter()
+                .all(|v| (1..255).contains(&v.color.a()))
+        );
+        let label = |part: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(part) => {
+                        Some((s.clip_rect, Rect::from_min_size(t.pos, t.galley.size())))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {part}"))
+        };
+        for text in ["ZDR COL +2.5km", "TDS 1.8km LOFT"] {
+            assert_eq!(label(text).0.right(), pane.center().x);
+        }
+        assert!(slots.verify_strip.unwrap().contains_rect(label("CSI35").1));
+        assert!(slots.zoom_pill_rect().contains_rect(label("FIT").1));
+        assert!(slots.scale_bar_rect().contains_rect(label(" mi").1));
+        assert!(label("FlashDA ΔdBZ").1.top() > slots.verify_strip.unwrap().bottom());
+        let pos = label("×").1.center();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(
+            &mut state,
+            vec![Event::PointerMoved(pos), press(true), press(false)],
+        );
+        assert!(state.active_tactical_layer.is_none());
+        state.show_dualpol_badges = false;
+        // The engine can leave the last texture in context until its next update.
+        for s in render(&mut state, vec![]) {
+            match s.shape {
+                Shape::Mesh(m) => assert_ne!(m.texture_id, texture),
+                Shape::Text(t) => assert!(
+                    !["ZDR COL", "TDS ", "FlashDA ΔdBZ"]
+                        .iter()
+                        .any(|prefix| t.galley.text().starts_with(prefix))
+                ),
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn swipe_clips_tactical_layers_to_the_timeline_even_without_pane_textures() {
         let ctx = egui::Context::default();
@@ -1987,27 +2825,9 @@ mod tests {
             }],
             cone_polygon_lat_lon: vec![(lat, lon), ll(300., 210.), ll(300., 250.)],
         });
-        let input = PaneRenderInput {
-            panes: &[],
-            meso_fill: None,
-            meso_contours: &[],
-            meso_contour_field: None,
-            meso_barbs: &[],
-            basemap_style: BasemapStyle::VectorOnly,
-            tile_manager: &TileManager::new(folder.clone()),
-            vector_tile_manager: &VectorTileManager::new(folder),
-            alerts: &[],
-            detections: &[],
-            rotation_tracks: &[],
-            mping_reports: &[],
-            current_frame: None,
-            obs_frame: None,
-            sim_frame: None,
-            compare_delta_min: None,
-            obs_count: 0,
-            sim_count: 0,
-            site_lat_lon: (lat, lon),
-        };
+        let tiles = TileManager::new(folder.clone());
+        let vectors = VectorTileManager::new(folder);
+        let input = empty_map(&tiles, &vectors, (lat, lon));
         let mut render = |state: &mut UiState, size| {
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -2025,7 +2845,7 @@ mod tests {
                         return None;
                     };
                     let label = t.galley.text();
-                    if matches!(label, "CF" | "+15") || label.starts_with("A1 ") {
+                    if matches!(label, "CF" | "+15m") || label.starts_with("A1 ") {
                         assert_eq!(s.clip_rect.right(), 480.);
                         Some(label.to_owned())
                     } else {
@@ -2039,8 +2859,8 @@ mod tests {
         assert_eq!(state.compare_swipe_pos, 0.5);
         assert_eq!(state.active_pane, 0);
         assert!(labels.iter().any(|s| s == "CF"));
-        assert!(labels.iter().any(|s| s == "A1 55dBZ E 30kt ^"));
-        assert!(labels.iter().any(|s| s == "+15"));
+        assert!(labels.iter().any(|s| s == "A1 · 55 dBZ · E 30kt ^"));
+        assert!(labels.iter().any(|s| s == "+15m"));
         state.show_storm_cones = false;
         assert_eq!(render(&mut state, size), ["CF"]);
         state.show_boundaries = false;

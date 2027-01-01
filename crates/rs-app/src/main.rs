@@ -6,11 +6,16 @@ mod colorbar;
 mod command_palette;
 mod crash_guard;
 mod cursor_probe;
+mod da_hud;
+mod dualpol_hud;
 mod engine;
+mod layout_engine;
+mod loop_export;
 mod meso_overlay;
 mod meso_panel;
 mod meteogram;
 mod modals;
+mod onboarding;
 mod overlays;
 mod rhi_panel;
 mod sharppyrs_ui;
@@ -22,26 +27,52 @@ mod toasts;
 mod ui_kit;
 mod view3d;
 mod viewport;
+#[cfg(test)]
+mod visual_qa;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use rs_arwen::TacticalRasterLayer;
 
 use crate::arwen_modal::ArwenStudioAction;
 use crate::chrome::ChromeContext;
 use crate::command_palette::{CommandPaletteState, PaletteQuickAction, PaletteSelection};
 use crate::engine::RadarEngine;
+use crate::onboarding::HintShortcutAction;
 use crate::sharppyrs_ui::SharpUiAction;
 use crate::state::{PaneLayout, UiAction, UiCommand, UiState, ViewMode};
 use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
+
+const RENDER_HISTORY_LEN: usize = 60;
+
+fn publish_overlay<T: Clone + Send + Sync + 'static>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    overlay: Option<T>,
+) {
+    ctx.data_mut(|data| {
+        // egui keys by both ID and type. Keep the optional snapshot and the
+        // viewport's direct get_temp::<T> lookup in sync when a layer disappears.
+        if let Some(value) = &overlay {
+            data.insert_temp(id, value.clone());
+        } else {
+            data.remove::<T>(id);
+        }
+        data.insert_temp(id, overlay);
+    });
+}
 
 struct RecastScopeApp {
     state: UiState,
     engine: RadarEngine,
     tile_cache: TileTextureCache,
+    render_latency_ms: VecDeque<f32>,
     last_step_at: Instant,
     sim_log_expanded: bool,
+    startup_cleanup_pending: bool,
     toasts: toasts::ToastManager,
     commands: Vec<UiCommand>,
 }
@@ -87,10 +118,87 @@ impl RecastScopeApp {
             state,
             engine,
             tile_cache: TileTextureCache::new(),
+            render_latency_ms: VecDeque::with_capacity(RENDER_HISTORY_LEN),
             last_step_at: Instant::now(),
             sim_log_expanded: false,
+            startup_cleanup_pending: true,
             toasts: toasts::ToastManager::default(),
             commands: Vec::with_capacity(16),
+        }
+    }
+
+    fn publish_render_latency(&mut self, ctx: &egui::Context, render_us: f64) {
+        // A discarded layout pass can run the UI again within the same frame.
+        if ctx.current_pass_index() != 0 {
+            return;
+        }
+        let ms = (render_us / 1000.0) as f32;
+        if ms.is_finite() && ms > 0.0 {
+            if self.render_latency_ms.len() == RENDER_HISTORY_LEN {
+                self.render_latency_ms.pop_front();
+            }
+            self.render_latency_ms.push_back(ms);
+        }
+        let history = Arc::new(self.render_latency_ms.iter().copied().collect::<Vec<f32>>());
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("render_latency_history_ms"), history));
+    }
+
+    fn da_snapshot(&self) -> da_hud::DaHudSnapshot {
+        let metrics = &self.state.rapid_cycle_metrics;
+        da_hud::DaHudSnapshot {
+            telemetry: self.engine.arwen_status.da.clone(),
+            bg_dbz_history: metrics.bg_dbz_rms_history.clone(),
+            an_dbz_history: metrics.an_dbz_rms_history.clone(),
+            surface_stations_blended: metrics.surface_stations_blended,
+            effective_loc_km: metrics.effective_loc_km,
+            // The card uses display labels for these two layer buttons.
+            active_layer_code: self.state.active_tactical_layer.map(|layer| match layer {
+                TacticalRasterLayer::FlashDaDeltaDbz => "dBZ INC".into(),
+                TacticalRasterLayer::ProbRefl45 => "P(45)".into(),
+                other => other.code().into(),
+            }),
+        }
+    }
+
+    fn dispatch_da_action(&mut self, action: da_hud::DaHudAction) {
+        let layer = if action.toggle_delta_dbz_overlay {
+            Some(TacticalRasterLayer::FlashDaDeltaDbz)
+        } else if action.toggle_prob_overlay {
+            Some(TacticalRasterLayer::ProbRefl45)
+        } else {
+            None
+        };
+        if let Some(layer) = layer {
+            let active = &mut self.state.active_tactical_layer;
+            *active = (*active != Some(layer)).then_some(layer);
+        }
+        if action.trigger_cycle_now {
+            self.commands.push(UiCommand::TriggerRapidDaCycle);
+        }
+        if action.close {
+            self.state.da_hud_open = false;
+        }
+    }
+
+    fn dispatch_hint(&mut self, action: HintShortcutAction) {
+        self.state.onboarding.hint_dismissed = true;
+        match action {
+            HintShortcutAction::OpenPalette => {
+                self.state.command_palette = CommandPaletteState {
+                    open: true,
+                    focus_requested: true,
+                    ..Default::default()
+                };
+            }
+            HintShortcutAction::OpenSharpPyRs => self.commands.push(UiCommand::OpenSharpPyRs),
+            HintShortcutAction::RefreshBarnes => {
+                self.commands.push(UiCommand::RefreshBarnesSurface)
+            }
+            HintShortcutAction::LaunchFlashDa => {
+                self.commands.push(UiCommand::LaunchFlashDaNowcast)
+            }
+            HintShortcutAction::ToggleCompare => self.state.toggle_compare_mode(),
+            HintShortcutAction::Dismiss => {}
         }
     }
 
@@ -99,12 +207,12 @@ impl RecastScopeApp {
         if consume_press(ctx, egui::Key::K, |m| {
             (m.command || m.ctrl) && !m.shift && !m.alt
         }) {
-            let open = !self.state.command_palette.open;
-            self.state.command_palette = CommandPaletteState {
-                open,
-                focus_requested: open,
-                ..Default::default()
-            };
+            if self.state.command_palette.open {
+                self.state.command_palette = CommandPaletteState::default();
+                self.state.onboarding.hint_dismissed = true;
+            } else {
+                self.dispatch_hint(HintShortcutAction::OpenPalette);
+            }
             return;
         }
 
@@ -183,6 +291,12 @@ impl RecastScopeApp {
         if pressed(egui::Key::Tab) {
             self.state.show_right_drawer = !self.state.show_right_drawer;
         }
+        if pressed(egui::Key::D) {
+            self.state.da_hud_open = !self.state.da_hud_open;
+        }
+        if consume_press(ctx, egui::Key::P, |m| m.ctrl && !m.shift && !m.alt) {
+            self.commands.push(UiCommand::ExportSnapshotPng);
+        }
         if pressed(egui::Key::A) {
             self.state.arwen_modal_open = true;
             return;
@@ -191,6 +305,7 @@ impl RecastScopeApp {
             && !self.state.sounding_open
             && pressed(egui::Key::F)
         {
+            self.state.onboarding.hint_dismissed = true;
             let cfg = &mut self.state.arwen_config;
             if cfg.launch_mode != rs_core::ArwenLaunchMode::FlashDaNowcast {
                 // Preserve Studio's per-mode inputs when bypassing its tab buttons.
@@ -222,10 +337,10 @@ impl RecastScopeApp {
                 .toggle_meso(self.engine.grid_for_frame(&self.state).is_some());
         }
         if pressed(egui::Key::B) {
-            self.commands.push(UiAction::RefreshBarnesSurface);
+            self.dispatch_hint(HintShortcutAction::RefreshBarnes);
         }
         if pressed(egui::Key::S) {
-            self.commands.push(UiCommand::OpenSharpPyRs);
+            self.dispatch_hint(HintShortcutAction::OpenSharpPyRs);
         }
         if pressed(egui::Key::I) {
             self.state.cursor_probe_enabled = !self.state.cursor_probe_enabled;
@@ -240,7 +355,7 @@ impl RecastScopeApp {
         if consume_press(ctx, egui::Key::C, |m| m.shift_only()) {
             self.commands.push(UiCommand::RecenterOnSite);
         } else if pressed(egui::Key::C) {
-            self.state.toggle_compare_mode();
+            self.dispatch_hint(HintShortcutAction::ToggleCompare);
         }
         if pressed(egui::Key::Num3) {
             self.cycle_view();
@@ -400,7 +515,26 @@ impl eframe::App for RecastScopeApp {
         for notice in crash_guard::drain_runtime_notices() {
             self.toasts.push_warn(notice);
         }
+        // The startup sweep reports asynchronously, sometimes after the first paint.
+        let reclaimed = self.state.disk_reclaimed_mb;
+        let startup_cleanup = self.startup_cleanup_pending && reclaimed > 0.0;
+        if startup_cleanup {
+            self.startup_cleanup_pending = false;
+            let amount = if reclaimed < 0.1 {
+                "<0.1 MB".to_owned()
+            } else {
+                format!("{reclaimed:.1} MB")
+            };
+            self.toasts.push(
+                toasts::ToastKind::Success,
+                "Crash protection active",
+                Some(format!("Auto-cleanup reclaimed {amount}")),
+            );
+        }
         for (kind, title, detail) in self.engine.take_toast_events() {
+            if startup_cleanup && title == "C: Cache Auto-Pruned" {
+                continue;
+            }
             self.toasts.push(kind, title, detail);
         }
         self.handle_shortcuts(&ctx);
@@ -413,8 +547,19 @@ impl eframe::App for RecastScopeApp {
         crash_guard::set_ui_breadcrumb("viewport");
         let alerts = self.engine.alert_manager.alerts();
         let current_frame_arc = self.engine.current_frame(&self.state).cloned();
+        let probe_grid = self.engine.grid_for_frame(&self.state).cloned();
+        let meso_ready = probe_grid.is_some();
+        publish_overlay(&ctx, egui::Id::new("active_meso_grid_probe"), probe_grid);
+        self.engine.ensure_tactical_raster(&ctx, &self.state);
+        publish_overlay(
+            &ctx,
+            egui::Id::new("active_tactical_raster"),
+            self.engine.tactical_raster_overlay(),
+        );
 
         // Only the RHI dock reserves space before sizing the canvas.
+        let screen = ctx.content_rect();
+        let before_rhi = ui.available_rect_before_wrap();
         let rhi = self.state.rhi_open.then(|| {
             let action = rhi_panel::draw_rhi_dock(
                 ui,
@@ -431,6 +576,21 @@ impl eframe::App for RecastScopeApp {
             }
             action
         });
+        let rhi_dock_height = before_rhi.height() - ui.available_rect_before_wrap().height();
+        if !screen.is_finite() || !screen.is_positive() || rhi_dock_height >= screen.height() {
+            return;
+        }
+        let status = &self.engine.arwen_status;
+        let slots = layout_engine::solve_hud_layout(layout_engine::HudLayoutInput {
+            screen,
+            sim_island_active: status.running || status.da.active || status.stage == "error",
+            meso_dock_open: self.state.meso_bar_open || meso_ready,
+            right_inspector_open: self.state.show_right_drawer,
+            compare_verify_active: self.state.comparing() && self.state.verify_report.is_some(),
+            rhi_dock_height,
+            toasts_count: self.toasts.len(),
+        });
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("hud_slot_rects"), slots));
 
         // A child UI lets the central panel fill the available space without
         // advancing the parent's cursor before the floating controls are drawn.
@@ -448,8 +608,7 @@ impl eframe::App for RecastScopeApp {
                 let mut draw_map = |ui: &mut egui::Ui, state: &mut UiState| {
                     let sizes = viewport::pane_sizes(ui.available_rect_before_wrap(), state);
                     self.engine.ensure_pane_textures(&ctx, state, &sizes);
-                    let show_meso =
-                        state.meso.enabled && self.engine.grid_for_frame(state).is_some();
+                    let show_meso = state.meso.enabled && meso_ready;
                     if show_meso {
                         let idx = usize::from(state.comparing());
                         self.engine.ensure_meso_layers(&ctx, state, sizes[idx].1);
@@ -515,11 +674,11 @@ impl eframe::App for RecastScopeApp {
                     );
                     // Use the pane's own unprojection, including split and swipe layouts.
                     // Secondary clicks still clear the ruler while it is active.
-                    if !state.ruler.active
+                    if meso_ready
+                        && !state.ruler.active
                         && !state.rhi_drawing
                         && let Some((lat, lon)) = state.hover_lat_lon
                         && ui.input(|i| i.pointer.secondary_clicked())
-                        && self.engine.grid_for_frame(state).is_some()
                     {
                         self.commands.push(UiCommand::ComputeMeteogramAt(lat, lon));
                     }
@@ -585,6 +744,11 @@ impl eframe::App for RecastScopeApp {
 
         crash_guard::set_ui_breadcrumb("chrome");
         let telemetry = self.engine.telemetry(&self.state);
+        let render_us = match self.state.view_mode {
+            ViewMode::Volume3D => self.engine.last_vol3d_us,
+            ViewMode::Map2D | ViewMode::Split2D3D => telemetry.last_render_us,
+        };
+        self.publish_render_latency(&ctx, render_us);
         let alerts_updating = self.engine.alert_manager.is_refreshing();
         // HUD panels share the parent layout, independent of the canvas below.
         crash_guard::guard_ui_pass("chrome", || {
@@ -599,7 +763,7 @@ impl eframe::App for RecastScopeApp {
                 detection_count: self.engine.detections.len(),
                 alerts_updating,
                 arwen_running: self.engine.arwen_status.running,
-                meso_ready: self.engine.grid_for_frame(&self.state).is_some(),
+                meso_ready,
                 mping: &self.engine.mping_manager,
             };
             chrome::draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
@@ -677,6 +841,35 @@ impl eframe::App for RecastScopeApp {
             }
             self.engine.basemap_style = style;
         });
+
+        if self.state.da_hud_open {
+            let action = crash_guard::guard_ui_pass("da_hud", || {
+                let snapshot = self.da_snapshot();
+                let anchor = slots.right_inspector.map_or_else(
+                    || slots.top_right_dock.right_bottom() + egui::vec2(0.0, 10.0),
+                    |inspector| inspector.left_top() - egui::vec2(10.0, 0.0),
+                );
+                da_hud::draw_da_telemetry_card(&ctx, &mut self.state.da_hud_open, &snapshot, anchor)
+            });
+            if let Some(action) = action {
+                self.dispatch_da_action(action);
+                if action.toggle_delta_dbz_overlay || action.toggle_prob_overlay || action.close {
+                    ctx.request_repaint();
+                }
+            } else {
+                self.state.da_hud_open = false;
+            }
+        }
+        match crash_guard::guard_ui_pass("onboarding", || {
+            onboarding::draw_hint_ribbon(&ctx, &mut self.state.onboarding)
+        }) {
+            Some(Some(action)) => {
+                self.dispatch_hint(action);
+                ctx.request_repaint();
+            }
+            Some(None) => {}
+            None => self.state.onboarding.hint_dismissed = true,
+        }
 
         crash_guard::set_ui_breadcrumb("modals");
         if crash_guard::guard_ui_pass("site_picker", || {
@@ -805,13 +998,8 @@ impl eframe::App for RecastScopeApp {
             ctx.request_discard("Focus command palette search");
         }
 
-        let screen = ctx.content_rect();
         crash_guard::guard_ui_pass("toasts", || {
-            toasts::draw_toasts(
-                &ctx,
-                &mut self.toasts,
-                egui::pos2(screen.right() - 16.0, screen.bottom() - 24.0),
-            );
+            toasts::draw_toasts(&ctx, &mut self.toasts, slots.toast_anchor);
         });
 
         crash_guard::set_ui_breadcrumb("commands");
@@ -820,6 +1008,15 @@ impl eframe::App for RecastScopeApp {
             ctx.request_repaint();
         }
         for cmd in self.commands.drain(..) {
+            // These jobs report reclaimed space through the same counter as startup.
+            if matches!(
+                cmd,
+                UiCommand::PurgeArwenDiskCache
+                    | UiCommand::StartArwenSim
+                    | UiCommand::LaunchFlashDaNowcast
+            ) {
+                self.startup_cleanup_pending = false;
+            }
             self.engine.execute_command(cmd, &mut self.state, &ctx);
         }
 
@@ -882,7 +1079,7 @@ fn launch(renderer: eframe::Renderer) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer,
         viewport: egui::ViewportBuilder::default()
-            .with_title("VibeRadarIO — Real-Time Radar & CUDA PTX Workstation")
+            .with_title("VibeRadarIO — Next-Gen CUDA PTX Weather Workstation")
             .with_inner_size([1600.0, 960.0])
             .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
@@ -910,8 +1107,10 @@ mod tests {
             engine,
             state,
             tile_cache: TileTextureCache::new(),
+            render_latency_ms: VecDeque::with_capacity(RENDER_HISTORY_LEN),
             last_step_at: Instant::now(),
             sim_log_expanded: false,
+            startup_cleanup_pending: true,
             toasts: toasts::ToastManager::default(),
             commands: Vec::new(),
         }
@@ -939,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn barnes_and_sharp_require_unmodified_keys_outside_text_input() {
+    fn data_shortcuts_require_exact_modifiers_outside_text_input() {
         let ctx = egui::Context::default();
         let mut app = test_app(&ctx);
         let mut press = |key, modifiers, typing| {
@@ -952,6 +1151,7 @@ mod tests {
                     ui.text_edit_singleline(&mut String::new()).request_focus();
                 }
                 app.handle_shortcuts(&ctx);
+                assert!(!app.state.da_hud_open);
             });
             std::mem::take(&mut app.commands)
         };
@@ -963,7 +1163,14 @@ mod tests {
         ] {
             assert!(press(Key::B, modifiers, false).is_empty());
             assert!(press(Key::S, modifiers, false).is_empty());
+            assert!(press(Key::D, modifiers, false).is_empty());
         }
+        assert!(press(Key::P, Modifiers::NONE, false).is_empty());
+        assert!(press(Key::P, Modifiers::CTRL | Modifiers::SHIFT, false).is_empty());
+        assert_eq!(
+            press(Key::P, Modifiers::CTRL, false),
+            [UiCommand::ExportSnapshotPng]
+        );
         assert_eq!(
             press(Key::B, Modifiers::NONE, false),
             [UiAction::RefreshBarnesSurface]
@@ -974,16 +1181,213 @@ mod tests {
         );
         assert!(press(Key::B, Modifiers::NONE, true).is_empty());
         assert!(press(Key::S, Modifiers::NONE, true).is_empty());
+        assert!(press(Key::D, Modifiers::NONE, true).is_empty());
     }
 
-    fn tick(ctx: &egui::Context, app: &mut RecastScopeApp, events: Vec<Event>) {
+    #[test]
+    fn major_shortcuts_dismiss_the_ribbon() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        for key in [Key::S, Key::B, Key::C, Key::F, Key::K] {
+            app.state.onboarding.hint_dismissed = false;
+            let modifiers = if key == Key::K {
+                Modifiers::CTRL
+            } else {
+                Modifiers::NONE
+            };
+            let input = egui::RawInput {
+                events: keystroke(key, modifiers),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_| app.handle_shortcuts(&ctx));
+            assert!(app.state.onboarding.hint_dismissed, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn da_card_tracks_cycles_and_toggles_one_layer_at_a_time() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let id = egui::Id::new("active_tactical_raster");
+        let bounds = app.state.camera.viewport_bounds(960.0, 700.0);
+        publish_overlay(&ctx, id, Some((egui::TextureId::User(1), bounds)));
+        tick(&ctx, &mut app, keystroke(Key::D, Modifiers::NONE));
+        assert!(app.state.da_hud_open);
+        assert!(
+            ctx.data(|data| data.get_temp::<(egui::TextureId, rs_core::ViewportBounds)>(id))
+                .is_none()
+        );
+        app.engine.arwen_status.da.cycle_index = 1;
+        let metrics = &mut app.state.rapid_cycle_metrics;
+        metrics.bg_dbz_rms_history.push(12.0);
+        metrics.an_dbz_rms_history.push(4.0);
+        metrics.surface_stations_blended = 7;
+        metrics.effective_loc_km = 18.0;
+        app.dispatch_da_action(da_hud::DaHudAction {
+            toggle_delta_dbz_overlay: true,
+            ..Default::default()
+        });
+        let snapshot = app.da_snapshot();
+        assert_eq!(snapshot.telemetry.cycle_index, 1);
+        assert_eq!(snapshot.bg_dbz_history, [12.0]);
+        assert_eq!(snapshot.an_dbz_history, [4.0]);
+        assert_eq!(snapshot.surface_stations_blended, 7);
+        assert_eq!(snapshot.effective_loc_km, 18.0);
+        assert_eq!(snapshot.active_layer_code.as_deref(), Some("dBZ INC"));
+        let probability = da_hud::DaHudAction {
+            toggle_prob_overlay: true,
+            ..Default::default()
+        };
+        app.dispatch_da_action(probability);
+        assert_eq!(
+            app.da_snapshot().active_layer_code.as_deref(),
+            Some("P(45)")
+        );
+        app.dispatch_da_action(probability);
+        assert_eq!(app.state.active_tactical_layer, None);
+        app.dispatch_da_action(da_hud::DaHudAction {
+            trigger_cycle_now: true,
+            close: true,
+            ..Default::default()
+        });
+        assert_eq!(app.commands, [UiCommand::TriggerRapidDaCycle]);
+        assert!(!app.state.da_hud_open);
+    }
+
+    fn render_at(
+        ctx: &egui::Context,
+        app: &mut RecastScopeApp,
+        screen: Rect,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
+            screen_rect: Some(screen),
             events,
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        let _ = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+        ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
+    }
+
+    fn tick(ctx: &egui::Context, app: &mut RecastScopeApp, events: Vec<Event>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0));
+        let _ = render_at(ctx, app, screen, events);
+    }
+
+    #[test]
+    fn full_app_passes_visual_qa_and_zero_hud_overlaps() {
+        for size in [
+            vec2(1280.0, 720.0),
+            vec2(1920.0, 1080.0),
+            vec2(2560.0, 1440.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = test_app(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            // Hold geographic bounds constant as the 16:9 viewport grows.
+            // Otherwise different map labels enter at the screen edges.
+            app.state.camera.zoom += (f64::from(size.x) / 1280.0).log2();
+            for da_open in [false, true] {
+                if da_open {
+                    engine::seed_test_scan(&mut app.engine);
+                    app.state.da_hud_open = true;
+                }
+                // Floating areas measure themselves invisibly on their first pass.
+                let _ = render_at(&ctx, &mut app, screen, vec![]);
+                let output = render_at(&ctx, &mut app, screen, vec![]);
+                let report = visual_qa::audit_egui_output(&output, screen);
+                let case = format!("{size:?}, DA open = {da_open}");
+                assert_eq!(app.state.da_hud_open, da_open, "{case}");
+                assert!(!app.state.onboarding.hint_dismissed, "{case}");
+                assert!(report.text_shapes_checked > 0, "{case}");
+                assert_eq!(report.non_finite_geometry_count, 0, "{case}");
+                assert!(
+                    report.non_ascii_emoji_found.is_empty(),
+                    "{case}: {report:?}"
+                );
+                assert!(
+                    report.clipped_or_offscreen_texts.is_empty(),
+                    "{case}: {report:?}"
+                );
+                let slots: layout_engine::HudSlotRects = ctx
+                    .data(|data| data.get_temp(egui::Id::new("hud_slot_rects")))
+                    .expect("app should publish HUD slots before drawing the viewport");
+                let overlaps = layout_engine::assert_zero_hud_overlaps(&slots);
+                assert!(overlaps.is_ok(), "{case}: {overlaps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_toast_waits_for_reclaimed_space_and_appears_once() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        tick(&ctx, &mut app, vec![]);
+        assert!(app.toasts.is_empty());
+        app.state.disk_reclaimed_mb = 0.25;
+        tick(&ctx, &mut app, vec![]);
+        assert_eq!(app.toasts.len(), 1);
+        app.toasts = Default::default();
+        app.state.disk_reclaimed_mb += 2.0;
+        tick(&ctx, &mut app, vec![]);
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn probe_shares_the_grid_and_clears_it_on_an_unmatched_scan() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let surface = rs_arwen::run_barnes_surface_analysis(
+            &[],
+            35.0,
+            -97.0,
+            3,
+            3,
+            1000.0,
+            Default::default(),
+        );
+        let grid = Arc::new(rs_arwen::meso_grid_from_barnes(
+            &surface,
+            chrono::Utc::now(),
+        ));
+        let id = egui::Id::new("active_meso_grid_probe");
+        publish_overlay(&ctx, id, Some(grid.clone()));
+        let read = || ctx.data(|data| data.get_temp::<Arc<rs_core::MesoGrid2D>>(id));
+        assert!(Arc::ptr_eq(&read().unwrap(), &grid));
+        // An available grid for a different scan must not leak into this one.
+        app.engine.current_meso_grid = Some(grid);
+        engine::seed_test_scan(&mut app.engine);
+        tick(&ctx, &mut app, vec![]);
+        assert!(read().is_none());
+        assert!(ctx.data(|data| matches!(
+            data.get_temp::<Option<Arc<rs_core::MesoGrid2D>>>(id),
+            Some(None)
+        )));
+    }
+
+    #[test]
+    fn latency_history_keeps_the_latest_60_valid_frames_in_milliseconds() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut sample = |us| {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                app.publish_render_latency(ui.ctx(), us);
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("Exercise a second layout pass");
+                }
+            });
+        };
+        for ms in 1..=62 {
+            sample(f64::from(ms) * 1000.0);
+        }
+        for us in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            sample(us);
+        }
+        let history: Arc<Vec<f32>> = ctx
+            .data(|data| data.get_temp(egui::Id::new("render_latency_history_ms")))
+            .unwrap();
+        assert_eq!(history.len(), 60);
+        assert!(history.iter().copied().eq((3..=62).map(|ms| ms as f32)));
     }
 
     #[test]
@@ -1087,6 +1491,11 @@ mod tests {
         let [width, height] = size(&mut app);
         assert_eq!(width, 960);
         assert!(height < 700);
+        let slots: layout_engine::HudSlotRects = ctx
+            .data(|data| data.get_temp(egui::Id::new("hud_slot_rects")))
+            .unwrap();
+        assert!(slots.right_inspector.is_some() && slots.meso_dock.is_some());
+        assert!((slots.bottom_timeline.bottom() + 12.0 - height as f32).abs() <= 1.0);
     }
 
     #[test]

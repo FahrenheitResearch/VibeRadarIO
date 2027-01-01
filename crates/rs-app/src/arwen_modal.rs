@@ -4,6 +4,7 @@ use egui::{
     Align, Align2, Button, Color32, ComboBox, DragValue, FontId, Frame, Id, Label, Layout, Modal,
     ProgressBar, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, vec2,
 };
+use rs_arwen::RapidCycleConfig;
 use rs_core::{
     ArwenBootstrapStatus, ArwenInitSource, ArwenLaunchMode, ArwenPhysicsSuite, ArwenRunConfig,
     ArwenSimBackend, ArwenStatus, ArwenTileConfig, ArwenTileMode, ArwenTileStore,
@@ -822,21 +823,99 @@ fn physics_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     });
 }
 
+// The scheduler has its own settings. Keep them with this studio session, separate
+// from forecast extrapolation, the assimilation window and the saved run schema.
+const RAPID_SETTINGS: &str = "arwen_rapid_cycle";
+
+pub(crate) fn rapid_cycle_config(ctx: &egui::Context, da: &FlashDaConfig) -> RapidCycleConfig {
+    let mut config = ctx.data(|data| {
+        data.get_temp::<RapidCycleConfig>(Id::new(RAPID_SETTINGS))
+            .unwrap_or_default()
+    });
+    config.enabled &= da.enabled;
+    config
+}
+
+fn rapid_refresh_controls(ui: &mut Ui, da: &FlashDaConfig) {
+    let mut cycle = rapid_cycle_config(ui.ctx(), da);
+    let previous = cycle;
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui_kit::section_eyebrow(ui, "Rapid-Refresh");
+        ui.label(RichText::new("Scheduler preview").size(12.0).color(TEXT_SECONDARY))
+            .on_hover_text("These settings stay in Mission Control. Launch currently uses the FlashDA settings above.");
+    });
+    let radius = da.localization_h_km;
+    let controls = [
+        (
+            "5-Min Rapid-Refresh Auto-Cycling",
+            &mut cycle.enabled,
+            format!(
+                "{} min cadence · {} min DA window",
+                cycle.min_cycle_interval_secs / 60,
+                da.da_window_minutes
+            ),
+            "Cycle on a new radar scan after the minimum interval. The instant nowcast controls forecast frames separately.",
+        ),
+        (
+            "Adaptive Core Localization",
+            &mut cycle.adaptive_core_localization,
+            format!("≥45 dBZ · 0.55×–1.0× · {:.1}–{radius:.1} km", radius * 0.55),
+            "Strong cores reduce the horizontal localization radius according to peak reflectivity and core coverage.",
+        ),
+        (
+            "Live ASOS/METAR Barnes Surface Blending",
+            &mut cycle.blend_surface_barnes,
+            format!(
+                "{:.0}% weight · when reports arrive",
+                cycle.surface_blend_weight * 100.0
+            ),
+            "Blend available station observations into the background before radar assimilation.",
+        ),
+    ];
+    let wide = ui.available_width() >= 900.0;
+    ui.columns(if wide { 3 } else { 1 }, |cols| {
+        for (i, (label, selected, detail, hint)) in controls.into_iter().enumerate() {
+            let ui = &mut cols[if wide { i } else { 0 }];
+            if ui_kit::pill_button(ui, label, *selected, ACCENT_CYAN)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                *selected = !*selected;
+            }
+            let (state, color) = if !*selected {
+                ("OFF", TEXT_MUTED)
+            } else if i != 0 && !previous.enabled {
+                ("PAUSED", ACCENT_AMBER)
+            } else {
+                ("ON", ACCENT_PHOSPHOR)
+            };
+            ui_kit::telemetry_chip(ui, state, &detail, color);
+        }
+    });
+    if cycle != previous {
+        ui.data_mut(|data| data.insert_temp(Id::new(RAPID_SETTINGS), cycle));
+    }
+    ui.add_space(4.0);
+}
+
 fn flash_da_controls(ui: &mut Ui, da: &mut FlashDaConfig) {
     ui.separator();
     ui.add(Label::new(RichText::new(FLASH_GPU).color(TEXT_SECONDARY).size(12.0)).wrap());
-    ui.columns(2, |cols| {
+    let wide = ui.available_width() >= 600.0;
+    ui.columns(if wide { 2 } else { 1 }, |cols| {
         cols[0].checkbox(&mut da.enable_4denvar, "Stage 2 4DEnVar Refinement");
         cols[0].checkbox(
             &mut da.diabatic_cloud_init,
             "Diabatic Cloud/Hydrometeor Init",
         );
         cols[0].checkbox(&mut da.clear_air_suppression, "Clear-Air Suppression");
-        cols[1].checkbox(
+        let second = cols.last_mut().unwrap();
+        second.checkbox(
             &mut da.mass_continuity_damping,
             "3D Anelastic Mass-Continuity Damper",
         );
-        if cols[1]
+        if second
             .checkbox(&mut da.instant_5min_nowcast, "Instant 5-min Nowcast (+60m)")
             .on_hover_text("Adds 5-minute frames to Live and Reanalysis runs. The dedicated FlashDA mode always generates a nowcast from loaded reflectivity.")
             .changed()
@@ -845,20 +924,23 @@ fn flash_da_controls(ui: &mut Ui, da: &mut FlashDaConfig) {
             da.nowcast_lead_minutes = 60;
         }
     });
-    ui.horizontal_wrapped(|ui| {
+    let slider_layout = if ui.available_width() >= 680.0 {
+        Layout::left_to_right(Align::Center)
+    } else {
+        Layout::top_down(Align::Min)
+    };
+    ui.with_layout(slider_layout, |ui| {
         ui.spacing_mut().slider_width = 72.0;
         ui.add(Slider::new(&mut da.ensemble_members, 4..=24).text("Ensemble K"));
-        ui.separator();
         ui.add(
             Slider::new(&mut da.localization_h_km, 6.0..=40.0)
                 .step_by(1.0)
                 .suffix(" km")
                 .text("H-Loc"),
         );
-        ui.separator();
         ui.add(Slider::new(&mut da.max_radar_sites, 1..=4).text("Max Radars"));
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("VRAM Target");
         for gb in [8, 10, 16, 24] {
             if ui
@@ -873,6 +955,7 @@ fn flash_da_controls(ui: &mut Ui, da: &mut FlashDaConfig) {
             }
         }
     });
+    rapid_refresh_controls(ui, da);
 }
 
 fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, health: &ArwenBootstrapStatus) {
@@ -1491,6 +1574,47 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     None
 }
 
+fn rms_reduction(before: f32, after: f32) -> Option<f64> {
+    // A zero background has no relative change. Preserve regressions in the
+    // readout even though the progress rail can only show positive reductions.
+    (before.is_finite() && before > 0.0 && after.is_finite() && after >= 0.0)
+        .then(|| (f64::from(before) - f64::from(after)) / f64::from(before))
+}
+
+fn rms_meter(ui: &mut Ui, velocity: bool, before: f32, after: f32) {
+    let reading = |v: f32| {
+        if v.is_finite() && v >= 0.0 {
+            format!("{v:.2}")
+        } else {
+            "—".into()
+        }
+    };
+    let values = format!("{} -> {}", reading(before), reading(after));
+    let (name, values, accent) = if velocity {
+        (
+            "Radial Velocity",
+            format!("VR RMS {values} m/s"),
+            ACCENT_CYAN,
+        )
+    } else {
+        ("Reflectivity", format!("dBZ RMS {values}"), ACCENT_PHOSPHOR)
+    };
+    let reduction = rms_reduction(before, after);
+    let (change, color) = match reduction {
+        Some(r) if r < 0.0 => (format!("{:.2}% increase", -100.0 * r), ACCENT_AMBER),
+        Some(r) => (format!("{:.2}% reduction", 100.0 * r), accent),
+        None => ("Reduction unavailable".into(), TEXT_MUTED),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(name).strong());
+        ui.label(mono_readout(values, TEXT_SECONDARY));
+        ui.label(mono_readout(change, color).strong());
+    });
+    let (rail, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let fraction = reduction.unwrap_or_default().max(0.0) as f32;
+    ui_kit::paint_meter_bar(ui.painter(), rail, fraction, color, "", "");
+}
+
 fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
     let da = &status.da;
     let has_da = *da != rs_core::FlashDaTelemetry::default();
@@ -1513,24 +1637,20 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
         let eta = status
             .eta_secs
             .map_or_else(|| "--".into(), |s| format!("{s:.1} s"));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             pill_badge(ui, "SIM", BG_CANVAS, ACCENT_AMBER);
             if status.running {
                 pill_badge(ui, "LIVE TELEMETRY", BG_CANVAS, ACCENT_PHOSPHOR);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(mono_readout(
-                    format!("Elapsed {:.1} s   ETA {eta}", status.elapsed_secs),
-                    ACCENT_AMBER,
-                ));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(Label::new(mono_readout(phase, TEXT_PRIMARY)).truncate())
-                        .on_hover_text(phase);
-                });
-            });
+            ui.label(mono_readout(
+                format!("Elapsed {:.1} s   ETA {eta}", status.elapsed_secs),
+                ACCENT_AMBER,
+            ));
+            ui.add(Label::new(mono_readout(phase, TEXT_PRIMARY)).wrap());
         });
         if has_da {
-            ui.horizontal(|ui| {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
                 ui_kit::section_eyebrow(ui, "FlashDA innovations");
                 let (device, color) = if da.used_cuda {
                     ("GPU", ACCENT_PHOSPHOR)
@@ -1538,33 +1658,40 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
                     ("CPU", ACCENT_CYAN)
                 };
                 pill_badge(ui, device, BG_CANVAS, color);
-                if !da.stage_label.is_empty() {
-                    ui.add(Label::new(mono_readout(&da.stage_label, TEXT_PRIMARY)).truncate())
-                        .on_hover_text(&da.stage_label);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(mono_readout("BG -> ANALYSIS", TEXT_MUTED));
-                ui.label(mono_readout(
-                    format!(
-                        "dBZ RMS {:.2} -> {:.2}",
-                        da.bg_refl_rms_dbz, da.an_refl_rms_dbz
-                    ),
-                    ACCENT_CYAN,
-                ));
-                ui.label(mono_readout(
-                    format!(
-                        "VR RMS {:.2} -> {:.2} m/s",
-                        da.bg_vel_rms_mps, da.an_vel_rms_mps
-                    ),
-                    ACCENT_CYAN,
-                ));
                 ui.label(mono_readout(
                     format!("Super-obs {}", da.superobs_count),
                     TEXT_PRIMARY,
                 ));
+                if !da.stage_label.is_empty() {
+                    ui.add(Label::new(mono_readout(&da.stage_label, TEXT_PRIMARY)).wrap());
+                }
             });
+            let wide = ui.available_width() >= 920.0;
+            ui.columns(if wide { 2 } else { 1 }, |cols| {
+                rms_meter(&mut cols[0], false, da.bg_refl_rms_dbz, da.an_refl_rms_dbz);
+                rms_meter(
+                    cols.last_mut().unwrap(),
+                    true,
+                    da.bg_vel_rms_mps,
+                    da.an_vel_rms_mps,
+                );
+            });
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
+                // The consumer GPU target is a reference, independent of the
+                // hardware used for this run and the worker's measured time.
+                pill_badge(ui, "RTX 3080 target · 0.3s", BG_CANVAS, ACCENT_CYAN);
+                if da.total_da_ms.is_finite() && da.total_da_ms > 0.0 {
+                    let (state, color) = if da.total_da_ms <= 300.0 {
+                        ("ON TARGET", ACCENT_PHOSPHOR)
+                    } else {
+                        ("OVER TARGET", ACCENT_AMBER)
+                    };
+                    ui.label(mono_readout(
+                        format!("DA {:.1} ms · {state}", da.total_da_ms),
+                        color,
+                    ));
+                }
                 for metric in [
                     format!("Stage 1 {:.1} ms", da.stage1_ms),
                     format!("Stage 2 4DEnVar {:.1} ms", da.stage2_4denvar_ms),
@@ -2118,6 +2245,105 @@ mod tests {
     }
 
     #[test]
+    fn rapid_preferences_follow_flash_da_without_changing_forecast_settings() {
+        let mut app = Studio::new();
+        app.click(FLASH_DA);
+        app.cfg.flash_da.localization_h_km = 20.0;
+        let original = app.cfg.flash_da.clone();
+        assert!(app.text().contains("11.0–20.0 km"));
+        app.click("Live ASOS/METAR Barnes Surface Blending");
+        app.click("Adaptive Core Localization");
+        let cycle = rapid_cycle_config(&app.ctx, &app.cfg.flash_da);
+        assert!(cycle.enabled);
+        assert!(!cycle.blend_surface_barnes && !cycle.adaptive_core_localization);
+        app.click("5-Min Rapid-Refresh Auto-Cycling");
+        assert!(!rapid_cycle_config(&app.ctx, &app.cfg.flash_da).enabled);
+        assert_eq!(app.cfg.flash_da, original);
+        app.click("5-Min Rapid-Refresh Auto-Cycling");
+        app.click("Live HRRR");
+        assert!(!rapid_cycle_config(&app.ctx, &app.cfg.flash_da).enabled);
+        app.click(FLASH_DA);
+        assert_eq!(rapid_cycle_config(&app.ctx, &app.cfg.flash_da), cycle);
+    }
+
+    #[test]
+    fn flash_da_labels_fit_at_native_dpi() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_radarscope_theme(&ctx);
+            for width in [450.0, 600.0, 900.0, 950.0, 980.0] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1100.0))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let out = ctx.run_ui(input, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+                    flash_da_controls(ui, &mut FlashDaConfig::default());
+                    assert!(
+                        ui.min_rect().width() <= width + 1.0,
+                        "{width} {:?}",
+                        ui.min_rect()
+                    );
+                    telemetry_card(
+                        ui,
+                        &ArwenStatus {
+                            running: true,
+                            phase: "Assimilating observations".into(),
+                            da: rs_core::FlashDaTelemetry {
+                                bg_refl_rms_dbz: 12.5,
+                                an_refl_rms_dbz: 4.25,
+                                bg_vel_rms_mps: 6.0,
+                                an_vel_rms_mps: 2.5,
+                                total_da_ms: 300.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                });
+                assert_eq!(out.pixels_per_point, scale);
+                for shape in &out.shapes {
+                    if let Shape::Text(t) = &shape.shape
+                        && !t.galley.text().trim().is_empty()
+                    {
+                        let bounds = t.visual_bounding_rect();
+                        assert!(
+                            !t.galley.elided
+                                && shape.clip_rect.expand(1.0).contains_rect(bounds)
+                                && bounds.right() <= width + 1.0,
+                            "{} at {width} pt, {scale}x: {bounds:?} in {:?}",
+                            t.galley.text(),
+                            shape.clip_rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rms_handles_missing_baselines_and_regressions() {
+        assert_eq!(rms_reduction(0.0, 0.0), None);
+        assert_eq!(rms_reduction(1.0, -1.0), None);
+        assert_eq!(rms_reduction(f32::INFINITY, 1.0), None);
+        assert_eq!(rms_reduction(1.0, f32::NAN), None);
+        assert_eq!(rms_reduction(1.0, 0.0), Some(1.0));
+        assert_eq!(rms_reduction(2.0, 3.0), Some(-0.5));
+        let mut app = Studio::new();
+        app.status.da.bg_vel_rms_mps = 2.0;
+        app.status.da.an_vel_rms_mps = 3.0;
+        app.status.da.total_da_ms = 300.0;
+        let text = app.text();
+        assert!(text.contains("50.00% increase") && text.contains("Reduction unavailable"));
+        assert!(text.contains("DA 300.0 ms · ON TARGET"));
+    }
+
+    #[test]
     fn telemetry_shows_innovations_timing_and_only_the_last_six_run_lines() {
         let mut app = Studio::new();
         app.status = ArwenStatus {
@@ -2136,6 +2362,7 @@ mod tests {
                 an_vel_rms_mps: 2.5,
                 stage1_ms: 425.0,
                 stage2_4denvar_ms: 825.5,
+                total_da_ms: 1250.5,
                 peak_vram_mb: 7410.0,
                 ..Default::default()
             },
@@ -2150,6 +2377,10 @@ mod tests {
             "ETA 1.2 s",
             "dBZ RMS 12.50 -> 4.25",
             "VR RMS 6.00 -> 2.50 m/s",
+            "66.00% reduction",
+            "58.33% reduction",
+            "RTX 3080 target · 0.3s",
+            "DA 1250.5 ms · OVER TARGET",
             "Stage 1 425.0 ms",
             "Stage 2 4DEnVar 825.5 ms",
             "Peak VRAM 7410 MB",
