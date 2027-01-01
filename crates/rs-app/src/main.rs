@@ -17,9 +17,8 @@ mod viewport;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use rs_core::RenderMode;
 
-use crate::arwen_modal::ArwenModalAction;
+use crate::arwen_modal::ArwenStudioAction;
 use crate::chrome::{ChromeContext, draw_bottom_transport, draw_right_drawer, draw_top_bar};
 use crate::engine::RadarEngine;
 use crate::modals::{draw_alert_inspector_modal, draw_archive_modal, draw_site_picker_modal};
@@ -52,10 +51,13 @@ impl RecastScopeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
         if self.state.arwen_modal_open {
+            if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A)) {
+                self.state.arwen_modal_open = false;
+            }
             return;
         }
-        let typing = ctx.egui_wants_keyboard_input();
 
         // Ctrl+K works anywhere to jump to any of the 467 global radar sites.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
@@ -70,6 +72,10 @@ impl RecastScopeApp {
                 self.state.archive_modal.open = false;
             } else if self.state.selected_alert_id.is_some() {
                 self.state.selected_alert_id = None;
+            } else if self.state.sounding_open {
+                self.commands.push(UiCommand::ClearSounding);
+            } else if self.state.meso.sounding_click_mode {
+                self.state.set_sounding_mode(false);
             } else if self.state.rhi_drawing {
                 self.state.rhi_drawing = false;
             } else if self.state.ruler.active {
@@ -83,7 +89,37 @@ impl RecastScopeApp {
             return;
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::X)) {
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        // egui queues focus traversal before the app can consume navigation keys.
+        if ctx.input(|i| {
+            [
+                egui::Key::Tab,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+            ]
+            .iter()
+            .any(|&key| i.key_pressed(key))
+        }) {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        if pressed(egui::Key::Tab) {
+            self.state.show_right_drawer = !self.state.show_right_drawer;
+        }
+        if pressed(egui::Key::A) {
+            self.state.arwen_modal_open = true;
+            return;
+        }
+        if pressed(egui::Key::M) {
+            self.state
+                .toggle_meso(self.engine.current_meso_grid.is_some());
+        }
+        if pressed(egui::Key::S) {
+            self.state
+                .set_sounding_mode(!self.state.meso.sounding_click_mode);
+        }
+        if pressed(egui::Key::X) {
             self.state.begin_rhi_line();
         }
         let frame_count = self.engine.ring.len();
@@ -123,10 +159,7 @@ impl RecastScopeApp {
                 self.state.layout = PaneLayout::Quad;
             }
             if i.key_pressed(egui::Key::G) && self.engine.is_cuda_available() {
-                self.state.render_mode = match self.state.render_mode {
-                    RenderMode::CudaPtx => RenderMode::CpuRayon,
-                    RenderMode::CpuRayon => RenderMode::CudaPtx,
-                };
+                self.state.toggle_renderer();
             }
             if i.key_pressed(egui::Key::R) {
                 self.state.toggle_ruler();
@@ -191,7 +224,7 @@ impl eframe::App for RecastScopeApp {
 
         self.commands.clear();
 
-        // 1. Poll background ingest / live / archive / stress threads + keyboard shortcuts + playback.
+        // 1. Poll background ingest / live / archive / ArWen threads + keyboard shortcuts + playback.
         self.engine.poll_events(&mut self.state);
         self.handle_shortcuts(&ctx);
         self.tick_playback(&ctx);
@@ -222,11 +255,42 @@ impl eframe::App for RecastScopeApp {
                 detection_count,
                 alerts_updating,
                 arwen_running: self.engine.arwen_status.running,
+                meso_ready: self.engine.current_meso_grid.is_some(),
                 mping: &self.engine.mping_manager,
             };
-            draw_top_bar(ui, &mut self.state, &mut cctx, &mut self.commands);
+            draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
+            if self.state.meso_bar_open || cctx.meso_ready {
+                let grid = self.engine.current_meso_grid.as_deref();
+                let has_analysis = grid.is_some();
+                let sounding = self.state.meso.sounding_click_mode;
+                let action = meso_panel::draw_meso_toolbar(
+                    ui,
+                    &mut self.state.meso,
+                    grid,
+                    self.state.active_sounding.is_some(),
+                );
+                if sounding != self.state.meso.sounding_click_mode {
+                    self.state.set_sounding_mode(!sounding);
+                }
+                if action.changed && has_analysis {
+                    self.state.meso_bar_open = self.state.meso.enabled;
+                }
+                if action.open_arwen_studio {
+                    self.state.arwen_modal_open = true;
+                }
+                if action.clear_sounding {
+                    self.commands.push(UiCommand::ClearSounding);
+                }
+            }
             draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
             draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+        }
+
+        let show_meso = self.state.view_mode != ViewMode::Volume3D
+            && self.state.meso.enabled
+            && self.engine.analysis_matches_frame(&self.state);
+        if show_meso && let Some(&(_, size)) = self.last_pane_sizes.first() {
+            self.engine.ensure_meso_layers(&ctx, &self.state, size);
         }
 
         let rhi = self.state.rhi_open.then(|| {
@@ -265,9 +329,7 @@ impl eframe::App for RecastScopeApp {
         let site_lat_lon = current_frame_arc
             .as_deref()
             .map(|f| (f.site_lat, f.site_lon))
-            .or_else(|| {
-                rs_ingest::find_site(&self.state.current_site_id).map(|s| (s.lat, s.lon))
-            })
+            .or_else(|| rs_ingest::find_site(&self.state.current_site_id).map(|s| (s.lat, s.lon)))
             .unwrap_or((35.3331, -97.2778));
 
         let panel_frame = egui::Frame::NONE.fill(theme::BG_CANVAS);
@@ -278,6 +340,22 @@ impl eframe::App for RecastScopeApp {
                     let reports = self.engine.mping_manager.reports();
                     let render_input = PaneRenderInput {
                         panes: &panes_data,
+                        meso_fill: if show_meso {
+                            self.engine.meso_fill()
+                        } else {
+                            None
+                        },
+                        meso_contours: &self.engine.meso_contours,
+                        meso_contour_field: if show_meso {
+                            state.meso.contour_field
+                        } else {
+                            None
+                        },
+                        meso_barbs: if show_meso {
+                            &self.engine.meso_barbs
+                        } else {
+                            &[]
+                        },
                         basemap_style: self.engine.basemap_style,
                         tile_manager: &self.engine.tile_manager,
                         vector_tile_manager: &self.engine.vector_tile_manager,
@@ -364,7 +442,16 @@ impl eframe::App for RecastScopeApp {
         draw_archive_modal(&ctx, &mut self.state, &mut self.commands);
         draw_alert_inspector_modal(&ctx, &mut self.state, &alerts);
 
-        if let Some(action) = arwen_modal::draw_arwen_studio_modal(
+        if self.state.sounding_open
+            && let Some(profile) = &self.state.active_sounding
+        {
+            meso_overlay::draw_sounding_window(&ctx, &mut self.state.sounding_open, profile);
+            if !self.state.sounding_open {
+                self.commands.push(UiCommand::ClearSounding);
+            }
+        }
+
+        if let Some(action) = arwen_modal::draw_arwen_studio_modal_v2(
             &ctx,
             &mut self.state.arwen_modal_open,
             &mut self.state.arwen_config,
@@ -372,17 +459,21 @@ impl eframe::App for RecastScopeApp {
             telemetry.vram_total_mb as f32 / 1024.0,
         ) {
             self.commands.push(match action {
-                ArwenModalAction::StartSim => {
+                ArwenStudioAction::InstallArwenGpuwm => UiCommand::InstallArwenGpuwm,
+                ArwenStudioAction::RunArwenSetup => UiCommand::RunArwenSetup,
+                ArwenStudioAction::DownloadWpsGeog => UiCommand::DownloadWpsGeog,
+                ArwenStudioAction::CancelBootstrap => UiCommand::CancelArwenBootstrap,
+                ArwenStudioAction::StartSim => {
                     self.state.arwen_modal_open = false;
                     UiCommand::StartArwenSim
                 }
-                ArwenModalAction::StopSim => UiCommand::StopArwenSim,
-                ArwenModalAction::SwitchToLiveRadar => {
+                ArwenStudioAction::StopSim => UiCommand::StopArwenSim,
+                ArwenStudioAction::SwitchToLiveRadar => {
                     self.state.arwen_modal_open = false;
                     UiCommand::FetchLiveNow
                 }
-                ArwenModalAction::ProbeExternalArwen => UiCommand::ProbeArwenEnv,
-                ArwenModalAction::CopyTilesToml(text) => UiCommand::CopyText(text),
+                ArwenStudioAction::ProbeExternalArwen => UiCommand::ProbeArwenEnv,
+                ArwenStudioAction::CopyTilesToml(text) => UiCommand::CopyText(text),
             });
         }
 
@@ -428,7 +519,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply_radarscope_theme(&ctx);
         let mut state = UiState::default();
-        let engine = RadarEngine::new(&mut state, ctx.clone());
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        engine::seed_test_scan(&mut engine);
         state.overlays.show_basemap = false;
         state.show_right_drawer = false;
         state.layout = PaneLayout::Dual;
@@ -457,6 +549,17 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         tick(&mut app, vec![]);
+        for key_name in [Key::M, Key::S, Key::Tab, Key::A] {
+            tick(&mut app, vec![key(key_name, true), key(key_name, false)]);
+        }
+        assert!(app.state.meso_bar_open && app.state.meso.sounding_click_mode);
+        assert!(app.state.show_right_drawer);
+        assert!(app.state.arwen_modal_open);
+        for key_name in [Key::A, Key::Tab, Key::S, Key::M] {
+            tick(&mut app, vec![key(key_name, true), key(key_name, false)]);
+        }
+        assert!(!app.state.show_right_drawer && !app.state.arwen_modal_open);
+        assert!(!app.state.meso_bar_open && !app.state.meso.sounding_click_mode);
         for expected in [ViewMode::Split2D3D, ViewMode::Volume3D, ViewMode::Map2D] {
             tick(&mut app, vec![key(Key::Num3, true), key(Key::Num3, false)]);
             assert_eq!(app.state.view_mode, expected);
@@ -481,5 +584,20 @@ mod tests {
         let line = app.state.rhi_line.unwrap();
         assert!(line.start_lon < line.end_lon && line.start_lat > line.end_lat);
         assert!(app.engine.rhi_texture_id().is_some());
+
+        // Map clicks in sounding mode take precedence over site pins and alerts.
+        app.state.close_rhi();
+        tick(&mut app, vec![key(Key::S, true), key(Key::S, false)]);
+        tick(&mut app, vec![]);
+        for (pane, pos) in [pos2(230.0, 310.0), pos2(710.0, 310.0)]
+            .into_iter()
+            .enumerate()
+        {
+            app.state.status_banner.clear();
+            tick(&mut app, vec![Event::PointerMoved(pos), button(pos, true)]);
+            tick(&mut app, vec![button(pos, false)]);
+            assert_eq!(app.state.active_pane, pane);
+            assert_eq!(app.state.status_banner, "No WRF sounding for this scan");
+        }
     }
 }

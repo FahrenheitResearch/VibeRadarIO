@@ -25,8 +25,8 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x9B, 0xB5);
 pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
 /// NVIDIA CUDA PTX hardware-acceleration active badge green (`#76B900`).
 pub const ACCENT_CUDA: Color32 = Color32::from_rgb(0x76, 0xB9, 0x00);
-/// LIVE streaming pulse indicator red (`#EF4444`).
-pub const ACCENT_LIVE: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+/// LIVE streaming pulse indicator green (`#34D399`).
+pub const ACCENT_LIVE: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 /// Tornado Warning accent (`#FF2E4C`).
 pub const ACCENT_WARN_TOR: Color32 = Color32::from_rgb(0xFF, 0x2E, 0x4C);
 /// Severe Thunderstorm Warning accent (`#FACC15`).
@@ -45,7 +45,7 @@ pub const BG_FAINT: Color32 = Color32::from_rgb(0x11, 0x19, 0x27);
 pub fn apply_radarscope_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
 
-    let radius = CornerRadius::same(6);
+    let radius = CornerRadius::same(4);
     let hover_border = Color32::from_rgb(0x2A, 0x7A, 0x94);
 
     let mut visuals = Visuals::dark();
@@ -142,7 +142,7 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
         style.visuals = visuals.clone();
 
         style.spacing.item_spacing = vec2(6.0, 5.0);
-        style.spacing.button_padding = vec2(8.0, 4.0);
+        style.spacing.button_padding = vec2(7.0, 3.0);
         style.spacing.window_margin = Margin::same(10);
         style.spacing.menu_margin = Margin::same(6);
         style.spacing.indent = 14.0;

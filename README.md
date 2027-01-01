@@ -1,6 +1,6 @@
 # VibeRadarIO v0.2.0
 
-> **Vibe-coded name. Hand-written CUDA PTX.** *467 global radars, 3D volumetric ray-marching, vertical RHI cross-sections, live ArWen GPU WRF weather simulation with out-of-core tile streaming, and 8,000+ sweeps in VRAM — zero API keys, Windows & Linux.*
+Compare live and archived radar, inspect storms in 3D, or run ArWen forecasts on Windows and Linux. The workstation supports 467 radar sites, synchronized maps, vertical cross-sections and GPU-accelerated rendering.
 
 [Download for Windows or Linux](https://github.com/FahrenheitResearch/VibeRadarIO/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [RTX 3080 benchmarks](#rtx-3080-benchmarks) · [Build from source](#build-from-source)
 
@@ -23,7 +23,7 @@ On launch, the app streams up to 180 archived KTLX volumes from the **May 20, 20
 
 ## Explore a storm in 3D
 
-**3D volumetric CUDA PTX ray-marching.** Press **`3`** to cycle through **2D → 3D → 2D+3D split view**. Drag to orbit, scroll to zoom, and double-click to reset the camera. Gradient lighting reveals the shape of the storm. In **3D Controls**, move **Slice X**, **Slice Y**, or **Ceiling Z** to cut away the outer echoes and inspect the core.
+**3D volumetric CUDA PTX ray-marching.** Press **`3`** to cycle through **2D → split view → 3D**. Drag to orbit, scroll to zoom, and double-click to reset the camera. Gradient lighting reveals the shape of the storm. In **3D Controls**, move **Slice X**, **Slice Y**, or **Ceiling Z** to cut away the outer echoes and inspect the core.
 
 **Vertical cross-sections (RHI).** Press **`X`** and drag an **A→B** line across a storm on the map. The range-height indicator plots height against distance along that line. Switch between `REF`, `VEL`, `CC`, and `ZDR` without redrawing it. The **0°C** freezing line (~3.5 km) and **-20°C** hail-growth line (~6.5 km) are approximate height guides.
 
@@ -40,15 +40,33 @@ Use synchronized panes to compare products at the same time and location. The fi
 
 **Rotation Tracks** follow peaks in azimuthal shear across up to 240 sampled frames. Compare the track with dealiased Doppler velocity and the tornado debris signature (TDS), mesocyclone, and hail detection badges.
 
-## ArWen GPU WRF live simulator
+## ArWen forecasts and radar assimilation
 
-On Windows and Linux, **ArWen GPU WRF Live Simulator & Radar Forge** offers three ways to feed simulated radar volumes into the workstation.
+Press **A** to open **ArWen Studio**. A background check reports Python, [ArWen (gpuwm)](https://github.com/FahrenheitResearch/arwen), CuPy and CUDA, physics bridges, tables and WPS_GEOG. Choose **Probe ArWen** after changing the Python or geography path.
 
-| Mode | How to use it |
+### One-click installer
+
+On a system with Python and an NVIDIA GPU, choose **Install ArWen** to install the CUDA-specific package and run `gpuwm setup`. If only bridges or tables are missing, choose **Run gpuwm setup**. **Download WPS_GEOG** runs `gpuwm fetch-geog` as a separate download. Follow progress in Studio or cancel the current task. Each task ends with a fresh runtime check.
+
+| Mode | Inputs and output |
 | --- | --- |
-| **Live 3D Storm Sim** | Choose a classic EF5 supercell with a hook and debris signature, a splitting supercell pair, or a derecho bow echo with bookend vortices. This zero-install, built-in convective simulator takes **7.2–9.9 ms** to generate a 12-tilt dual-pol volume. Set the scan interval and playback cadence independently. |
-| **Real ArWen GPU WRF** | Install [ArWen (`gpuwm`)](https://github.com/FahrenheitResearch/arwen) separately for CUDA WRF-ARW forecasts. Select the `gpuwm` or Python executable, click **Probe ArWen**, then choose the model domain, grid spacing, and physics. The bridge converts model reflectivity and winds into radar scans. |
-| **Watch wrfout Dir** | Point the app at an existing forecast's output directory to follow new `wrfout_d0*` files as they arrive. |
+| **Live HRRR 1 km + NSSL2** | Start from the latest HRRR cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
+| **Historical Reanalysis** | Select HRRR, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
+| **ArWen Radar DA (LETKF)** | Assimilate NEXRAD observations with an HRRR or GFS background. Choose continuous cycling or a historical window end, ensemble size and free forecast legs. Studio reports cycle and member progress. |
+| **Watch wrfout Dir** | Follow an existing output folder without running a forecast. NetCDF-3 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
+
+### Real-time SPC-style mesoanalysis and soundings
+
+Each new WRF history file produces a 14-tilt dual-polarization radar volume and a georeferenced analysis of the same model state. The first analysis opens the **MESO** toolbar. Choose a preset or combine shaded fields beneath the echoes with contours and 10 m wind barbs above them. The fields are computed locally from ArWen output.
+
+| Group | Fields |
+| --- | --- |
+| Instability | Surface-based CAPE, 100 hPa mixed-layer CAPE, surface-based CIN |
+| Wind and rotation | 0–1 km and 0–3 km storm-relative helicity, 0–6 km bulk shear, 2–5 km updraft helicity |
+| Composite | Significant tornado parameter |
+| Surface | 2 m temperature and dewpoint, mean sea-level pressure, 10 m wind speed |
+
+Press **S** and click within the model domain in any map pane to open the **Skew-T and hodograph**. Inspect the temperature, dewpoint, parcel ascent, wind profile and derived parameters. The app retains the latest full WRF volume and hides its map layers on scans with a different valid time.
 
 ### Out-of-core tile streaming
 
@@ -61,14 +79,11 @@ Use **Copy [tiles]** to reuse the settings in an ArWen configuration. For automa
 mode = "auto"
 ```
 
-### Write real radar files as you go
+### Radar export
 
-Enable **Export simulated radar volumes to disk** and choose an output directory. Each scan produces two files.
+Enable **Export radar volumes** and choose an output folder separate from the watched directory. New model volumes are written as NetCDF-3 CfRadial (`.nc`) and lossless `.vrio` snapshots. To save just the current scan, use **Export Scan (.nc)** in the drawer.
 
-- **`.nc`** — A pure-Rust NetCDF-3 CfRadial writer produces files verified readable in Py-ART, xradar, GURT, RURT, and VibeRadarIO.
-- **`.vrio`** — A lossless snapshot preserves the simulated radar volume for replay.
-
-Click **Switch Back to Live NEXRAD (467 Sites)** to return to **467 live global radars** in one step.
+Use **Return to live radar** in Studio or choose **Live radar** in the feed menu to stop the model and resume observations.
 
 ## Live radar, maps, and reports
 
@@ -82,7 +97,11 @@ Click **Switch Back to Live NEXRAD (467 Sites)** to return to **467 live global 
 
 | Key | Action |
 | --- | --- |
-| `3` | Cycle 2D → 3D → 2D+3D split view |
+| `3` | Cycle 2D → split view → 3D |
+| `A` | Open or close ArWen Studio |
+| `M` | Toggle mesoanalysis controls or the overlay when a grid is loaded |
+| `S` | Toggle sounding selection on the map |
+| `Tab` | Toggle the inspector drawer |
 | `X` | Draw or redraw an A→B RHI slice |
 | `G` | Switch CUDA PTX ↔ CPU Rayon when CUDA is available |
 | `Ctrl+K` | Open the 467-site picker |
@@ -92,7 +111,7 @@ Click **Switch Back to Live NEXRAD (467 Sites)** to return to **467 live global 
 | `←` / `→` | Step to the previous or next volume |
 | `R` | Toggle the distance and bearing ruler |
 | `C` / `Home` | Recenter on the active radar / reset zoom |
-| `Esc` | Close a dialog or clear the ruler |
+| `Esc` | Close a dialog or exit the active map tool |
 
 ## RTX 3080 benchmarks
 
@@ -104,14 +123,12 @@ Verified on an **NVIDIA GeForce RTX 3080 10 GB** and **AMD Ryzen 9 9950X3D**. Th
 | CUDA PTX ray-march, 960×600 | **1.03 ms** · **~850 FPS** orbiting |
 | Vertical RHI cross-section | **0.024 ms** (24 µs) |
 | Multi-tilt PTX products, 1280×720 | **0.90 ms** · **3,686,400/3,686,400 pixels bit-exact** across CREF, Echo Tops, VIL, and MESH |
-| Built-in storm simulator, 12-tilt dual-pol volume | **7.2–9.9 ms** per volume |
 | 2,000 Super-Res sweeps, 720×1200 | **1,653 MB** VRAM · **505 ms** preload (3.20 GB/s) |
 | 100 bilinear VRAM scrubs, 1280×720, PTX + readback | **0.539 ms** median (1,857 FPS) · 0.363 ms minimum |
 | Single-sweep PTX render | **0.178 ms** |
 | PTX TDS, mesocyclone, and hail detection | **0.108 ms** (107.5 µs) |
 | PTX Doppler velocity dealiasing | **0.410 ms** |
 | CPU Rayon render, 1280×720 | **0.572 ms** nearest · **0.710 ms** bilinear |
-| 2,000-frame, four-product storm synthesis | **0.240 s** (~999 MB RAM) |
 | Parallel local load of 16 Level II storms | **66.7 ms** |
 
 The VRAM ring stores quantized `u8` polar sweeps (~0.5–1.3 MB each). At the measured sweep size, estimated capacity is **~8,252 sweeps**. Scrubbing reuses resident data without uploading each sweep again.
@@ -139,7 +156,12 @@ cargo test --locked --release --workspace --exclude rs-cuda -- --test-threads=1
 cargo test --locked --release -p rs-cuda --no-run
 ```
 
-On a CUDA-capable NVIDIA system, run the workspace suite including GPU tests with `cargo test --locked --release --workspace -- --test-threads=1`.
+On a CUDA-capable NVIDIA system, run the workspace suite and the additional GPU tests.
+
+```bash
+cargo test --workspace --release -- --test-threads=1
+cargo test -p rs-cuda --release -- --include-ignored --test-threads=1
+```
 
 ## License
 

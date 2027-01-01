@@ -15,14 +15,10 @@ pub struct MesoPanelAction {
     pub clear_sounding: bool,
 }
 
-const SOUNDING_HINT: &str = "Click anywhere on map for live ArWen Skew-T & Hodograph";
-const LAUNCH: &str = "Launch HRRR 1 km / WoFS-RDA";
+const SOUNDING_HINT: &str = "Sample a Skew-T and hodograph on the map (S)";
+const LAUNCH: &str = "Open ArWen Studio";
 
 /// Draw before the central map. A live grid keeps the controls available in radar-only mode.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Entry point for the host map UI")
-)]
 pub fn draw_meso_toolbar(
     ui: &mut egui::Ui,
     settings: &mut MesoOverlaySettings,
@@ -30,10 +26,6 @@ pub fn draw_meso_toolbar(
     has_sounding: bool,
 ) -> MesoPanelAction {
     let mut action = MesoPanelAction::default();
-    if !settings.enabled && grid.is_none() {
-        return action;
-    }
-
     let before = *settings;
     egui::Panel::top("meso_analysis_bar")
         .min_size(34.0)
@@ -78,7 +70,7 @@ pub fn draw_meso_toolbar(
                 }
                 opacity_slider(ui, &mut settings.opacity);
                 ui.separator();
-                if pill(ui, "📍 Sounding", settings.sounding_click_mode)
+                if pill(ui, "Sounding", settings.sounding_click_mode)
                     .on_hover_text(SOUNDING_HINT)
                     .clicked()
                 {
@@ -90,10 +82,20 @@ pub fn draw_meso_toolbar(
                         .clicked();
                 }
                 if let Some(grid) = grid {
+                    ui.label(
+                        RichText::new(grid.timestamp_utc.format("%H:%MZ").to_string())
+                            .monospace()
+                            .small()
+                            .color(TEXT_MUTED),
+                    )
+                    .on_hover_text(format!(
+                        "Analysis valid {} UTC",
+                        grid.timestamp_utc.format("%Y-%m-%d %H:%M")
+                    ));
                     draw_maxima(ui, grid);
                 } else {
                     ui.label(
-                        RichText::new("No live ArWen mesoanalysis grid yet —")
+                        RichText::new("Awaiting WRF output")
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
@@ -101,7 +103,7 @@ pub fn draw_meso_toolbar(
                         .add(
                             egui::Button::new(RichText::new(LAUNCH).size(11.5).color(ACCENT_CYAN))
                                 .fill(BG_ACTIVE)
-                                .corner_radius(11),
+                                .corner_radius(4),
                         )
                         .clicked();
                 }
@@ -120,7 +122,7 @@ fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
         RichText::new(label)
             .size(11.5)
             .color(if active { ACCENT_CYAN } else { TEXT_PRIMARY });
-    let mut button = egui::Button::new(text).selected(active).corner_radius(11);
+    let mut button = egui::Button::new(text).selected(active).corner_radius(4);
     if active {
         button = button.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
     }
@@ -386,15 +388,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_grid_is_hidden_until_enabled_then_launches_studio() {
+    fn empty_grid_offers_studio_before_overlay_is_enabled() {
         let mut bar = Toolbar::new(480.0);
         bar.grid = None;
-        let (_, idle) = bar.frame(vec![]);
-        assert_eq!(bar.height, 0.0);
-        assert!(!idle.open_arwen_studio);
-        bar.settings.enabled = true;
         let (out, idle) = bar.frame(vec![]);
-        text(&out, "No live ArWen mesoanalysis grid yet —");
+        text(&out, "Awaiting WRF output");
         assert!(!idle.open_arwen_studio);
         let action = bar.click(LAUNCH);
         assert!(action.open_arwen_studio);
@@ -446,12 +444,12 @@ mod tests {
         assert_eq!(bar.settings.contour_field, None);
         assert!(bar.click("Wind Barbs").changed);
         assert!(!bar.settings.show_wind_barbs);
-        assert!(bar.click("📍 Sounding").changed);
+        assert!(bar.click("Sounding").changed);
         assert!(bar.settings.sounding_click_mode);
         bar.has_sounding = true;
         let action = bar.click("Clear");
         assert!(action.clear_sounding && !action.changed);
-        assert!(bar.click("📍 Sounding").changed);
+        assert!(bar.click("Sounding").changed);
         assert!(!bar.settings.sounding_click_mode);
     }
 }

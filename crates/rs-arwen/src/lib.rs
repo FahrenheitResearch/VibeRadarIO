@@ -9,23 +9,27 @@ pub mod forward_op;
 pub mod hrrr_runner;
 pub mod live_sim;
 pub mod meso_compute;
+pub mod radar_da;
 pub mod tile_plan;
-pub mod wofs_rda;
 pub mod wrfout_reader;
 pub mod wrfout_thermo;
 
+pub use bootstrap::*;
 pub use bridge::{
     ArwenEnvironment, ArwenSupervisedRun, detect_arwen_environment, generate_arwen_launch_script,
     spawn_arwen_run,
 };
 pub use export::{read_vrio_file, write_cfradial_nc, write_vrio_file};
 pub use forward_op::{ForwardGridRef, simulate_nexrad_volume};
+pub use hrrr_runner::*;
 pub use live_sim::{LiveWeatherSimulator, SCENARIO_NAMES};
+pub use meso_compute::*;
+pub use radar_da::*;
 pub use tile_plan::{TilePlanReport, plan_arwen_tiles, render_arwen_tiles_toml};
 pub use wrfout_reader::{
-    ModelGrid3D, read_arwgrid_file, read_netcdf3_wrfout, scan_new_model_outputs,
-    write_arwgrid_file,
+    ModelGrid3D, read_arwgrid_file, read_netcdf3_wrfout, scan_new_model_outputs, write_arwgrid_file,
 };
+pub use wrfout_thermo::*;
 
 use rs_core::CompactFrame;
 

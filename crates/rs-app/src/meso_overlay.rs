@@ -62,7 +62,6 @@ fn clip_segment(rect: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
 }
 
 /// Paint haloed isolines, then place badges on top of all strokes in this layer.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_meso_contours(
     painter: &Painter,
     rect: Rect,
@@ -149,7 +148,6 @@ pub fn draw_meso_contours(
 }
 
 /// Draw (latitude, longitude, eastward m/s, northward m/s) winds on a north-up map.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_wind_barbs(
     painter: &Painter,
     rect: Rect,
@@ -603,7 +601,6 @@ fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
 }
 
 /// Floating live inspector. Hover a pressure or wind sample to inspect both charts.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &SoundingProfile) {
     if !*open {
         return;

@@ -1,8 +1,9 @@
 //! Shared UI state, overlay toggles, modals, and command queue for RecastScope Pro.
 
 use rs_core::{
-    ArwenRunConfig, Camera3D, CrossSectionLine, CrossSectionParams, MercatorCamera, Product,
-    RenderMode, StormMotion, Volume3DParams, haversine_bearing_km,
+    ArwenRunConfig, Camera3D, CrossSectionLine, CrossSectionParams, MercatorCamera,
+    MesoOverlaySettings, Product, RenderMode, SoundingProfile, StormMotion, Volume3DParams,
+    haversine_bearing_km,
 };
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +69,6 @@ pub enum DataFeedMode {
     Live,
     Archive,
     Local,
-    StressDemo,
     ArwenSim,
 }
 
@@ -78,8 +78,7 @@ impl DataFeedMode {
             DataFeedMode::Live => "LIVE",
             DataFeedMode::Archive => "ARCHIVE",
             DataFeedMode::Local => "LOCAL",
-            DataFeedMode::StressDemo => "STRESS",
-            DataFeedMode::ArwenSim => "ArWen Sim",
+            DataFeedMode::ArwenSim => "ARWEN",
         }
     }
 }
@@ -199,6 +198,10 @@ pub struct UiState {
     pub rhi_params: CrossSectionParams,
     pub arwen_modal_open: bool,
     pub arwen_config: ArwenRunConfig,
+    pub meso: MesoOverlaySettings,
+    pub meso_bar_open: bool,
+    pub sounding_open: bool,
+    pub active_sounding: Option<SoundingProfile>,
     pub playing: bool,
     pub loop_mode: LoopMode,
     pub loop_dir_forward: bool,
@@ -214,7 +217,6 @@ pub struct UiState {
     pub archive_modal: ArchiveModalState,
     pub selected_alert_id: Option<String>,
     pub local_path_input: String,
-    pub stress_frame_count: usize,
     pub status_banner: String,
     pub loading_progress: Option<(usize, usize, String)>,
 }
@@ -241,12 +243,16 @@ impl Default for UiState {
             rhi_params: CrossSectionParams::default(),
             arwen_modal_open: false,
             arwen_config: ArwenRunConfig::default(),
+            meso: MesoOverlaySettings::default(),
+            meso_bar_open: false,
+            sounding_open: false,
+            active_sounding: None,
             playing: false,
             loop_mode: LoopMode::Forward,
             loop_dir_forward: true,
             playback_fps: 15.0,
             current_frame_idx: 0,
-            feed_mode: DataFeedMode::Live,
+            feed_mode: DataFeedMode::Archive,
             current_site_id: "KTLX".to_owned(),
             overlays: OverlaySettings::default(),
             ruler: RulerState::default(),
@@ -256,7 +262,6 @@ impl Default for UiState {
             archive_modal: ArchiveModalState::default(),
             selected_alert_id: None,
             local_path_input: String::new(),
-            stress_frame_count: 2000,
             status_banner: "Ready — VibeRadarIO".to_owned(),
             loading_progress: None,
         }
@@ -264,7 +269,37 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn toggle_renderer(&mut self) {
+        self.render_mode = match self.render_mode {
+            RenderMode::CudaPtx => RenderMode::CpuRayon,
+            RenderMode::CpuRayon => RenderMode::CudaPtx,
+        };
+    }
+
+    pub fn toggle_meso(&mut self, has_grid: bool) {
+        self.meso_bar_open = !self.meso_bar_open;
+        if !self.meso_bar_open {
+            self.set_sounding_mode(false);
+        }
+        if has_grid {
+            self.meso.enabled = self.meso_bar_open;
+        }
+    }
+
+    pub fn set_sounding_mode(&mut self, active: bool) {
+        self.meso.sounding_click_mode = active;
+        if active {
+            self.rhi_drawing = false;
+            self.ruler = RulerState::default();
+            self.meso_bar_open = true;
+            if self.view_mode == ViewMode::Volume3D {
+                self.view_mode = ViewMode::Split2D3D;
+            }
+        }
+    }
+
     pub fn begin_rhi_line(&mut self) {
+        self.meso.sounding_click_mode = false;
         self.rhi_open = true;
         self.rhi_drawing = true;
         self.ruler = RulerState::default();
@@ -279,6 +314,7 @@ impl UiState {
     }
 
     pub fn toggle_ruler(&mut self) {
+        self.meso.sounding_click_mode = false;
         self.rhi_drawing = false;
         self.ruler.active = !self.ruler.active;
         if !self.ruler.active {
@@ -363,7 +399,7 @@ impl UiState {
 }
 
 /// Command queue emitted by toolbars, modals, and viewport interactions for the app engine to handle.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
     SelectSite(String),
     FetchLiveNow,
@@ -376,12 +412,17 @@ pub enum UiCommand {
         max_frames: usize,
     },
     LoadLocalDir(String),
-    LoadStressFrames(usize),
     CancelLoading,
     RefreshWarnings,
     StartArwenSim,
     StopArwenSim,
     ProbeArwenEnv,
+    InstallArwenGpuwm,
+    RunArwenSetup,
+    DownloadWpsGeog,
+    CancelArwenBootstrap,
+    ProbeSoundingAt(f64, f64),
+    ClearSounding,
     ExportCurrentFrameNc,
     RefreshMping,
     CopyText(String),

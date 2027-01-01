@@ -334,8 +334,8 @@ pub enum ArwenLaunchMode {
     Hrrr1kmLive,
     /// Historical reanalysis launch from archived HRRR / GFS / ERA5 cycle for arbitrary duration.
     ReanalysisHistorical,
-    /// Live WoFS-RDA cycling GPU LETKF radar data assimilation (NEXRAD + HRRR 1 km).
-    WofsRdaRadarDa,
+    /// Live ArWen Radar DA cycling GPU LETKF radar data assimilation (NEXRAD + HRRR 1 km).
+    RadarDaLetkf,
     /// Watch an existing ArWen / WRF `wrfout_d0*` directory live.
     WatchWrfoutDir,
 }
@@ -345,7 +345,7 @@ impl ArwenLaunchMode {
         match self {
             Self::Hrrr1kmLive => "Live HRRR 1 km + NSSL2",
             Self::ReanalysisHistorical => "Historical Reanalysis",
-            Self::WofsRdaRadarDa => "WoFS-RDA Radar DA",
+            Self::RadarDaLetkf => "ArWen Radar DA (LETKF)",
             Self::WatchWrfoutDir => "Watch wrfout Dir",
         }
     }
@@ -354,16 +354,16 @@ impl ArwenLaunchMode {
 /// Active ArWen simulation engine backend (retained for engine/bridge compatibility).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub enum ArwenSimBackend {
-    /// Legacy zero-install fallback (superseded by real ArWen HRRR / WoFS-RDA).
+    /// Legacy zero-install fallback (superseded by real ArWen HRRR / ArWen Radar DA).
     BuiltInLiveStormSim,
-    /// Real ArWen (`gpuwm`) CUDA WRF-ARW / HRRR / WoFS-RDA supervised live on Windows or Linux.
+    /// Real ArWen (`gpuwm`) CUDA WRF-ARW / HRRR / ArWen Radar DA supervised live on Windows or Linux.
     #[default]
     ExternalArwenGpuwm,
     /// Watch an existing ArWen `wrfout_d0*` output directory live as forecast steps land.
     WatchWrfinOutDir,
 }
 
-/// Full configuration for running real ArWen (HRRR 1 km Live, Reanalysis, WoFS-RDA Radar DA)
+/// Full configuration for running real ArWen (HRRR 1 km Live, Reanalysis, ArWen Radar DA (LETKF))
 /// + real-time mesoanalysis + 14-tilt radar forward simulation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArwenRunConfig {
@@ -383,7 +383,7 @@ pub struct ArwenRunConfig {
     pub domain_ny: u32,
     pub physics: ArwenPhysicsSuite,
     pub tiles: ArwenTileConfig,
-    /// Legacy scenario index (unused in real HRRR/Reanalysis/WoFS-RDA modes).
+    /// Legacy scenario index (unused in real HRRR/Reanalysis/ArWen Radar DA modes).
     pub scenario_idx: usize,
     /// History output interval in simulated minutes (`1.0..=60.0`).
     pub scan_interval_min: f32,
@@ -396,15 +396,15 @@ pub struct ArwenRunConfig {
     pub arwen_python_or_dir: String,
     /// Optional custom `WPS_GEOG` static geography tree path.
     pub geog_root: String,
-    /// WoFS-RDA ensemble size (`4..=36`, default `10`).
+    /// ArWen Radar DA ensemble size (`4..=36`, default `10`).
     pub rda_members: u32,
-    /// WoFS-RDA free forecast legs after analysis (`1..=12`, default `6`).
+    /// ArWen Radar DA free forecast legs after analysis (`1..=12`, default `6`).
     pub rda_free_legs: u32,
-    /// WoFS-RDA free-forecast leg duration in seconds (default `900` = 15 min).
+    /// ArWen Radar DA free-forecast leg duration in seconds (default `900` = 15 min).
     pub rda_leg_seconds: u32,
-    /// WoFS-RDA auto-discover overlapping NEXRAD sites (`--discover-sites`).
+    /// ArWen Radar DA auto-discover overlapping NEXRAD sites (`--discover-sites`).
     pub rda_multi_radar: bool,
-    /// WoFS-RDA radial velocity dealiasing (`--dealias`).
+    /// ArWen Radar DA radial velocity dealiasing (`--dealias`).
     pub rda_dealias: bool,
 }
 
@@ -444,6 +444,7 @@ impl Default for ArwenRunConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArwenBootstrapStatus {
     pub probed: bool,
+    pub probing: bool,
     pub python_ok: bool,
     pub python_info: String,
     pub gpuwm_ok: bool,
@@ -463,13 +464,13 @@ pub struct ArwenBootstrapStatus {
 }
 
 impl ArwenBootstrapStatus {
-    /// True when ArWen has everything needed to launch real HRRR/Reanalysis/WoFS-RDA forecasts immediately.
+    /// True when ArWen has everything needed to launch real HRRR/Reanalysis/ArWen Radar DA forecasts immediately.
     pub fn ready_for_real_runs(&self) -> bool {
         self.gpuwm_ok && self.cupy_ok && self.bridges_ok && self.tables_ok && self.geog_ok
     }
 }
 
-/// Live runtime status of the ArWen real-time weather model, WoFS-RDA & mesoanalysis engine.
+/// Live runtime status of the ArWen real-time weather model, ArWen Radar DA & mesoanalysis engine.
 #[derive(Clone, Debug, Default)]
 pub struct ArwenStatus {
     pub running: bool,

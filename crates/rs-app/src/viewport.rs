@@ -50,6 +50,10 @@ pub struct PaneViewData {
 /// Complete scene input passed into [`draw_multi_pane_viewport`] by `main.rs`.
 pub struct PaneRenderInput<'a> {
     pub panes: &'a [PaneViewData],
+    pub meso_fill: Option<(egui::TextureId, ViewportBounds)>,
+    pub meso_contours: &'a [(f32, Vec<(f64, f64)>)],
+    pub meso_contour_field: Option<rs_core::MesoField>,
+    pub meso_barbs: &'a [(f64, f64, f32, f32)],
     pub basemap_style: BasemapStyle,
     pub tile_manager: &'a TileManager,
     pub vector_tile_manager: &'a VectorTileManager,
@@ -326,15 +330,11 @@ pub fn draw_multi_pane_viewport(
                     });
                     if scroll_y.abs() > 0.01 {
                         let delta_zoom = f64::from(scroll_y) * 0.0045;
-                        state
-                            .camera
-                            .zoom_at_screen_point(delta_zoom, sx, sy, w, h);
+                        state.camera.zoom_at_screen_point(delta_zoom, sx, sy, w, h);
                     }
                     if (pinch_zoom - 1.0).abs() > 0.001 {
                         let delta_zoom = f64::from(pinch_zoom.ln()) / std::f64::consts::LN_2;
-                        state
-                            .camera
-                            .zoom_at_screen_point(delta_zoom, sx, sy, w, h);
+                        state.camera.zoom_at_screen_point(delta_zoom, sx, sy, w, h);
                     }
                 }
             }
@@ -411,7 +411,10 @@ pub fn draw_multi_pane_viewport(
         }
 
         // Double-click zooms in smoothly anchored at exact cursor coordinate
-        if resp.double_clicked_by(PointerButton::Primary) && !state.ruler.active {
+        if resp.double_clicked_by(PointerButton::Primary)
+            && !state.ruler.active
+            && !state.meso.sounding_click_mode
+        {
             state.active_pane = pane_idx;
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sx = f64::from(pos.x - pane_rect.left());
@@ -502,13 +505,15 @@ pub fn draw_multi_pane_viewport(
             }
         }
 
+        if let Some((texture, bounds)) = input.meso_fill {
+            let dest = radar_destination_rect(pane_rect, &state.camera, Some(bounds));
+            pane_painter.image(texture, dest, UV_FULL, Color32::WHITE);
+        }
+
         // 2. Polar-to-Mercator radar texture locked via exact `radar_rect_bounds` (zero swimming!)
         if let Some(tex_id) = pane_data.radar_texture {
-            let dest_rect = radar_destination_rect(
-                pane_rect,
-                &state.camera,
-                pane_data.radar_rect_bounds,
-            );
+            let dest_rect =
+                radar_destination_rect(pane_rect, &state.camera, pane_data.radar_rect_bounds);
             pane_painter.image(tex_id, dest_rect, UV_FULL, Color32::WHITE);
         }
 
@@ -530,6 +535,24 @@ pub fn draw_multi_pane_viewport(
         // 4. Geodesic range rings + site crosshair
         if state.overlays.show_range_rings {
             draw_range_rings(&pane_painter, pane_rect, &state.camera, site_lat, site_lon);
+        }
+
+        if let Some(field) = input.meso_contour_field {
+            crate::meso_overlay::draw_meso_contours(
+                &pane_painter,
+                pane_rect,
+                &state.camera,
+                field,
+                input.meso_contours,
+            );
+        }
+        if !input.meso_barbs.is_empty() {
+            crate::meso_overlay::draw_wind_barbs(
+                &pane_painter,
+                pane_rect,
+                &state.camera,
+                input.meso_barbs,
+            );
         }
 
         // 5. NWS active warnings & watches
@@ -597,13 +620,15 @@ pub fn draw_multi_pane_viewport(
 
         // Contextual pointer cursor feedback
         if resp.dragged_by(PointerButton::Primary) {
-            ctx.set_cursor_icon(if state.ruler.active || state.rhi_drawing {
-                CursorIcon::Crosshair
-            } else {
-                CursorIcon::Grabbing
-            });
+            ctx.set_cursor_icon(
+                if state.ruler.active || state.rhi_drawing || state.meso.sounding_click_mode {
+                    CursorIcon::Crosshair
+                } else {
+                    CursorIcon::Grabbing
+                },
+            );
         } else if resp.hovered() {
-            if state.ruler.active || state.rhi_drawing {
+            if state.ruler.active || state.rhi_drawing || state.meso.sounding_click_mode {
                 ctx.set_cursor_icon(CursorIcon::Crosshair);
             } else if hovered_site_id.is_some() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
@@ -620,7 +645,9 @@ pub fn draw_multi_pane_viewport(
                 let sy = f64::from(pos.y - pane_rect.top());
                 let (lat, lon) = state.camera.screen_to_lat_lon(sx, sy, w, h);
 
-                if state.ruler.active {
+                if state.meso.sounding_click_mode {
+                    commands.push(UiCommand::ProbeSoundingAt(lat, lon));
+                } else if state.ruler.active {
                     if state.ruler.start.is_none() || state.ruler.end.is_some() {
                         state.ruler.start = Some((lat, lon));
                         state.ruler.end = None;
@@ -630,8 +657,7 @@ pub fn draw_multi_pane_viewport(
                 } else if let Some(site_id) = hovered_site_id {
                     commands.push(UiCommand::SelectSite(site_id));
                 } else if state.overlays.show_warnings {
-                    state.selected_alert_id =
-                        hit_test_alerts(input.alerts, lat, lon).map(|a| a.id);
+                    state.selected_alert_id = hit_test_alerts(input.alerts, lat, lon).map(|a| a.id);
                 }
             }
         }
@@ -658,7 +684,8 @@ pub fn draw_multi_pane_viewport(
         draw_pane_header_pill(ui, pane_rect, pane_idx, is_active, &pane_data, state);
 
         // 13. Bottom-left floating RadarScope 256-step colorbar strip
-        if state.overlays.show_colorbar && pane_rect.width() >= 170.0 && pane_rect.height() >= 90.0 {
+        if state.overlays.show_colorbar && pane_rect.width() >= 170.0 && pane_rect.height() >= 90.0
+        {
             let cb_w = (pane_rect.width() - 20.0).clamp(150.0, 290.0);
             let cb_h = 34.0;
             let cb_rect = Rect::from_min_size(
@@ -877,7 +904,10 @@ mod tests {
         assert_eq!(quad.len(), 4);
         for i in 0..4 {
             for j in (i + 1)..4 {
-                assert!(!quad[i].intersects(quad[j]), "quad panes {i} and {j} overlap");
+                assert!(
+                    !quad[i].intersects(quad[j]),
+                    "quad panes {i} and {j} overlap"
+                );
             }
         }
     }

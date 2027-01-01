@@ -16,17 +16,6 @@ use crate::theme::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ArwenModalAction {
-    StartSim,
-    StopSim,
-    SwitchToLiveRadar,
-    ProbeExternalArwen,
-    CopyTilesToml(String),
-}
-
-/// Full command set for hosts with bootstrap support. The original host exhaustively
-/// matches ArwenModalAction, so keep its interface separate until it migrates.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArwenStudioAction {
     /// Start the selected real data source with automatic mesoanalysis.
     /// The host owns overlay settings independently of ArwenRunConfig.
@@ -42,64 +31,6 @@ pub enum ArwenStudioAction {
 }
 
 const ACTION_HEIGHT: f32 = 36.0;
-
-/// Compatibility entry point for the five-command host. Once the host consumes
-/// ArwenStudioAction directly it can own bootstrap jobs alongside its probes.
-pub fn draw_arwen_studio_modal(
-    ctx: &egui::Context,
-    open: &mut bool,
-    cfg: &mut ArwenRunConfig,
-    status: &ArwenStatus,
-    gpu_vram_gb: f32,
-) -> Option<ArwenModalAction> {
-    if !*open {
-        return None;
-    }
-    let job = ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<legacy::Job>(Id::new("arwen_bootstrap"))
-            .clone()
-    });
-    let local = job.lock().health.clone().map(|bootstrap| ArwenStatus {
-        bootstrap,
-        ..status.clone()
-    });
-    let snapshot = local.as_ref().unwrap_or(status);
-    use ArwenStudioAction::*;
-    match draw_arwen_studio_modal_v2(ctx, open, cfg, snapshot, gpu_vram_gb)? {
-        StartSim => {
-            // This host's old bridge silently runs a test case without both
-            // real-data prerequisites. Never present that as a forecast.
-            if cfg.launch_mode != ArwenLaunchMode::WatchWrfoutDir && !legacy::real_plan_available()
-            {
-                job.lock().health = Some(ArwenBootstrapStatus {
-                    last_error: Some("This bridge requires ARWEN_REAL_DATA and a WPS_GEOG directory visible to gpuwm.".into()),
-                    ..snapshot.bootstrap.clone()
-                });
-                return None;
-            }
-            Some(ArwenModalAction::StartSim)
-        }
-        StopSim => Some(ArwenModalAction::StopSim),
-        SwitchToLiveRadar => Some(ArwenModalAction::SwitchToLiveRadar),
-        ProbeExternalArwen => {
-            // The original probe only reports gpuwm discovery. Preserve the
-            // completed install steps until a full health probe is available.
-            if status.bootstrap.probed {
-                job.lock().health = None;
-            }
-            Some(ArwenModalAction::ProbeExternalArwen)
-        }
-        CopyTilesToml(text) => Some(ArwenModalAction::CopyTilesToml(text)),
-        CancelBootstrap => {
-            job.lock().cancel = true;
-            None
-        }
-        action @ (InstallArwenGpuwm | RunArwenSetup | DownloadWpsGeog) => {
-            legacy::start(ctx.clone(), job, cfg, snapshot.bootstrap.clone(), action);
-            None
-        }
-    }
-}
 
 /// Edit the run configuration in place and return the requested host operation, if any.
 pub fn draw_arwen_studio_modal_v2(
@@ -130,7 +61,7 @@ pub fn draw_arwen_studio_modal_v2(
             let header_size = vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(header_size, Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(Button::new(RichText::new("✕").color(TEXT_MUTED)).corner_radius(5))
+                    .add(Button::new(RichText::new("×").color(TEXT_MUTED)).corner_radius(5))
                     .on_hover_text("Close (Esc)")
                     .clicked()
                 {
@@ -140,10 +71,7 @@ pub fn draw_arwen_studio_modal_v2(
                     ui.label(RichText::new("Esc").small().monospace().color(TEXT_MUTED));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        Label::new(RichText::new("ArWen Mission Control").heading().strong())
-                            .truncate(),
-                    );
+                    ui.add(Label::new(RichText::new("ArWen Studio").heading().strong()).truncate());
                 });
             });
 
@@ -156,7 +84,7 @@ pub fn draw_arwen_studio_modal_v2(
                 .max_height((ui.available_height() - footer_height).max(0.0))
                 .show(ui, |ui| {
                     ui.set_width((ui.available_width() - 6.0).max(600.0));
-                    action = runtime_card(ui, cfg, status);
+                    action = runtime_card(ui, status);
                     mode_cards(ui, cfg);
                     mode_controls(ui, cfg, status);
                     if tile_controls(ui, cfg, status, gpu_vram_gb) {
@@ -199,17 +127,20 @@ fn cuda_package(health: &ArwenBootstrapStatus) -> u32 {
     }
 }
 
-fn runtime_card(
-    ui: &mut Ui,
-    cfg: &mut ArwenRunConfig,
-    status: &ArwenStatus,
-) -> Option<ArwenStudioAction> {
+fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> {
     use ArwenStudioAction::*;
     let health = &status.bootstrap;
     let mut action = None;
     section_header(ui, "RUNTIME HEALTH");
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        if health.probing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking Python, CUDA, physics tables and geography…");
+            });
+            return;
+        }
         let cuda = if health.cuda_major > 0 {
             format!("CuPy CUDA {}", health.cuda_major)
         } else {
@@ -270,13 +201,28 @@ fn runtime_card(
             return;
         }
 
+        if !health.install_stage.is_empty() {
+            ui.add(Label::new(RichText::new(&health.install_stage).small()).truncate())
+                .on_hover_text(health.install_log.join("\n"));
+        }
+        if health.gpuwm_ok
+            && !health.cupy_ok
+            && let Some(error) = &health.last_error
+            && error.contains("timed out")
+        {
+            ui.colored_label(
+                ACCENT_WARN_SMW,
+                "Runtime check timed out. Choose Probe ArWen to retry.",
+            );
+            return;
+        }
         let install = !health.gpuwm_ok || !health.cupy_ok;
         let setup = !health.bridges_ok || !health.tables_ok;
         let cuda = cuda_package(health);
         if health.ready_for_real_runs() {
             pill_badge(
                 ui,
-                "ArWen Ready · Real HRRR / NSSL2 / WoFS-RDA Online",
+                "Ready · HRRR / NSSL2 / Radar DA (LETKF)",
                 BG_CANVAS,
                 ACCENT_WARN_FFW,
             );
@@ -320,13 +266,6 @@ fn runtime_card(
                         ui.add(Label::new(RichText::new(&pip).monospace().small()).truncate())
                             .on_hover_text(pip);
                     });
-                } else if !setup {
-                    ui.label("WPS_GEOG path");
-                    ui.add(
-                        TextEdit::singleline(&mut cfg.geog_root)
-                            .hint_text("Existing folder")
-                            .desired_width(f32::INFINITY),
-                    );
                 }
             });
         }
@@ -378,20 +317,14 @@ fn mode_cards(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     use ArwenLaunchMode::*;
     section_header(ui, "LAUNCH MODE");
     for row in [
-        [
-            (Hrrr1kmLive, "⚡ Live HRRR 1 km + NSSL2"),
-            (ReanalysisHistorical, "🕰 Historical Reanalysis"),
-        ],
-        [
-            (WofsRdaRadarDa, "🛰 WoFS-RDA Radar DA"),
-            (WatchWrfoutDir, "📂 Watch wrfout Dir"),
-        ],
+        [Hrrr1kmLive, ReanalysisHistorical],
+        [RadarDaLetkf, WatchWrfoutDir],
     ] {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            for (mode, name) in row {
+            for mode in row {
                 if ui
-                    .add_sized([width, 32.0], choice(name, cfg.launch_mode == mode))
+                    .add_sized([width, 32.0], choice(mode.label(), cfg.launch_mode == mode))
                     .clicked()
                 {
                     select_mode(ui, cfg, mode);
@@ -408,7 +341,7 @@ fn mode_cards(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
 
 fn site_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
     ui.horizontal(|ui| {
-        ui.label(if cfg.launch_mode == ArwenLaunchMode::WofsRdaRadarDa {
+        ui.label(if cfg.launch_mode == ArwenLaunchMode::RadarDaLetkf {
             "Anchor site"
         } else {
             "Radar site"
@@ -454,7 +387,7 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
                 }
             }
             ReanalysisHistorical => historical_controls(ui, cfg),
-            WofsRdaRadarDa => rda_controls(ui, cfg),
+            RadarDaLetkf => rda_controls(ui, cfg),
             WatchWrfoutDir => {
                 ui.label(
                     "Stream wrfout_d0* files from an ArWen or WRF forecast into 2D, 3D and RHI.",
@@ -483,6 +416,12 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
                 ui.add(
                     TextEdit::singleline(&mut cfg.arwen_python_or_dir)
                         .hint_text("gpuwm or Python executable (optional)")
+                        .desired_width(210.0),
+                );
+                ui.label("WPS_GEOG path");
+                ui.add(
+                    TextEdit::singleline(&mut cfg.geog_root)
+                        .hint_text("Automatic")
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -512,13 +451,19 @@ const OUTBREAKS: [(&str, &str, &str, ArwenInitSource); 4] = [
     ("Moore", "2013-05-20 18:00Z", "KTLX", ArwenInitSource::Era5),
 ];
 
+const FORECAST_SOURCES: [ArwenInitSource; 3] = [
+    ArwenInitSource::Hrrr,
+    ArwenInitSource::Gfs,
+    ArwenInitSource::Era5,
+];
+
 fn historical_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     if cfg.reanalysis_cycle_utc == "latest" {
         cfg.reanalysis_cycle_utc.clear();
     }
     ui.horizontal(|ui| {
         ui.label("Init source");
-        for &source in ArwenInitSource::ALL {
+        for source in FORECAST_SOURCES {
             ui.selectable_value(
                 &mut cfg.init_source,
                 source,
@@ -610,11 +555,7 @@ fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     let live = cfg.reanalysis_cycle_utc == "latest";
     ui.horizontal(|ui| {
         ui.strong("GPU LETKF radar assimilation");
-        ui.monospace(if live {
-            "tools/da_nowcast_auto"
-        } else {
-            "tools/da_nowcast"
-        });
+        ui.separator();
         ui.label("Background");
         ui.selectable_value(&mut cfg.init_source, Hrrr, "HRRR");
         ui.selectable_value(&mut cfg.init_source, Gfs, "GFS");
@@ -628,7 +569,7 @@ fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
             cfg.reanalysis_cycle_utc.clear();
         }
         if cfg.reanalysis_cycle_utc != "latest" {
-            cycle_input(ui, "--window-end UTC", &mut cfg.reanalysis_cycle_utc);
+            cycle_input(ui, "Window end UTC", &mut cfg.reanalysis_cycle_utc);
         }
     });
     ui.horizontal(|ui| {
@@ -636,14 +577,19 @@ fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
         ui.add(Slider::new(&mut cfg.rda_members, 6..=36));
         ui.label("Free forecast legs");
         ui.add(Slider::new(&mut cfg.rda_free_legs, 1..=12));
-        ui.label(format!("× {} min", cfg.rda_leg_seconds as f32 / 60.0));
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut cfg.rda_multi_radar, "Multi-radar (--discover-sites)");
-        ui.checkbox(
-            &mut cfg.rda_dealias,
-            "Radial velocity dealiasing (--dealias)",
-        );
+        if cfg.reanalysis_cycle_utc != "latest" {
+            ui.checkbox(&mut cfg.rda_multi_radar, "Discover nearby radars");
+        } else {
+            ui.label("Leg duration");
+            ui.add(
+                DragValue::new(&mut cfg.rda_leg_seconds)
+                    .range(60..=3600)
+                    .suffix(" s"),
+            );
+        }
+        ui.checkbox(&mut cfg.rda_dealias, "Dealias radial velocity");
     });
 }
 
@@ -792,12 +738,12 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
 }
 
 fn export_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, files: usize) {
-    section_header(ui, "WRITE RADAR FILES AS WE GO");
+    section_header(ui, "RADAR EXPORT");
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.checkbox(
             &mut cfg.export_radar_files,
-            "Export simulated radar volumes to disk (.nc CfRadial + .vrio) as scans generate",
+            "Export radar volumes (.nc CfRadial + .vrio)",
         );
         ui.horizontal(|ui| {
             ui.label("Output directory");
@@ -833,7 +779,7 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     }
     let cycle = &cfg.reanalysis_cycle_utc;
     let historical = cfg.launch_mode == ReanalysisHistorical
-        || (cfg.launch_mode == WofsRdaRadarDa && cycle != "latest");
+        || (cfg.launch_mode == RadarDaLetkf && cycle != "latest");
     if historical
         && (cycle.len() != 17
             || chrono::NaiveDateTime::parse_from_str(cycle, "%Y-%m-%d %H:%MZ").is_err()
@@ -844,6 +790,9 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
         } else {
             "Enter a UTC window end as YYYY-MM-DD HH:MMZ."
         });
+    }
+    if health.probing {
+        return Some("Checking the ArWen runtime…");
     }
     if health.installing || (health.probed && !health.ready_for_real_runs()) {
         return Some("Finish runtime setup and probe ArWen before launching.");
@@ -865,13 +814,13 @@ fn action_row(
     };
     ui.horizontal(|ui| {
         let (label, color, command) = if status.running {
-            ("■ Stop Simulation", ACCENT_WARN_TOR, StopSim)
+            ("Stop Simulation", ACCENT_WARN_TOR, StopSim)
         } else {
             let label = match cfg.launch_mode {
-                ArwenLaunchMode::Hrrr1kmLive => "▶ Launch Live HRRR",
-                ArwenLaunchMode::ReanalysisHistorical => "▶ Launch Reanalysis",
-                ArwenLaunchMode::WofsRdaRadarDa => "▶ Launch WoFS-RDA",
-                ArwenLaunchMode::WatchWrfoutDir => "▶ Watch Directory",
+                ArwenLaunchMode::Hrrr1kmLive => "Launch Live HRRR",
+                ArwenLaunchMode::ReanalysisHistorical => "Launch Reanalysis",
+                ArwenLaunchMode::RadarDaLetkf => "Launch ArWen Radar DA",
+                ArwenLaunchMode::WatchWrfoutDir => "Watch Directory",
             };
             (label, ACCENT_WARN_FFW, StartSim)
         };
@@ -890,7 +839,7 @@ fn action_row(
         if ui
             .add_sized(
                 [width, ACTION_HEIGHT],
-                choice("📡 Switch Back to Live NEXRAD (467 Sites)", false).wrap(),
+                choice("Return to live radar", false).wrap(),
             )
             .clicked()
         {
@@ -903,8 +852,12 @@ fn action_row(
         stage => stage,
     };
     let telemetry = format!(
-        "Stage {stage} · Lead {:+.0} min · Frames {} · Cycles {} · Exported {}",
-        status.sim_lead_minutes, status.frames_generated, status.rda_cycle, status.files_exported
+        "{stage} · {:+.0} min · {} scans · Cycle {} · {} members · {} files",
+        status.sim_lead_minutes,
+        status.frames_generated,
+        status.rda_cycle,
+        status.rda_members_done,
+        status.files_exported
     );
     ui.horizontal(|ui| {
         ui.add(Label::new(RichText::new(&telemetry).monospace().color(ACCENT_CYAN)).truncate())
@@ -925,200 +878,6 @@ fn action_row(
         }
     });
     action
-}
-
-// The legacy host has no installer command or progress channel. Keep the
-// fallback isolated from v2 so a host using it never starts a second job.
-mod legacy {
-    use super::*;
-    use parking_lot::Mutex;
-    use std::env;
-    use std::io::{self, BufRead, BufReader};
-    use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::sync::Arc;
-    use std::{thread, time::Duration};
-
-    #[derive(Default)]
-    pub(super) struct State {
-        pub health: Option<ArwenBootstrapStatus>,
-        pub cancel: bool,
-    }
-    pub(super) type Job = Arc<Mutex<State>>;
-
-    pub(super) fn real_plan_available() -> bool {
-        // Mirror the legacy bridge's paths exactly. It does not read cfg.geog_root.
-        let path = |name: &str| {
-            env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        path("ARWEN_REAL_DATA").is_some()
-            && [
-                path("GPUWM_GEOG_ROOT"),
-                path("GPUWM_CASE_DATA_ROOT").map(|p| p.join("WPS_GEOG")),
-                path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(|p| p.join("Downloads").join("WPS_GEOG")),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|p| p.is_dir())
-    }
-
-    pub(super) fn start(
-        ctx: egui::Context,
-        job: Job,
-        cfg: &ArwenRunConfig,
-        mut health: ArwenBootstrapStatus,
-        action: ArwenStudioAction,
-    ) {
-        use ArwenStudioAction::*;
-        let cuda = cuda_package(&health);
-        let mut python = env::var_os("GPUWM_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    "python".into()
-                } else {
-                    "python3".into()
-                }
-            });
-        if cfg.launch_mode != ArwenLaunchMode::WatchWrfoutDir
-            && !cfg.arwen_python_or_dir.trim().is_empty()
-        {
-            python = PathBuf::from(cfg.arwen_python_or_dir.trim().trim_matches('"'));
-            if python
-                .file_stem()
-                .is_some_and(|s| s.eq_ignore_ascii_case("gpuwm"))
-            {
-                python.set_file_name(if cfg!(windows) {
-                    "python.exe"
-                } else {
-                    "python3"
-                });
-            }
-        }
-        let geog = cfg.geog_root.clone();
-        health.installing = true;
-        health.last_error = None;
-        health.install_log.clear();
-        health.install_progress = 0.0;
-        *job.lock() = State {
-            health: Some(health),
-            cancel: false,
-        };
-        thread::spawn(move || {
-            let run = |stage: &str, args: &[&str]| {
-                let mut cmd = Command::new(&python);
-                if !geog.trim().is_empty() {
-                    cmd.env("GPUWM_GEOG_ROOT", geog.trim());
-                }
-                cmd.args(args);
-                job.lock().health.as_mut().unwrap().install_stage = stage.into();
-                run_command(cmd, &job, &ctx)
-            };
-            let result = (|| -> io::Result<()> {
-                if action == InstallArwenGpuwm {
-                    run(
-                        "Installing gpuwm and CuPy",
-                        &["-m", "pip", "install", &format!("gpuwm[all-cu{cuda}]")],
-                    )?;
-                    run(
-                        "Checking CuPy and CUDA",
-                        &["-c", "import gpuwm, cupy; cupy.cuda.Device(0).use()"],
-                    )?;
-                    let mut state = job.lock();
-                    let h = state.health.as_mut().unwrap();
-                    h.python_ok = true;
-                    h.gpuwm_ok = true;
-                    h.cupy_ok = true;
-                    h.cuda_major = cuda;
-                    h.install_progress = 0.5;
-                }
-                if action == DownloadWpsGeog {
-                    run("Downloading WPS_GEOG", &["-m", "gpuwm.cli", "fetch-geog"])?;
-                    job.lock().health.as_mut().unwrap().geog_ok = true;
-                } else {
-                    run(
-                        "Setting up bridges and tables",
-                        &["-m", "gpuwm.cli", "setup"],
-                    )?;
-                    let mut state = job.lock();
-                    let h = state.health.as_mut().unwrap();
-                    h.bridges_ok = true;
-                    h.tables_ok = true;
-                }
-                Ok(())
-            })();
-            let mut state = job.lock();
-            let health = state.health.as_mut().unwrap();
-            health.installing = false;
-            if let Err(err) = result {
-                let detail = health
-                    .install_log
-                    .last()
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                health.last_error = Some(format!("{} · {err} {detail}", health.install_stage));
-            }
-            drop(state);
-            ctx.request_repaint();
-        });
-    }
-
-    fn run_command(mut cmd: Command, job: &Job, ctx: &egui::Context) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "Cancelled");
-        if job.lock().cancel {
-            return Err(cancelled());
-        }
-        let mut child = cmd
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let read = |stream: Box<dyn io::Read + Send>| {
-            let job = job.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    let mut state = job.lock();
-                    let log = &mut state.health.as_mut().unwrap().install_log;
-                    if log.len() >= 4 {
-                        log.remove(0);
-                    }
-                    log.push(line);
-                }
-            })
-        };
-        let stdout = read(Box::new(child.stdout.take().unwrap()));
-        let stderr = read(Box::new(child.stderr.take().unwrap()));
-        ctx.request_repaint();
-        let status = loop {
-            if job.lock().cancel {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(cancelled());
-            }
-            match child.try_wait() {
-                Ok(Some(exit)) if exit.success() => break Ok(()),
-                Ok(Some(exit)) => break Err(io::Error::other(exit.to_string())),
-                Ok(None) => thread::sleep(Duration::from_millis(100)),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(error);
-                }
-            }
-        };
-        let _ = stdout.join();
-        let _ = stderr.join();
-        status
-    }
 }
 
 #[cfg(test)]
@@ -1222,7 +981,7 @@ mod tests {
     use ArwenStudioAction::*;
 
     #[test]
-    fn compact_legacy_host_keeps_transport_visible_and_dispatches_watch() {
+    fn compact_host_keeps_transport_visible_and_dispatches_watch() {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
         let mut open = true;
@@ -1243,19 +1002,19 @@ mod tests {
             };
             let mut action = None;
             let output = ctx.run_ui(input, |ui| {
-                action = draw_arwen_studio_modal(ui.ctx(), &mut open, &mut cfg, &status, 8.0);
+                action = draw_arwen_studio_modal_v2(ui.ctx(), &mut open, &mut cfg, &status, 8.0);
             });
             (output, action)
         };
         frame(vec![], false);
         for (label, running, action) in [
-            ("Probe ArWen", false, ArwenModalAction::ProbeExternalArwen),
-            ("▶ Watch Directory", false, ArwenModalAction::StartSim),
-            ("■ Stop Simulation", true, ArwenModalAction::StopSim),
+            ("Probe ArWen", false, ArwenStudioAction::ProbeExternalArwen),
+            ("Watch Directory", false, ArwenStudioAction::StartSim),
+            ("Stop Simulation", true, ArwenStudioAction::StopSim),
             (
-                "📡 Switch Back to Live NEXRAD (467 Sites)",
+                "Return to live radar",
                 true,
-                ArwenModalAction::SwitchToLiveRadar,
+                ArwenStudioAction::SwitchToLiveRadar,
             ),
         ] {
             let (out, _) = frame(vec![], running);
@@ -1305,19 +1064,16 @@ mod tests {
         }
         app.click("500 m");
         assert_eq!(app.cfg.dx_m, 500);
-        assert_eq!(app.click("▶ Launch Live HRRR"), Some(StartSim));
+        assert_eq!(app.click("Launch Live HRRR"), Some(StartSim));
         app.status.running = true;
         app.status.stage = "Cycling".into();
         app.status.rda_cycle = 3;
         assert!(
             app.text()
-                .contains("Stage Cycling · Lead +0 min · Frames 0 · Cycles 3 · Exported 0")
+                .contains("Cycling · +0 min · 0 scans · Cycle 3 · 0 members · 0 files")
         );
-        assert_eq!(app.click("■ Stop Simulation"), Some(StopSim));
-        assert_eq!(
-            app.click("📡 Switch Back to Live NEXRAD (467 Sites)"),
-            Some(SwitchToLiveRadar)
-        );
+        assert_eq!(app.click("Stop Simulation"), Some(StopSim));
+        assert_eq!(app.click("Return to live radar"), Some(SwitchToLiveRadar));
         app.frame(vec![Event::Key {
             key: Key::Escape,
             physical_key: None,
@@ -1332,22 +1088,22 @@ mod tests {
     fn archived_cycles_and_radar_da_keep_distinct_inputs() {
         use ArwenLaunchMode::*;
         let mut app = Studio::new();
-        app.click("🕰 Historical Reanalysis");
+        app.click("Historical Reanalysis");
         assert_eq!(app.cfg.launch_mode, ReanalysisHistorical);
-        assert_eq!(app.click("▶ Launch Reanalysis"), None);
+        assert_eq!(app.click("Launch Reanalysis"), None);
         for (name, cycle, site, source) in OUTBREAKS {
             app.click(name);
             assert_eq!(app.cfg.init_source, source);
             assert_eq!(app.cfg.site_id, site);
             assert_eq!(app.cfg.reanalysis_cycle_utc, cycle);
-            assert_eq!(app.click("▶ Launch Reanalysis"), Some(StartSim));
+            assert_eq!(app.click("Launch Reanalysis"), Some(StartSim));
         }
-        for &source in ArwenInitSource::ALL {
+        for source in FORECAST_SOURCES {
             app.click(&source.as_cli_str().to_ascii_uppercase());
             assert_eq!(app.cfg.init_source, source);
         }
-        app.click("🛰 WoFS-RDA Radar DA");
-        assert_eq!(app.cfg.launch_mode, WofsRdaRadarDa);
+        app.click("ArWen Radar DA (LETKF)");
+        assert_eq!(app.cfg.launch_mode, RadarDaLetkf);
         assert_eq!(app.cfg.init_source, ArwenInitSource::Hrrr);
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
         assert_eq!(
@@ -1359,21 +1115,21 @@ mod tests {
             (10, 6, 900)
         );
         app.click("GFS");
-        app.click("Multi-radar (--discover-sites)");
-        app.click("Radial velocity dealiasing (--dealias)");
-        assert!(!app.cfg.rda_multi_radar && !app.cfg.rda_dealias);
+        app.click("Dealias radial velocity");
         app.click("Historical");
-        assert_eq!(app.click("▶ Launch WoFS-RDA"), None);
+        app.click("Discover nearby radars");
+        assert!(!app.cfg.rda_multi_radar && !app.cfg.rda_dealias);
+        assert_eq!(app.click("Launch ArWen Radar DA"), None);
         app.cfg.reanalysis_cycle_utc = "2024-05-21 18:15Z".into();
-        assert_eq!(app.click("▶ Launch WoFS-RDA"), Some(StartSim));
-        app.click("🕰 Historical Reanalysis");
+        assert_eq!(app.click("Launch ArWen Radar DA"), Some(StartSim));
+        app.click("Historical Reanalysis");
         assert_eq!(app.cfg.reanalysis_cycle_utc, "2013-05-20 18:00Z");
-        assert_eq!(app.cfg.init_source, ArwenInitSource::Rrfs);
-        app.click("🛰 WoFS-RDA Radar DA");
+        assert_eq!(app.cfg.init_source, ArwenInitSource::Era5);
+        app.click("ArWen Radar DA (LETKF)");
         assert_eq!(app.cfg.init_source, ArwenInitSource::Gfs);
         app.click("Live Continuous");
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
-        assert_eq!(app.click("▶ Launch WoFS-RDA"), Some(StartSim));
+        assert_eq!(app.click("Launch ArWen Radar DA"), Some(StartSim));
     }
 
     #[test]
@@ -1381,23 +1137,28 @@ mod tests {
         let mut app = Studio::new();
         app.cfg.arwen_python_or_dir = "gpuwm".into();
         app.status.bootstrap.probed = true;
-        app.click("📂 Watch wrfout Dir");
+        app.click("Watch wrfout Dir");
         assert_eq!(app.cfg.launch_mode, ArwenLaunchMode::WatchWrfoutDir);
         assert_eq!(app.cfg.backend, ArwenSimBackend::WatchWrfinOutDir);
         assert!(app.cfg.arwen_python_or_dir.is_empty());
-        assert_eq!(app.click("▶ Watch Directory"), None);
+        assert_eq!(app.click("Watch Directory"), None);
         app.cfg.arwen_python_or_dir = "forecasts".into();
-        assert_eq!(app.click("▶ Watch Directory"), Some(StartSim));
-        app.click("⚡ Live HRRR 1 km + NSSL2");
+        assert_eq!(app.click("Watch Directory"), Some(StartSim));
+        app.click("Live HRRR 1 km + NSSL2");
         assert_eq!(app.cfg.arwen_python_or_dir, "gpuwm");
         assert_eq!(app.cfg.backend, ArwenSimBackend::ExternalArwenGpuwm);
-        app.click("📂 Watch wrfout Dir");
+        app.click("Watch wrfout Dir");
         assert_eq!(app.cfg.arwen_python_or_dir, "forecasts");
     }
 
     #[test]
     fn installer_follows_health_and_shows_only_the_latest_four_lines() {
         let mut app = Studio::new();
+        app.status.bootstrap.probing = true;
+        assert!(app.text().contains("Checking Python"));
+        assert!(!app.text().contains("Install ArWen"));
+        assert_eq!(app.click("Launch Live HRRR"), None);
+        app.status.bootstrap.probing = false;
         assert_eq!(app.click("Probe ArWen"), Some(ProbeExternalArwen));
         for cuda in [13, 12] {
             app.status.bootstrap.cuda_major = cuda;
@@ -1442,7 +1203,7 @@ mod tests {
         app.status.bootstrap.geog_ok = true;
         assert!(
             app.text()
-                .contains("ArWen Ready · Real HRRR / NSSL2 / WoFS-RDA Online")
+                .contains("Ready · HRRR / NSSL2 / Radar DA (LETKF)")
         );
     }
 
@@ -1466,9 +1227,7 @@ mod tests {
                 Some(CopyTilesToml(format!("[tiles]\nmode = \"{mode}\"\n")))
             );
         }
-        app.click(
-            "Export simulated radar volumes to disk (.nc CfRadial + .vrio) as scans generate",
-        );
+        app.click("Export radar volumes (.nc CfRadial + .vrio)");
         assert!(app.cfg.export_radar_files);
     }
 }

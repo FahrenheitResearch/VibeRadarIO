@@ -1,5 +1,5 @@
-//! Supervised WoFS-RDA cycling and archived nowcasts.
-//! Poll the case directory with `parse_wofs_status_dir` and `scan_wofs_wrfouts`.
+//! Supervised ArWen Radar DA cycling and archived nowcasts.
+//! Poll the case directory with `parse_radar_da_status_dir` and `scan_radar_da_wrfouts`.
 
 use crate::bridge::{ArwenEnvironment, ArwenSupervisedRun, spawn_arwen_run};
 use rs_core::{ArwenInitSource, ArwenRunConfig};
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WofsRdaProgress {
+pub struct RadarDaProgress {
     pub stage: String,
     pub cycle: u32,
     pub members: u32,
@@ -27,7 +27,7 @@ const REPLAY: &str = "tools.da_nowcast";
 
 /// Arguments following the Python executable. Only HRRR and GFS are
 /// supported by the nowcast tools. HRRR is their default background.
-pub fn build_wofs_rda_args(cfg: &ArwenRunConfig, out_dir: &Path, live_daemon: bool) -> Vec<String> {
+pub fn build_radar_da_args(cfg: &ArwenRunConfig, out_dir: &Path, live_daemon: bool) -> Vec<String> {
     let (module, mode) = if live_daemon {
         (LIVE, "loop")
     } else {
@@ -100,7 +100,7 @@ fn notice_text(notice: &Value) -> Option<String> {
     }
 }
 
-fn read_progress(path: &Path) -> Option<WofsRdaProgress> {
+fn read_progress(path: &Path) -> Option<RadarDaProgress> {
     let mut data = Vec::new();
     fs::File::open(path)
         .ok()?
@@ -167,7 +167,7 @@ fn read_progress(path: &Path) -> Option<WofsRdaProgress> {
         .or_else(|| count(&last["free_legs"]))
         .or_else(|| count(&plan["free_legs"]))
         .unwrap_or_default();
-    Some(WofsRdaProgress {
+    Some(RadarDaProgress {
         stage: stage.into(),
         cycle,
         members,
@@ -180,7 +180,7 @@ fn read_progress(path: &Path) -> Option<WofsRdaProgress> {
 
 /// Prefer the authoritative daemon snapshot. A missing or half-written file
 /// never prevents trying the next source, or reading it again on the next poll.
-pub fn parse_wofs_status_dir(out_dir: &Path) -> Option<WofsRdaProgress> {
+pub fn parse_radar_da_status_dir(out_dir: &Path) -> Option<RadarDaProgress> {
     for name in [
         "auto-status.json",
         "status.json",
@@ -212,7 +212,7 @@ pub fn parse_wofs_status_dir(out_dir: &Path) -> Option<WofsRdaProgress> {
 
 /// Discover regular WRF history files up to six directories below the case.
 /// Do not follow directory symlinks or mark temporary/empty outputs as seen.
-pub fn scan_wofs_wrfouts(out_dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+pub fn scan_radar_da_wrfouts(out_dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![(out_dir.to_owned(), 0)];
     while let Some((dir, depth)) = pending.pop() {
@@ -267,7 +267,7 @@ fn python_executable(env: &ArwenEnvironment) -> Option<PathBuf> {
 // and starts exactly the requested Python module under the same supervisor.
 #[cfg(windows)]
 fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<PathBuf> {
-    let launcher = dir.join("wofs.cmd");
+    let launcher = dir.join("radar-da.cmd");
     let mut script = String::from(
         "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset PYTHONDONTWRITEBYTECODE=1\r\nchcp 65001 >nul\r\n",
     );
@@ -294,7 +294,7 @@ fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<Path
 #[cfg(unix)]
 fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let launcher = dir.join("wofs.sh");
+    let launcher = dir.join("radar-da.sh");
     let mut script = String::from("#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1\nexec");
     let python = python.to_string_lossy();
     for word in std::iter::once(python.as_ref()).chain(args.iter().map(String::as_str)) {
@@ -310,7 +310,7 @@ fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<Path
 
 /// Start the foreground loop for an empty or latest cycle, or a single
 /// historical run. The bridge owns the child, process tree and log handles.
-pub fn spawn_wofs_rda_run(
+pub fn spawn_radar_da_run(
     env: &ArwenEnvironment,
     cfg: &ArwenRunConfig,
     out_dir: &Path,
@@ -318,7 +318,8 @@ pub fn spawn_wofs_rda_run(
     if !env.available {
         return Err(format!("ArWen unavailable. {}", env.summary));
     }
-    let mut python = python_executable(env).ok_or("WoFS-RDA requires a Python interpreter")?;
+    let mut python =
+        python_executable(env).ok_or("ArWen Radar DA requires a Python interpreter")?;
     if python.components().count() > 1 {
         if !python.is_file() {
             return Err(format!("Missing Python interpreter {}", python.display()));
@@ -343,7 +344,7 @@ pub fn spawn_wofs_rda_run(
         {
             let path = root.join(file);
             if !path.is_file() {
-                return Err(format!("Missing WoFS-RDA tool {}", path.display()));
+                return Err(format!("Missing ArWen Radar DA tool {}", path.display()));
             }
         }
     } else {
@@ -366,19 +367,19 @@ pub fn spawn_wofs_rda_run(
     }
 
     let out = std::path::absolute(out_dir)
-        .map_err(|e| format!("Resolving WoFS-RDA output failed: {e}"))?;
+        .map_err(|e| format!("Resolving ArWen Radar DA output failed: {e}"))?;
     let mut cfg = cfg.clone();
     if live && !cfg.geog_root.trim().is_empty() {
         let geog = std::path::absolute(cfg.geog_root.trim())
             .map_err(|e| format!("Resolving WPS geography directory failed: {e}"))?;
         cfg.geog_root = geog.to_string_lossy().into_owned();
     }
-    let args = build_wofs_rda_args(&cfg, &out, live);
+    let args = build_radar_da_args(&cfg, &out, live);
     // Isolate the bridge's generated plan and logs from existing case files.
-    let dir = out.join(".wofs-rda");
+    let dir = out.join(".radar-da");
     fs::create_dir_all(&dir).map_err(|e| format!("Creating {} failed: {e}", dir.display()))?;
     let launcher = write_launcher(&dir, &python, &args)
-        .map_err(|e| format!("Writing WoFS-RDA launcher failed: {e}"))?;
+        .map_err(|e| format!("Writing ArWen Radar DA launcher failed: {e}"))?;
     let launch_env = ArwenEnvironment {
         available: true,
         python_exe: Some(launcher),
@@ -404,7 +405,7 @@ mod tests {
 
     impl Case {
         fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!("rs-wofs-{}-{name}", std::process::id()));
+            let path = env::temp_dir().join(format!("rs-radar-da-{}-{name}", std::process::id()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -425,7 +426,7 @@ mod tests {
 
     fn config() -> ArwenRunConfig {
         ArwenRunConfig {
-            launch_mode: ArwenLaunchMode::WofsRdaRadarDa,
+            launch_mode: ArwenLaunchMode::RadarDaLetkf,
             site_id: " koun ".into(),
             dx_m: 750,
             rda_members: 12,
@@ -441,7 +442,7 @@ mod tests {
         let mut cfg = config();
         let out = Path::new("case dir");
         assert_eq!(
-            build_wofs_rda_args(&cfg, out, true),
+            build_radar_da_args(&cfg, out, true),
             [
                 "-m",
                 "tools.da_nowcast_auto",
@@ -472,7 +473,7 @@ mod tests {
         cfg.geog_root = " ".into();
         cfg.rda_dealias = false;
         cfg.init_source = ArwenInitSource::Era5;
-        let args = build_wofs_rda_args(&cfg, out, true);
+        let args = build_radar_da_args(&cfg, out, true);
         assert_eq!(args[8], "hrrr");
         assert_eq!(args.last().unwrap(), "cuda");
     }
@@ -487,7 +488,7 @@ mod tests {
         };
         let out = Path::new("archive");
         assert_eq!(
-            build_wofs_rda_args(&cfg, out, false),
+            build_radar_da_args(&cfg, out, false),
             [
                 "-m",
                 "tools.da_nowcast",
@@ -515,7 +516,7 @@ mod tests {
         );
         cfg.rda_multi_radar = false;
         cfg.rda_dealias = false;
-        let args = build_wofs_rda_args(&cfg, out, false);
+        let args = build_radar_da_args(&cfg, out, false);
         assert!(
             !args
                 .iter()
@@ -551,7 +552,7 @@ mod tests {
             ..config()
         };
         for live in [true, false] {
-            let args = build_wofs_rda_args(&cfg, Path::new("case dir"), live);
+            let args = build_radar_da_args(&cfg, Path::new("case dir"), live);
             let result = Command::new(&python).current_dir(&root)
                 .args(["-B", "-c", "import importlib, sys; importlib.import_module(sys.argv[1]).build_parser().parse_args(sys.argv[2:])"])
                 .args(&args[1..]).output().unwrap();
@@ -570,7 +571,7 @@ mod tests {
             "auto-status.json",
             r#"{"state":"starting","members":10,"free_legs":6,"last_cycle":null}"#,
         );
-        let progress = parse_wofs_status_dir(&case.0).unwrap();
+        let progress = parse_radar_da_status_dir(&case.0).unwrap();
         assert_eq!((progress.members_done, progress.free_leg), (0, 0));
         case.write(
             "auto-status.json",
@@ -580,10 +581,10 @@ mod tests {
             "verdict":"KOUN: catching up"
         }"#,
         );
-        let progress = parse_wofs_status_dir(&case.0).unwrap();
+        let progress = parse_radar_da_status_dir(&case.0).unwrap();
         assert_eq!(
             progress,
-            WofsRdaProgress {
+            RadarDaProgress {
                 stage: "catching-up".into(),
                 cycle: 19,
                 members: 10,
@@ -600,25 +601,25 @@ mod tests {
         let case = Case::new("json");
         case.write("auto-status.json", r#"{"state":"wait"#);
         case.write("status.json", "null");
-        assert_eq!(parse_wofs_status_dir(&case.0), None);
+        assert_eq!(parse_radar_da_status_dir(&case.0), None);
         case.write(
             "epochs/epoch0002/view/auto-notice.json",
             r#"{"level":"warn","headline":"Radar late","detail":"waiting"}"#,
         );
         assert_eq!(
-            parse_wofs_status_dir(&case.0).unwrap().message,
+            parse_radar_da_status_dir(&case.0).unwrap().message,
             "Radar late: waiting"
         );
         case.write(
             "auto-notice.json",
             r#"{"level":"info","headline":"Restarted"}"#,
         );
-        assert_eq!(parse_wofs_status_dir(&case.0).unwrap().stage, "info");
+        assert_eq!(parse_radar_da_status_dir(&case.0).unwrap().stage, "info");
         case.write(
             "receipt.json",
             r#"{"partial":true,"plan":{"cycles":6,"free_legs":4}}"#,
         );
-        let p = parse_wofs_status_dir(&case.0).unwrap();
+        let p = parse_radar_da_status_dir(&case.0).unwrap();
         assert_eq!((p.stage.as_str(), p.cycle, p.free_leg), ("partial", 0, 0));
         case.write(
             "nowcast-receipt.json",
@@ -627,12 +628,12 @@ mod tests {
             "verification":{"state":"complete","verdict":"4 frames graded"}
         }"#,
         );
-        let p = parse_wofs_status_dir(&case.0).unwrap();
+        let p = parse_radar_da_status_dir(&case.0).unwrap();
         assert_eq!((p.cycle, p.members_done, p.free_leg), (6, 12, 4));
         assert_eq!(p.last_obs_utc.as_deref(), Some(END));
         assert_eq!(p.message, "4 frames graded");
         case.write("status.json", r#"{"stage":"solve","cycle":3,"members":12,"members_done":7,"free_leg":1,"message":"working"}"#);
-        let p = parse_wofs_status_dir(&case.0).unwrap();
+        let p = parse_radar_da_status_dir(&case.0).unwrap();
         assert_eq!(
             (p.stage.as_str(), p.cycle, p.members_done, p.free_leg),
             ("solve", 3, 7, 1)
@@ -665,24 +666,24 @@ mod tests {
         case.write("wrfout_d01_pending", "");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&case.0, case.0.join("loop")).unwrap();
-        assert_eq!(scan_wofs_wrfouts(&case.0, &mut seen), expected);
-        assert!(scan_wofs_wrfouts(&case.0, &mut seen).is_empty());
+        assert_eq!(scan_radar_da_wrfouts(&case.0, &mut seen), expected);
+        assert!(scan_radar_da_wrfouts(&case.0, &mut seen).is_empty());
         let new = case.write("wrfout_d01_pending", "ready");
-        assert_eq!(scan_wofs_wrfouts(&case.0, &mut seen), [new]);
+        assert_eq!(scan_radar_da_wrfouts(&case.0, &mut seen), [new]);
     }
 
     #[test]
     fn refuses_missing_environment_or_tools() {
         let case = Case::new("missing");
         let mut env = ArwenEnvironment::default();
-        assert!(spawn_wofs_rda_run(&env, &config(), &case.0).is_err());
+        assert!(spawn_radar_da_run(&env, &config(), &case.0).is_err());
         env.available = true;
         env.arwen_repo = Some(case.0.clone());
         env.python_exe = Some("python".into());
         case.write("tools/da_nowcast.py", "");
-        let err = spawn_wofs_rda_run(&env, &config(), &case.0).err().unwrap();
+        let err = spawn_radar_da_run(&env, &config(), &case.0).err().unwrap();
         assert!(err.contains("da_nowcast_auto.py"));
-        assert!(!case.0.join(".wofs-rda").exists());
+        assert!(!case.0.join(".radar-da").exists());
     }
 
     #[test]
@@ -715,7 +716,7 @@ print('stderr captured', file=sys.stderr)
                     .into_owned(),
                 ..config()
             };
-            let mut run = spawn_wofs_rda_run(&env, &cfg, &out).unwrap();
+            let mut run = spawn_radar_da_run(&env, &cfg, &out).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
                 if let Some(status) = run.try_wait().unwrap() {
@@ -731,7 +732,7 @@ print('stderr captured', file=sys.stderr)
             );
             let stdout = fs::read_to_string(&run.stdout_log).unwrap();
             let actual: Value = serde_json::from_str(&stdout).unwrap();
-            let args = build_wofs_rda_args(&cfg, &out, *cycle != END);
+            let args = build_radar_da_args(&cfg, &out, *cycle != END);
             assert_eq!(
                 actual,
                 serde_json::json!([args[1], args[2..], case.0, "rust", "1"])

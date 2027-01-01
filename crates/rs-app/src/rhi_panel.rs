@@ -45,7 +45,7 @@ pub fn draw_rhi_dock(
                 ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
                 ui.spacing_mut().button_padding = vec2(6.0, 3.0);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                pill_badge(ui, "✂ VERTICAL CROSS-SECTION (RHI)", BG_ACTIVE, ACCENT_CYAN);
+                pill_badge(ui, "RHI · CROSS-SECTION", BG_ACTIVE, ACCENT_CYAN);
                 if let Some((km, bearing)) = baseline {
                     ui.label(
                         RichText::new(format!(
@@ -69,7 +69,7 @@ pub fn draw_rhi_dock(
                         .color(if selected { ACCENT_CYAN } else { TEXT_PRIMARY });
                     let pill = egui::Button::new(label)
                         .selected(selected)
-                        .corner_radius(11);
+                        .corner_radius(4);
                     if ui.add(pill).on_hover_text(product.display_name()).clicked() {
                         params.product = product;
                     }
@@ -91,13 +91,13 @@ pub fn draw_rhi_dock(
                             && ui
                                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::X)));
                     let (backend, color) = if using_cuda {
-                        ("CUDA PTX", ACCENT_CUDA)
+                        ("CUDA", ACCENT_CUDA)
                     } else {
-                        ("CPU Rayon", TEXT_MUTED)
+                        ("CPU", TEXT_MUTED)
                     };
-                    let timing = format!("{:.2} ms {backend}", render_us / 1000.0);
+                    let timing = format!("{backend} · {:.2} ms", render_us / 1000.0);
                     pill_badge(ui, &timing, BG_SURFACE, color);
-                    action.close_requested = ui.button("✕ Close").clicked();
+                    action.close_requested = ui.button("Close").clicked();
                 });
             });
             action.params_changed = *params != before;
@@ -338,7 +338,7 @@ mod tests {
             action.desired_size,
             (plot.width().round() as u32, plot.height().round() as u32)
         );
-        assert!(has_text(&hovered, "0.21 ms CUDA PTX"));
+        assert!(has_text(&hovered, "CUDA · 0.21 ms"));
         assert!(has_text(&hovered, "Distance  55.60 km"));
         assert!(has_text(&hovered, "Altitude  7.50 km / 24606 ft AGL"));
     }

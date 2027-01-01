@@ -379,7 +379,9 @@ fn parse_doctor(text: &str, status: &mut ArwenBootstrapStatus) -> bool {
 }
 
 fn doctor_output(runtime: &ArwenEnvironment, geog: &str) -> Result<(ExitStatus, String), String> {
-    let deadline = Instant::now() + Duration::from_secs(6);
+    // A cold CuPy import plus the solver and package checks can take over
+    // six seconds on Windows, especially while initial volumes decode.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let run = |mut cmd: Command| {
         cmd.env("OPENBLAS_NUM_THREADS", "1")
             .env("OMP_NUM_THREADS", "1")
@@ -513,6 +515,15 @@ fn check_destination(path: &Path, runtime: &ArwenEnvironment) -> Result<(), Stri
         ));
     }
     Ok(())
+}
+
+/// Keep the selected interpreter even when it does not have gpuwm installed yet.
+pub fn install_environment(hint: &str) -> ArwenEnvironment {
+    let mut runtime = detect_arwen_environment(hint);
+    if !runtime.available {
+        runtime.python_exe = python_for(&runtime, hint);
+    }
+    runtime
 }
 
 fn install_commands(

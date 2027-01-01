@@ -18,7 +18,7 @@ use crate::theme::{
     TEXT_PRIMARY, card_frame, pill_badge, section_header,
 };
 
-const MAX_FRAME_PRESETS: &[usize] = &[20, 60, 200, 500, 1000, 2000];
+const MAX_FRAME_PRESETS: &[usize] = &[20, 60, 120, 240];
 
 /// Render the centered floating global radar site search modal (`Ctrl+K` to open, `Esc` to close).
 /// Searches all 467 WSR-88D, TDWR, Research, and International sites with network filter tabs.
@@ -90,7 +90,7 @@ pub fn draw_site_picker_modal(
             // Header
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("📡 Select Radar Site")
+                    RichText::new("Select Radar Site")
                         .font(FontId::new(15.0, FontFamily::Proportional))
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -376,7 +376,7 @@ pub fn draw_archive_modal(
             // Header
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("⧗ AWS NEXRAD Level II Historical Archive")
+                    RichText::new("AWS NEXRAD Level II Historical Archive")
                         .font(FontId::new(15.0, FontFamily::Proportional))
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -490,7 +490,7 @@ pub fn draw_archive_modal(
                                                     if ui
                                                         .add(
                                                             egui::Button::new(
-                                                                RichText::new("⚡ Load Case")
+                                                                RichText::new("Load Case")
                                                                     .font(FontId::new(
                                                                         10.5,
                                                                         FontFamily::Proportional,
@@ -597,7 +597,7 @@ pub fn draw_archive_modal(
                     );
                 });
 
-                // Row 2: Max Frames presets (20 / 60 / 200 / 500 / 1000 / 2000)
+                // Row 2: Max Frames presets (20 / 60 / 120 / 240)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(
@@ -663,7 +663,7 @@ pub fn draw_archive_modal(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let valid = validation.is_ok();
                         let dl_btn = egui::Button::new(
-                            RichText::new("⬇ Download in Parallel (32 Streams)")
+                            RichText::new("Load archive")
                                 .font(FontId::new(12.0, FontFamily::Proportional))
                                 .strong()
                                 .color(if valid { ACCENT_CYAN } else { TEXT_MUTED }),
@@ -937,7 +937,7 @@ fn modal_window_frame() -> Frame {
 
 fn close_icon_button() -> egui::Button<'static> {
     egui::Button::new(
-        RichText::new("✕")
+        RichText::new("×")
             .font(FontId::new(12.0, FontFamily::Proportional))
             .strong()
             .color(TEXT_MUTED),

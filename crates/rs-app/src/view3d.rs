@@ -124,13 +124,13 @@ fn overlay(ui: &mut Ui, id: &str, rect: Rect, layout: Layout) -> Ui {
 fn hud_frame() -> Frame {
     card_frame()
         .fill(BG_PANEL.gamma_multiply_u8(232))
-        .corner_radius(10)
+        .corner_radius(4)
         .inner_margin(Margin::symmetric(6, 4))
 }
 
 fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
     let color = if active { ACCENT_CYAN } else { TEXT_PRIMARY };
-    let mut button = Button::new(RichText::new(label).size(11.5).color(color)).corner_radius(10);
+    let mut button = Button::new(RichText::new(label).size(11.5).color(color)).corner_radius(4);
     if active {
         button = button.fill(BG_ACTIVE).stroke(Stroke::new(1.0, ACCENT_CYAN));
     }
@@ -180,17 +180,17 @@ fn header(
             ui.add(egui::Label::new(RichText::new(frame_label).monospace().size(11.0)).truncate());
         });
         let (backend, color) = if using_cuda {
-            ("CUDA PTX", ACCENT_CUDA)
+            ("CUDA", ACCENT_CUDA)
         } else {
-            ("CPU Rayon", TEXT_MUTED)
+            ("CPU", TEXT_MUTED)
         };
-        let timing = format!("{:.1} ms {backend}", render_us / 1000.0);
+        let timing = format!("{backend} · {:.2} ms", render_us / 1000.0);
         pill_badge(ui, &timing, BG_SURFACE, color);
     };
     hud_frame().show(&mut info, |ui| {
         let inline = ui.available_width() >= 480.0;
         ui.horizontal(|ui| {
-            pill_badge(ui, "3D VOLUMETRIC", BG_ACTIVE, ACCENT_CYAN);
+            pill_badge(ui, "3D VOLUME", BG_ACTIVE, ACCENT_CYAN);
             product_pills(ui, params);
             if inline {
                 metadata(ui);
@@ -241,7 +241,7 @@ fn controls(ui: &mut Ui, bounds: Rect, params: &mut Volume3DParams) -> Rect {
     let id = ui.id().with("controls_open");
     let mut open = ui.data(|data| data.get_temp::<bool>(id).unwrap_or_default());
     let mut toggle = overlay(ui, "toggle", bounds, Layout::bottom_up(Align::Max));
-    if pill(&mut toggle, "⚙ 3D Controls", open).clicked() {
+    if pill(&mut toggle, "3D Controls", open).clicked() {
         open = !open;
         ui.data_mut(|data| data.insert_temp(id, open));
     }

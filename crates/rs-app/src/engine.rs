@@ -11,10 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rs_arwen::{ArwenInstallTask, WrfFullState3D};
 use rs_core::{
-    ArwenRunConfig, ArwenSimBackend, ArwenStatus, BackendTelemetry, Camera3D, CompactFrame,
-    CrossSectionLine, CrossSectionParams, DetectionMarker, FrameRing, Product, RenderMode,
-    RenderParams, RotationTrackPoint, ViewportBounds, Volume3DParams,
+    ArwenBootstrapStatus, ArwenLaunchMode, ArwenRunConfig, ArwenStatus, BackendTelemetry, Camera3D,
+    CompactFrame, CrossSectionLine, CrossSectionParams, DetectionMarker, FrameRing, MercatorCamera,
+    MesoField, MesoGrid2D, Product, RenderMode, RenderParams, RotationTrackPoint, ViewportBounds,
+    Volume3DParams,
 };
 use rs_cuda::CudaEngine;
 use rs_ingest::{IngestError, SiteNetwork};
@@ -65,7 +67,7 @@ pub struct PaneTextureSlot {
 }
 
 /// Asynchronous events sent from background ingest / VRAM preload workers back to the UI thread.
-pub enum EngineEvent {
+enum EngineEvent {
     ReplaceFrames {
         frames: Vec<Arc<CompactFrame>>,
         status: String,
@@ -83,13 +85,16 @@ pub enum EngineEvent {
         status: String,
     },
     Error(String),
-    ArwenEnvironment(rs_arwen::ArwenEnvironment),
     ArwenScan {
+        frame: Arc<CompactFrame>,
+        analysis: Option<Analysis>,
         lead: f32,
-        exported: usize,
     },
+    ArwenExported(usize),
+    ArwenStage(String),
+    RadarDaProgress(rs_arwen::RadarDaProgress),
     ArwenMessage(String),
-    ArwenStopped(String),
+    ArwenStopped(Result<(), String>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,7 +108,9 @@ struct TrackKey {
 // These jobs are independent of feed changes and have their own event channel.
 enum BackgroundResult {
     Tracks(TrackKey, Vec<RotationTrackPoint>),
-    Probe(String, rs_arwen::ArwenEnvironment),
+    Probe(u64, Box<ArwenBootstrapStatus>),
+    InstallProgress(String, f32),
+    Installed(Result<String, String>),
     Export(Result<PathBuf, String>),
 }
 
@@ -121,6 +128,20 @@ fn update_texture(
     } else {
         *texture = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
     }
+}
+
+type Analysis = (Arc<MesoGrid2D>, Arc<WrfFullState3D>);
+
+#[derive(Clone, Copy, PartialEq)]
+struct MesoCacheKey {
+    grid_id: u64,
+    camera: MercatorCamera,
+    size: (u32, u32),
+    backend: RenderMode,
+    fill: Option<MesoField>,
+    opacity: f32,
+    contour: Option<MesoField>,
+    barbs: bool,
 }
 
 struct AtomicFlagGuard(Arc<AtomicBool>);
@@ -147,7 +168,16 @@ pub struct RadarEngine {
     pub arwen_status: ArwenStatus,
     arwen_cancel: Option<Arc<AtomicBool>>,
     arwen_worker: Option<thread::JoinHandle<()>>,
-    arwen_env: Option<rs_arwen::ArwenEnvironment>,
+    bootstrap_cancel: Option<Arc<AtomicBool>>,
+    bootstrap_worker: Option<thread::JoinHandle<()>>,
+    probe_generation: u64,
+    pub current_meso_grid: Option<Arc<MesoGrid2D>>,
+    current_wrf_state: Option<Arc<WrfFullState3D>>,
+    meso_texture: Option<egui::TextureHandle>,
+    meso_cache_key: Option<MesoCacheKey>,
+    pub meso_contours: Vec<(f32, Vec<(f64, f64)>)>,
+    pub meso_barbs: Vec<(f64, f64, f32, f32)>,
+    pub last_meso_us: f64,
     background_tx: Sender<BackgroundResult>,
     background_rx: Receiver<BackgroundResult>,
     pub basemap_style: BasemapStyle,
@@ -176,9 +206,7 @@ pub struct RadarEngine {
 }
 
 impl RadarEngine {
-    /// Initialize CUDA PTX (falling back to CPU Rayon cleanly), basemap tile cache, NWS alerts,
-    /// and immediately seed frame 0 with either the real Moore EF5 NEXRAD volume or a synthetic
-    /// EF5 supercell so there is never a blank startup screen.
+    /// Start with a real local volume if configured, otherwise wait for archive ingest.
     pub fn new(state: &mut UiState, repaint_ctx: egui::Context) -> Self {
         let (cuda, cuda_init_error) = match CudaEngine::try_init() {
             Ok(engine) => (Some(Arc::new(engine)), None),
@@ -218,15 +246,13 @@ impl RadarEngine {
 
         let mut ring = FrameRing::new(FRAME_RING_CAPACITY);
         let env_seed = std::env::var(SEED_ENV_VAR).ok();
-        let seed_frame = if let Some(ref p) = env_seed
+        if let Some(ref p) = env_seed
             && Path::new(p).is_file()
             && let Ok(frame) = rs_ingest::load_local_file(Path::new(p))
         {
             state.current_site_id = frame.site_id.clone();
             state.feed_mode = DataFeedMode::Local;
-            state
-                .camera
-                .focus_site(frame.site_lat, frame.site_lon, 7.8);
+            state.camera.focus_site(frame.site_lat, frame.site_lon, 7.8);
             state.status_banner = format!(
                 "Loaded local seed ({} {}) — {}",
                 frame.site_id,
@@ -237,45 +263,27 @@ impl RadarEngine {
                     "CPU Rayon Ready"
                 }
             );
-            frame
+            if let Some(cuda) = cuda.clone() {
+                let seed = frame.clone();
+                thread::spawn(move || {
+                    let _ = cuda.preload_frame(&seed);
+                });
+            }
+            ring.push_chronological(frame);
         } else {
-            let frame =
-                rs_cpu::synthesize_demo_supercell(DEFAULT_SITE_ID, DEFAULT_SITE_LAT, DEFAULT_SITE_LON);
-            state.current_site_id = DEFAULT_SITE_ID.to_owned();
-            state.feed_mode = DataFeedMode::StressDemo;
+            state.current_site_id = DEFAULT_SITE_ID.into();
+            state.feed_mode = DataFeedMode::Archive;
             state
                 .camera
                 .focus_site(DEFAULT_SITE_LAT, DEFAULT_SITE_LON, 7.8);
-            state.status_banner = format!(
-                "VibeRadarIO Ready ({DEFAULT_SITE_ID}) — {}",
-                if cuda.is_some() {
-                    "CUDA PTX Active"
-                } else {
-                    "CPU Rayon Active"
-                }
-            );
-            frame
-        };
-
-        // Preload the seed frame into RTX VRAM asynchronously so frame 0 scrubbing is instant.
-        if let Some(cuda_arc) = cuda.as_ref().map(Arc::clone) {
-            let seed_clone = Arc::clone(&seed_frame);
-            let ctx_preload = repaint_ctx.clone();
-            let _ = thread::Builder::new()
-                .name("rs-vram-seed".to_owned())
-                .spawn(move || {
-                    let _ = cuda_arc.preload_frame(&seed_clone);
-                    ctx_preload.request_repaint();
-                });
+            state.status_banner = "Waiting for KTLX Level II volumes".into();
         }
-
-        ring.push_chronological(seed_frame);
         state.current_frame_idx = 0;
 
         let (tx_events, rx_events) = mpsc::channel();
 
         let (background_tx, background_rx) = mpsc::channel();
-        let engine = Self {
+        let mut engine = Self {
             mping_manager: Arc::new(rs_map::MpingManager::new()),
             rotation_tracks: Vec::new(),
             track_key: None,
@@ -283,7 +291,16 @@ impl RadarEngine {
             arwen_status: ArwenStatus::default(),
             arwen_cancel: None,
             arwen_worker: None,
-            arwen_env: None,
+            bootstrap_cancel: None,
+            bootstrap_worker: None,
+            probe_generation: 0,
+            current_meso_grid: None,
+            current_wrf_state: None,
+            meso_texture: None,
+            meso_cache_key: None,
+            meso_contours: Vec::new(),
+            meso_barbs: Vec::new(),
+            last_meso_us: 0.0,
             background_tx,
             background_rx,
             ring,
@@ -321,9 +338,7 @@ impl RadarEngine {
         engine
     }
 
-    /// Automatically stream ~160+ real NEXRAD Level II volumes from the Moore, OK EF5 Tornado
-    /// Outbreak (`KTLX 2013-05-20 14:00Z..23:59Z`) across 32 concurrent AWS S3 streams straight
-    /// into the frame ring and RTX 3080 VRAM on startup (cached locally for near-instant reloads).
+    /// Stream archived KTLX volumes and reuse the local Level II cache when offline.
     pub fn start_startup_showcase(&mut self, state: &mut UiState, ctx: &egui::Context) {
         let Ok((start_utc, end_utc)) = parse_archive_window_utc("2013-05-20", "14:00", "23:59")
         else {
@@ -342,11 +357,9 @@ impl RadarEngine {
         state.loading_progress = Some((
             0,
             max_frames,
-            "Auto-loading Moore EF5 Outbreak (KTLX 2013-05-20 · 32 AWS streams)…".to_owned(),
+            "KTLX · Listing archived Level II volumes…".to_owned(),
         ));
-        state.status_banner =
-            "Auto-streaming Moore EF5 Outbreak (KTLX 2013-05-20 14:00–23:59Z) into RTX VRAM…"
-                .to_owned();
+        state.status_banner = "Moore EF5 · KTLX · 2013-05-20 14:00–23:59 UTC".to_owned();
 
         let cancel = self.begin_job();
         let tx = self.tx_events.clone();
@@ -358,6 +371,18 @@ impl RadarEngine {
             .spawn(move || {
                 let first_pushed = AtomicBool::new(false);
                 let t0 = Instant::now();
+                let publish = |frame: Arc<CompactFrame>, done, total, status| {
+                    if cancel.load(Ordering::Relaxed) { return; }
+                    if let Some(cuda) = &cuda { let _ = cuda.preload_frame(&frame); }
+                    let first = !first_pushed.swap(true, Ordering::AcqRel);
+                    let _ = tx.send(EngineEvent::PushFrame {
+                        frame,
+                        progress: Some((done, total, status)),
+                        jump_to_new: first,
+                        clear_ring_first: first,
+                    });
+                    ctx_bg.request_repaint();
+                };
                 let res = rs_ingest::fetch_archive_window_parallel(
                     "KTLX",
                     start_utc,
@@ -365,26 +390,7 @@ impl RadarEngine {
                     max_frames,
                     None,
                     &cancel,
-                    |frame, prog| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if let Some(ref cuda_arc) = cuda {
-                            let _ = cuda_arc.preload_frame(&frame);
-                        }
-                        let is_first = !first_pushed.swap(true, Ordering::AcqRel);
-                        let _ = tx.send(EngineEvent::PushFrame {
-                            frame,
-                            progress: Some((
-                                prog.completed,
-                                prog.total,
-                                format!("Moore EF5 S3 -> VRAM · {}", prog.status),
-                            )),
-                            jump_to_new: is_first,
-                            clear_ring_first: is_first,
-                        });
-                        ctx_bg.request_repaint();
-                    },
+                    |frame, prog| publish(frame, prog.completed, prog.total, prog.status),
                 );
 
                 if !cancel.load(Ordering::Relaxed) {
@@ -401,9 +407,28 @@ impl RadarEngine {
                         }
                         Err(IngestError::Cancelled) => {}
                         Err(err) => {
-                            let _ = tx.send(EngineEvent::Error(format!(
-                                "Auto-load Moore EF5 (offline?): {err}"
-                            )));
+                            // The S3 listing can fail even with a complete local cache.
+                            let cache = rs_ingest::default_cache_dir().join("level2/KTLX");
+                            let mut paths: Vec<_> = cache.read_dir().into_iter().flatten().flatten()
+                                .map(|e| e.path()).filter(|p| p.file_name().is_some_and(|name|
+                                    name.to_string_lossy().starts_with("KTLX20130520_"))).collect();
+                            paths.sort();
+                            let mut loaded = 0;
+                            for path in &paths {
+                                if cancel.load(Ordering::Relaxed) { return; }
+                                if let Ok(frame) = rs_ingest::load_local_file(path)
+                                    && (start_utc..=end_utc).contains(&frame.timestamp_utc) {
+                                    loaded += 1;
+                                    publish(frame, loaded, paths.len(), "KTLX · Disk cache".into());
+                                    if loaded == max_frames { break; }
+                                }
+                            }
+                            let event = if loaded > 0 {
+                                EngineEvent::Finished { status: format!("Moore EF5 · {loaded} cached KTLX volumes") }
+                            } else {
+                                EngineEvent::Error(format!("KTLX archive unavailable: {err}"))
+                            };
+                            let _ = tx.send(event);
                         }
                     }
                 }
@@ -449,17 +474,44 @@ impl RadarEngine {
     pub fn poll_events(&mut self, state: &mut UiState) {
         while let Ok(event) = self.rx_events.try_recv() {
             match event {
-                EngineEvent::ArwenEnvironment(env) => self.set_arwen_environment(env),
-                EngineEvent::ArwenScan { lead, exported } => {
+                EngineEvent::ArwenScan {
+                    frame,
+                    analysis,
+                    lead,
+                } => {
+                    state.current_site_id.clone_from(&frame.site_id);
+                    state.current_frame_idx = self.ring.push_chronological(frame);
                     self.arwen_status.sim_lead_minutes = lead;
                     self.arwen_status.frames_generated += 1;
-                    self.arwen_status.files_exported += exported;
+                    if let Some((grid, wrf)) = analysis {
+                        if !self.arwen_status.meso_ready {
+                            state.meso.enabled = true;
+                            state.meso_bar_open = true;
+                        }
+                        self.arwen_status.meso_ready = true;
+                        self.current_meso_grid = Some(grid);
+                        self.current_wrf_state = Some(wrf);
+                    }
+                }
+                EngineEvent::ArwenExported(count) => self.arwen_status.files_exported += count,
+                EngineEvent::ArwenStage(stage) => self.arwen_status.stage = stage,
+                EngineEvent::RadarDaProgress(progress) => {
+                    self.arwen_status.stage = progress.stage;
+                    self.arwen_status.rda_cycle = progress.cycle;
+                    self.arwen_status.rda_members_done = progress.members_done;
+                    self.arwen_status.last_message = progress.message;
+                    state
+                        .status_banner
+                        .clone_from(&self.arwen_status.last_message);
                 }
                 EngineEvent::ArwenMessage(message) => {
                     state.status_banner.clone_from(&message);
                     self.arwen_status.last_message = message;
                 }
-                EngineEvent::ArwenStopped(message) => {
+                EngineEvent::ArwenStopped(result) => {
+                    self.arwen_status.stage =
+                        if result.is_ok() { "Complete" } else { "Failed" }.into();
+                    let message = result.err().unwrap_or_else(|| "ArWen run completed".into());
                     self.arwen_status.running = false;
                     self.arwen_cancel = None;
                     self.arwen_status.last_message.clone_from(&message);
@@ -477,20 +529,13 @@ impl RadarEngine {
                         state.current_frame_idx = 0;
                         self.invalidate_render_caches();
                     } else {
-                        state.current_frame_idx = if jump_to_last {
-                            self.ring.len() - 1
-                        } else {
-                            0
-                        };
-                        if focus_site
-                            && let Some(frame) = self.ring.get(state.current_frame_idx)
-                        {
+                        state.current_frame_idx =
+                            if jump_to_last { self.ring.len() - 1 } else { 0 };
+                        if focus_site && let Some(frame) = self.ring.get(state.current_frame_idx) {
                             if !frame.site_id.is_empty() {
                                 state.current_site_id = frame.site_id.clone();
                             }
-                            state
-                                .camera
-                                .focus_site(frame.site_lat, frame.site_lon, 7.5);
+                            state.camera.focus_site(frame.site_lat, frame.site_lon, 7.5);
                         }
                     }
                     state.status_banner = status;
@@ -516,11 +561,6 @@ impl RadarEngine {
                             (state.current_frame_idx + 1).min(self.ring.len().saturating_sub(1));
                     } else if state.current_frame_idx >= self.ring.len() {
                         state.current_frame_idx = self.ring.len().saturating_sub(1);
-                    }
-                    if self.arwen_status.running
-                        && let Some(scan) = self.ring.get(idx)
-                    {
-                        state.current_site_id.clone_from(&scan.site_id);
                     }
                     if self.auto_play_armed && self.ring.len() >= 8 {
                         state.playing = true;
@@ -558,10 +598,42 @@ impl RadarEngine {
                         self.rotation_tracks = points;
                     }
                 }
-                BackgroundResult::Probe(hint, env) => {
-                    if hint == state.arwen_config.arwen_python_or_dir {
-                        self.set_arwen_environment(env);
+                BackgroundResult::Probe(generation, health) => {
+                    if generation != self.probe_generation {
+                        continue;
                     }
+                    let mut health = *health;
+                    let prev = &mut self.arwen_status.bootstrap;
+                    health.install_log = std::mem::take(&mut prev.install_log);
+                    health.install_stage = std::mem::take(&mut prev.install_stage);
+                    health.install_progress = prev.install_progress;
+                    self.arwen_status.external_gpuwm_detected = health.gpuwm_ok;
+                    self.arwen_status
+                        .external_gpuwm_info
+                        .clone_from(&health.gpuwm_info);
+                    self.arwen_status.bootstrap = health;
+                }
+                BackgroundResult::InstallProgress(line, fraction) => {
+                    let health = &mut self.arwen_status.bootstrap;
+                    if matches!(
+                        line.as_str(),
+                        "pip install" | "gpuwm setup" | "gpuwm fetch-geog"
+                    ) {
+                        health.install_stage.clone_from(&line);
+                    }
+                    health.install_progress = fraction;
+                    if health.install_log.len() == 200 {
+                        health.install_log.remove(0);
+                    }
+                    health.install_log.push(line);
+                }
+                BackgroundResult::Installed(result) => {
+                    self.bootstrap_cancel = None;
+                    let health = &mut self.arwen_status.bootstrap;
+                    health.installing = false;
+                    health.install_stage = result.unwrap_or_else(|err| err);
+                    state.status_banner.clone_from(&health.install_stage);
+                    self.probe_arwen(&state.arwen_config);
                 }
                 BackgroundResult::Export(result) => {
                     state.status_banner = match result {
@@ -600,6 +672,48 @@ impl RadarEngine {
                 }
             }
             UiCommand::ProbeArwenEnv => self.probe_arwen(&state.arwen_config),
+            UiCommand::InstallArwenGpuwm => {
+                self.install_arwen(&state.arwen_config, ArwenInstallTask::InstallGpuwmAndSetup)
+            }
+            UiCommand::RunArwenSetup => {
+                self.install_arwen(&state.arwen_config, ArwenInstallTask::RunGpuwmSetupOnly)
+            }
+            UiCommand::DownloadWpsGeog => {
+                let root = state.arwen_config.geog_root.trim().trim_matches('"');
+                let target_dir = (!root.is_empty()).then(|| PathBuf::from(root));
+                self.install_arwen(
+                    &state.arwen_config,
+                    ArwenInstallTask::FetchWpsGeog { target_dir },
+                );
+            }
+            UiCommand::CancelArwenBootstrap => {
+                if let Some(flag) = &self.bootstrap_cancel {
+                    flag.store(true, Ordering::Release);
+                    self.arwen_status.bootstrap.install_stage = "Cancelling…".into();
+                }
+            }
+            UiCommand::ProbeSoundingAt(lat, lon) => {
+                let Some(wrf) = self
+                    .current_wrf_state
+                    .as_ref()
+                    .filter(|_| self.analysis_matches_frame(state))
+                else {
+                    state.status_banner = "No WRF sounding for this scan".into();
+                    return;
+                };
+                if let Some(profile) =
+                    rs_arwen::extract_sounding_at(&wrf.as_thermo_view(), lat, lon)
+                {
+                    state.active_sounding = Some(profile);
+                    state.sounding_open = true;
+                } else {
+                    state.status_banner = "Select a point inside the WRF domain".into();
+                }
+            }
+            UiCommand::ClearSounding => {
+                state.active_sounding = None;
+                state.sounding_open = false;
+            }
             UiCommand::ExportCurrentFrameNc => {
                 let Some(frame) = self.current_frame(state).cloned() else {
                     state.status_banner = "No scan loaded to export".into();
@@ -630,20 +744,20 @@ impl RadarEngine {
                 }
                 state.playing = false;
                 state.feed_mode = DataFeedMode::Live;
-                self.cancel_active_job();
+                self.switch_feed(state);
                 self.spawn_fetch_live(state, ctx, true);
             }
 
             UiCommand::FetchLiveNow => {
                 let replace_existing = !self.is_live_ring_for_site(state, &state.current_site_id);
                 state.feed_mode = DataFeedMode::Live;
-                self.cancel_active_job();
+                self.switch_feed(state);
                 self.spawn_fetch_live(state, ctx, replace_existing);
             }
 
             UiCommand::FetchRecentLoop(requested) => {
                 let max_frames = requested.clamp(1, self.ring.capacity_limit());
-                self.cancel_active_job();
+                self.switch_feed(state);
                 state.feed_mode = DataFeedMode::Live;
                 state.playing = false;
                 self.last_live_poll = Instant::now();
@@ -756,7 +870,7 @@ impl RadarEngine {
                     return;
                 }
 
-                self.cancel_active_job();
+                self.switch_feed(state);
                 state.current_site_id = site_code.clone();
                 state.feed_mode = DataFeedMode::Archive;
                 state.playing = false;
@@ -851,7 +965,7 @@ impl RadarEngine {
                     return;
                 }
 
-                self.cancel_active_job();
+                self.switch_feed(state);
                 state.feed_mode = DataFeedMode::Local;
                 state.playing = false;
                 state.loading_progress = Some((0, 1, format!("Scanning {trimmed}…")));
@@ -920,104 +1034,6 @@ impl RadarEngine {
                                 let _ = tx.send(EngineEvent::Error(format!(
                                     "Local load ({trimmed}): {err}"
                                 )));
-                                ctx_bg.request_repaint();
-                            }
-                        }
-                    });
-            }
-
-            UiCommand::LoadStressFrames(requested) => {
-                let count = requested.clamp(1, self.ring.capacity_limit());
-                self.cancel_active_job();
-
-                let seed = self.ring.get(state.current_frame_idx).cloned();
-                let (site_id, site_lat, site_lon) = if let Some(ref f) = seed {
-                    (f.site_id.clone(), f.site_lat, f.site_lon)
-                } else if let Some(site) = rs_ingest::find_site(&state.current_site_id) {
-                    (site.code.clone(), site.lat, site.lon)
-                } else {
-                    (DEFAULT_SITE_ID.to_owned(), DEFAULT_SITE_LAT, DEFAULT_SITE_LON)
-                };
-
-                state.feed_mode = DataFeedMode::StressDemo;
-                state.playback_fps = 30.0;
-                state.playing = true;
-                state.loading_progress = Some((
-                    0,
-                    count,
-                    format!("Synthesizing {count} radar frames via Rayon…"),
-                ));
-                state.status_banner = format!("Generating {count}-frame CUDA stress loop…");
-
-                let cancel = self.begin_job();
-                let tx = self.tx_events.clone();
-                let cuda = self.cuda.clone();
-                let ctx_bg = ctx.clone();
-
-                let _ = thread::Builder::new()
-                    .name("rs-stress-synth".to_owned())
-                    .spawn(move || {
-                        let t0 = Instant::now();
-                        let frames = rs_cpu::synthesize_stress_loop(
-                            seed.as_deref(),
-                            count,
-                            &site_id,
-                            site_lat,
-                            site_lon,
-                        );
-                        let synth_secs = t0.elapsed().as_secs_f64();
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-
-                        let actual_count = frames.len();
-                        let ram_mb: f64 = frames
-                            .iter()
-                            .map(|f| f.byte_size())
-                            .sum::<usize>() as f64
-                            / (1024.0 * 1024.0);
-                        let frames_for_vram = frames.clone();
-
-                        let _ = tx.send(EngineEvent::ReplaceFrames {
-                            frames,
-                            status: format!(
-                                "Stress loop: {actual_count} frames ({ram_mb:.0} MB RAM) in {synth_secs:.2}s — Playing 30 FPS"
-                            ),
-                            focus_site: false,
-                            jump_to_last: false,
-                        });
-                        ctx_bg.request_repaint();
-
-                        // Stream all generated frames straight into RTX VRAM in the background.
-                        if let Some(cuda_arc) = cuda {
-                            let t_vram = Instant::now();
-                            let mut resident_sweeps = 0usize;
-                            for (i, frame) in frames_for_vram.iter().enumerate() {
-                                if cancel.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                if let Ok(n) = cuda_arc.preload_frame(frame) {
-                                    resident_sweeps += n;
-                                }
-                                let done = i + 1;
-                                if done % 50 == 0 || done == actual_count {
-                                    let _ = tx.send(EngineEvent::Progress(
-                                        done,
-                                        actual_count,
-                                        format!(
-                                            "VRAM preload: {done}/{actual_count} frames ({resident_sweeps} sweeps)"
-                                        ),
-                                    ));
-                                    ctx_bg.request_repaint();
-                                }
-                            }
-                            if !cancel.load(Ordering::Relaxed) {
-                                let vram_secs = t_vram.elapsed().as_secs_f64();
-                                let _ = tx.send(EngineEvent::Finished {
-                                    status: format!(
-                                        "Stress loop ready: {actual_count} frames ({synth_secs:.2}s synth, {resident_sweeps} sweeps preloaded to VRAM in {vram_secs:.2}s)"
-                                    ),
-                                });
                                 ctx_bg.request_repaint();
                             }
                         }
@@ -1142,6 +1158,131 @@ impl RadarEngine {
                 }
             }
         }
+    }
+
+    fn clear_analysis(&mut self, state: &mut UiState) {
+        self.current_meso_grid = None;
+        self.current_wrf_state = None;
+        self.arwen_status.meso_ready = false;
+        self.meso_cache_key = None;
+        self.meso_texture = None;
+        self.meso_contours.clear();
+        self.meso_barbs.clear();
+        self.last_meso_us = 0.0;
+        state.meso.enabled = false;
+        state.set_sounding_mode(false);
+        state.active_sounding = None;
+        state.sounding_open = false;
+    }
+
+    // Keep only the latest full 3D volume. Never pair it with a different valid time.
+    pub fn analysis_matches_frame(&self, state: &UiState) -> bool {
+        self.current_meso_grid
+            .as_ref()
+            .zip(self.current_frame(state))
+            .is_some_and(|(grid, frame)| grid.timestamp_utc == frame.timestamp_utc)
+    }
+
+    pub fn meso_fill(&self) -> Option<(egui::TextureId, ViewportBounds)> {
+        let key = self.meso_cache_key?;
+        let (w, h) = key.size;
+        Some((
+            self.meso_texture.as_ref()?.id(),
+            key.camera.viewport_bounds(w.into(), h.into()),
+        ))
+    }
+
+    pub fn ensure_meso_layers(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
+        let Some(grid) = self.current_meso_grid.as_ref() else {
+            return;
+        };
+        if !state.meso.enabled || !self.analysis_matches_frame(state) {
+            return;
+        }
+        let (width, height) = (size.0.clamp(1, 2560), size.1.clamp(1, 1600));
+        let key = MesoCacheKey {
+            grid_id: grid.id,
+            camera: state.camera,
+            size: (width, height),
+            backend: self.effective_render_mode(state),
+            fill: state.meso.fill_field,
+            opacity: state.meso.opacity,
+            contour: state.meso.contour_field,
+            barbs: state.meso.show_wind_barbs,
+        };
+        let prev = self.meso_cache_key;
+        if prev == Some(key) {
+            return;
+        }
+        let moved = prev.is_none_or(|p| {
+            p.grid_id != key.grid_id || p.camera != key.camera || p.size != key.size
+        });
+        if moved
+            || prev.is_none_or(|p| {
+                p.fill != key.fill || p.opacity != key.opacity || p.backend != key.backend
+            })
+        {
+            if let Some(field) = key.fill {
+                let gpu_time = if key.backend == RenderMode::CudaPtx
+                    && let Some(cuda) = &self.cuda
+                {
+                    cuda.render_meso_mercator(
+                        grid,
+                        field,
+                        &key.camera,
+                        width,
+                        height,
+                        key.opacity,
+                        &mut self.reusable_rgba,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                self.last_meso_us = gpu_time.unwrap_or_else(|| {
+                    rs_cpu::render_meso_mercator_cpu(
+                        grid,
+                        field,
+                        &key.camera,
+                        width,
+                        height,
+                        key.opacity,
+                        &mut self.reusable_rgba,
+                    )
+                });
+                update_texture(
+                    ctx,
+                    &mut self.meso_texture,
+                    "meso-fill",
+                    width,
+                    height,
+                    &self.reusable_rgba,
+                );
+            } else {
+                self.meso_texture = None;
+                self.last_meso_us = 0.0;
+            }
+        }
+        // Isolines are geographic and survive camera movement and opacity edits.
+        if prev.is_none_or(|p| p.grid_id != key.grid_id || p.contour != key.contour) {
+            self.meso_contours = key.contour.map_or_else(Vec::new, |field| {
+                rs_cpu::extract_meso_contours(grid, field, field.default_contour_step())
+                    .into_iter()
+                    .map(|line| (line.level, line.points))
+                    .collect()
+            });
+        }
+        if moved || prev.is_none_or(|p| p.barbs != key.barbs) {
+            self.meso_barbs.clear();
+            if key.barbs {
+                self.meso_barbs.extend(
+                    rs_cpu::sample_wind_barbs(grid, &key.camera, width.into(), height.into(), 68.0)
+                        .into_iter()
+                        .map(|b| (b.lat, b.lon, b.u_mps, b.v_mps)),
+                );
+            }
+        }
+        self.meso_cache_key = Some(key);
     }
 
     /// Ensure every visible radar pane has an up-to-date GPU texture matching the current frame,
@@ -1300,8 +1441,11 @@ impl RadarEngine {
                 slot.sweep_nyquist_mps = sweep_nyquist_mps;
                 slot.cache_key = cache_key;
             } else {
-                let texture =
-                    ctx.load_texture(format!("rs_radar_pane_{pane_idx}"), color_image, tex_options);
+                let texture = ctx.load_texture(
+                    format!("rs_radar_pane_{pane_idx}"),
+                    color_image,
+                    tex_options,
+                );
                 self.pane_slots[pane_idx] = Some(PaneTextureSlot {
                     texture,
                     bounds,
@@ -1528,45 +1672,83 @@ impl RadarEngine {
         });
     }
 
-    fn probe_arwen(&self, cfg: &ArwenRunConfig) {
-        let hint = cfg.arwen_python_or_dir.clone();
+    fn probe_arwen(&mut self, cfg: &ArwenRunConfig) {
+        if self.bootstrap_cancel.is_some() {
+            return;
+        }
+        self.probe_generation += 1;
+        self.arwen_status.bootstrap.probing = true;
+        let generation = self.probe_generation;
+        let cfg = cfg.clone();
         let tx = self.background_tx.clone();
         let ctx = self.repaint_ctx.clone();
         thread::spawn(move || {
-            let env = rs_arwen::detect_arwen_environment(&hint);
-            let _ = tx.send(BackgroundResult::Probe(hint, env));
+            let status = rs_arwen::probe_arwen_bootstrap(&cfg.arwen_python_or_dir, &cfg.geog_root);
+            let _ = tx.send(BackgroundResult::Probe(generation, Box::new(status)));
             ctx.request_repaint();
         });
     }
 
-    fn set_arwen_environment(&mut self, env: rs_arwen::ArwenEnvironment) {
-        self.arwen_status.external_gpuwm_detected = env.available;
-        self.arwen_status
-            .external_gpuwm_info
-            .clone_from(&env.summary);
-        self.arwen_env = Some(env);
+    fn install_arwen(&mut self, cfg: &ArwenRunConfig, task: ArwenInstallTask) {
+        if self.bootstrap_cancel.is_some() {
+            return;
+        }
+        // Discard a slower startup probe if installation has already begun.
+        self.probe_generation += 1;
+        let health = &mut self.arwen_status.bootstrap;
+        health.probing = false;
+        health.installing = true;
+        health.install_progress = 0.0;
+        health.install_stage = "Locating runtime…".into();
+        health.install_log.clear();
+        health.last_error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.bootstrap_cancel = Some(cancel.clone());
+        let hint = cfg.arwen_python_or_dir.clone();
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        self.bootstrap_worker = Some(thread::spawn(move || {
+            let env = rs_arwen::install_environment(&hint);
+            let major = rs_arwen::detect_cuda_major();
+            let result =
+                rs_arwen::run_install_task(task, &env, major, &cancel, |line, fraction| {
+                    let _ = tx.send(BackgroundResult::InstallProgress(line.to_owned(), fraction));
+                    ctx.request_repaint();
+                });
+            let _ = tx.send(BackgroundResult::Installed(result));
+            ctx.request_repaint();
+        }));
+    }
+
+    fn switch_feed(&mut self, state: &mut UiState) {
+        self.cancel_active_job();
+        self.auto_play_armed = false;
+        if self.current_meso_grid.is_some() {
+            state.meso_bar_open = false;
+        }
+        self.clear_analysis(state);
     }
 
     fn start_arwen(&mut self, state: &mut UiState) {
-        self.cancel_active_job();
-        self.auto_play_armed = false;
+        self.switch_feed(state);
         state.loading_progress = None;
         state.playing = false;
         let cfg = state.arwen_config.clone();
         state.feed_mode = DataFeedMode::ArwenSim;
         state.current_site_id.clone_from(&cfg.site_id);
         state.camera.focus_site(cfg.center_lat, cfg.center_lon, 7.6);
-        if cfg.backend == ArwenSimBackend::BuiltInLiveStormSim
-            && state.camera_3d == Camera3D::default()
-        {
-            // Keep the storm in the split viewport as it traverses the simulated domain.
-            state.camera_3d.distance_km = 350.0;
-        }
+        self.ring.clear();
+        self.invalidate_render_caches();
+        state.current_frame_idx = 0;
         state.status_banner = "Starting ArWen…".into();
         let vram = self.telemetry(state).vram_total_mb as f32 / 1024.0;
         let plan = rs_arwen::plan_arwen_tiles(&cfg, vram);
         self.arwen_status = ArwenStatus {
             running: true,
+            stage: "Starting".into(),
+            bootstrap: std::mem::take(&mut self.arwen_status.bootstrap),
+            external_gpuwm_detected: self.arwen_status.external_gpuwm_detected,
+            external_gpuwm_info: std::mem::take(&mut self.arwen_status.external_gpuwm_info),
             last_message: state.status_banner.clone(),
             tile_streaming_active: plan.will_stream,
             estimated_vram_gb: if plan.will_stream {
@@ -1576,20 +1758,15 @@ impl RadarEngine {
             },
             ..Default::default()
         };
-        if let Some(env) = self.arwen_env.clone() {
-            self.set_arwen_environment(env);
-        }
-
         let cancel = Arc::new(AtomicBool::new(false));
         self.arwen_cancel = Some(cancel.clone());
         let previous = self.arwen_worker.take();
-        let mut worker = ArwenWorker {
+        let worker = ArwenWorker {
             cancel,
             tx: self.tx_events.clone(),
             ctx: self.repaint_ctx.clone(),
             cuda: self.cuda.clone(),
             export_dir: cfg.export_radar_files.then(|| export_directory(&cfg)),
-            first_scan: true,
         };
         self.arwen_worker = Some(thread::spawn(move || {
             // Reap the previous gpuwm process before launching another, off the UI thread.
@@ -1599,8 +1776,7 @@ impl RadarEngine {
             if !worker.cancelled() {
                 let result = worker.run(&cfg);
                 if !worker.cancelled() {
-                    let message = result.err().unwrap_or_else(|| "ArWen run completed".into());
-                    worker.send(EngineEvent::ArwenStopped(message));
+                    worker.send(EngineEvent::ArwenStopped(result));
                 }
             }
         }));
@@ -1616,7 +1792,8 @@ impl RadarEngine {
                 worker.thread().unpark();
             }
             self.arwen_status.running = false;
-            self.arwen_status.last_message = "ArWen simulation stopped".into();
+            self.arwen_status.stage = "Stopped".into();
+            self.arwen_status.last_message = "ArWen stopped".into();
         }
         // Disconnect old senders, including a quiet LIVE poll already in flight.
         (self.tx_events, self.rx_events) = mpsc::channel();
@@ -1708,9 +1885,7 @@ impl RadarEngine {
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(EngineEvent::Error(format!(
-                            "LIVE {display_code}: {err}"
-                        )));
+                        let _ = tx.send(EngineEvent::Error(format!("LIVE {display_code}: {err}")));
                     }
                 }
                 ctx_bg.request_repaint();
@@ -1719,8 +1894,8 @@ impl RadarEngine {
 
     fn spawn_quiet_live_poll(&self, state: &UiState) {
         let site_query = state.current_site_id.clone();
-        let jump_to_new =
-            !state.playing && (self.ring.is_empty() || state.current_frame_idx + 1 >= self.ring.len());
+        let jump_to_new = !state.playing
+            && (self.ring.is_empty() || state.current_frame_idx + 1 >= self.ring.len());
         let tx = self.tx_events.clone();
         let cuda = self.cuda.clone();
         let ctx_bg = self.repaint_ctx.clone();
@@ -1759,6 +1934,12 @@ impl RadarEngine {
 impl Drop for RadarEngine {
     fn drop(&mut self) {
         self.cancel_active_job();
+        if let Some(flag) = self.bootstrap_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(worker) = self.bootstrap_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(worker) = self.arwen_worker.take() {
             let _ = worker.join();
         }
@@ -1785,7 +1966,6 @@ struct ArwenWorker {
     ctx: egui::Context,
     cuda: Option<Arc<CudaEngine>>,
     export_dir: Option<PathBuf>,
-    first_scan: bool,
 }
 
 impl ArwenWorker {
@@ -1799,7 +1979,13 @@ impl ArwenWorker {
         }
     }
 
-    fn publish(&mut self, frame: Arc<CompactFrame>, lead: f32, save_vrio: bool) {
+    fn publish(
+        &self,
+        frame: Arc<CompactFrame>,
+        analysis: Option<Analysis>,
+        lead: f32,
+        save_vrio: bool,
+    ) {
         if self.cancelled() {
             return;
         }
@@ -1813,13 +1999,11 @@ impl ArwenWorker {
         if self.cancelled() {
             return;
         }
-        self.send(EngineEvent::PushFrame {
+        self.send(EngineEvent::ArwenScan {
             frame: frame.clone(),
-            progress: None,
-            jump_to_new: true,
-            clear_ring_first: self.first_scan,
+            analysis,
+            lead,
         });
-        self.first_scan = false;
 
         let mut exported = 0;
         if let Some(dir) = &self.export_dir {
@@ -1832,64 +2016,49 @@ impl ArwenWorker {
                 record(rs_arwen::write_vrio_file(&frame, dir));
             }
         }
-        self.send(EngineEvent::ArwenScan { lead, exported });
-    }
-
-    fn run(&mut self, cfg: &ArwenRunConfig) -> Result<(), String> {
-        match cfg.backend {
-            ArwenSimBackend::BuiltInLiveStormSim => {
-                let mut sim = rs_arwen::LiveWeatherSimulator::new(cfg);
-                let cadence = Duration::from_secs_f32(cfg.wall_cadence_sec.clamp(0.2, 5.0));
-                self.send(EngineEvent::ArwenMessage(
-                    "Live storm simulation running".into(),
-                ));
-                while !self.cancelled() {
-                    let start = Instant::now();
-                    self.publish(sim.step_and_scan(), sim.lead_minutes(), true);
-                    thread::park_timeout(cadence.saturating_sub(start.elapsed()));
-                }
-                Ok(())
-            }
-            ArwenSimBackend::ExternalArwenGpuwm => {
-                let env = rs_arwen::detect_arwen_environment(&cfg.arwen_python_or_dir);
-                self.send(EngineEvent::ArwenEnvironment(env.clone()));
-                if !env.available {
-                    return Err(format!(
-                        "{} Install with: pip install gpuwm[all-cu13]",
-                        env.summary
-                    ));
-                }
-                if self.cancelled() {
-                    return Ok(());
-                }
-                let dir = rs_ingest::default_cache_dir().join("arwen").join(format!(
-                    "run-{}-{}",
-                    std::process::id(),
-                    Utc::now().format("%Y%m%dT%H%M%S%f")
-                ));
-                // Give the external model room for its initial device allocations.
-                if let Some(cuda) = &self.cuda {
-                    cuda.clear_vram_ring();
-                    cuda.invalidate_3d();
-                }
-                let run = rs_arwen::spawn_arwen_run(&env, cfg, &dir)?;
-                self.watch(cfg, &dir, Some(run))
-            }
-            ArwenSimBackend::WatchWrfinOutDir => {
-                let dir = Path::new(cfg.arwen_python_or_dir.trim().trim_matches('"'));
-                if !dir.is_dir() {
-                    return Err(format!(
-                        "Select an existing model output folder: {}",
-                        dir.display()
-                    ));
-                }
-                self.watch(cfg, dir, None)
-            }
+        if exported > 0 {
+            self.send(EngineEvent::ArwenExported(exported));
         }
     }
 
+    fn run(&self, cfg: &ArwenRunConfig) -> Result<(), String> {
+        use ArwenLaunchMode::*;
+        if cfg.launch_mode == WatchWrfoutDir {
+            let dir = Path::new(cfg.arwen_python_or_dir.trim().trim_matches('"'));
+            if !dir.is_dir() {
+                return Err(format!(
+                    "Select an existing model output folder: {}",
+                    dir.display()
+                ));
+            }
+            return self.watch(cfg, dir, None);
+        }
+        let env = rs_arwen::detect_arwen_environment(&cfg.arwen_python_or_dir);
+        if self.cancelled() {
+            return Ok(());
+        }
+        if !env.available {
+            return Err(env.summary);
+        }
+        let dir = rs_ingest::default_cache_dir().join("arwen").join(format!(
+            "run-{}-{}",
+            std::process::id(),
+            Utc::now().format("%Y%m%dT%H%M%S%f")
+        ));
+        if let Some(cuda) = &self.cuda {
+            cuda.clear_vram_ring();
+            cuda.invalidate_3d();
+        }
+        let run = if cfg.launch_mode == RadarDaLetkf {
+            rs_arwen::spawn_radar_da_run(&env, cfg, &dir)?
+        } else {
+            rs_arwen::spawn_hrrr_or_reanalysis_run(&env, cfg, &dir)?
+        };
+        self.watch(cfg, &dir, Some(run))
+    }
+
     fn watch(
-        &mut self,
+        &self,
         cfg: &ArwenRunConfig,
         dir: &Path,
         mut run: Option<rs_arwen::ArwenSupervisedRun>,
@@ -1898,6 +2067,16 @@ impl ArwenWorker {
             "Watching {}",
             dir.display()
         )));
+        self.send(EngineEvent::ArwenStage("Watching".into()));
+        let radar_da = cfg.launch_mode == ArwenLaunchMode::RadarDaLetkf;
+        // Do not feed our own snapshots back into a watched folder.
+        let export_to_watch = run.is_none()
+            && self.export_dir.as_ref().is_some_and(|out| {
+                out.canonicalize()
+                    .is_ok_and(|p| dir.canonicalize().is_ok_and(|d| d == p))
+            });
+        let mut last_progress = None;
+        let cadence = Duration::from_secs_f32(cfg.wall_cadence_sec.clamp(0.2, 5.0));
         let mut seen = HashSet::new();
         let mut first_time = None;
         let mut last_event_msg: Option<String> = None;
@@ -1909,6 +2088,9 @@ impl ArwenWorker {
                 let events = child.poll_events().map_err(|e| e.to_string())?;
                 if let Some(line) = events.last() {
                     let event = serde_json::from_str::<serde_json::Value>(line).ok();
+                    if let Some(stage) = event.as_ref().and_then(|v| v["stage"].as_str()) {
+                        self.send(EngineEvent::ArwenStage(stage.into()));
+                    }
                     let message = event
                         .as_ref()
                         .and_then(|v| v["message"].as_str())
@@ -1917,7 +2099,17 @@ impl ArwenWorker {
                     last_event_msg = Some(clipped.clone());
                     self.send(EngineEvent::ArwenMessage(clipped));
                 }
-                child.poll_outputs()
+                if radar_da {
+                    if let Some(progress) = rs_arwen::parse_radar_da_status_dir(dir)
+                        && last_progress.as_ref() != Some(&progress)
+                    {
+                        last_progress = Some(progress.clone());
+                        self.send(EngineEvent::RadarDaProgress(progress));
+                    }
+                    rs_arwen::scan_radar_da_wrfouts(dir, &mut seen)
+                } else {
+                    child.poll_outputs()
+                }
             } else {
                 let mut paths = rs_arwen::scan_new_model_outputs(dir, &mut seen);
                 // The model scanner covers grids. A watched directory may also receive snapshots.
@@ -1947,10 +2139,15 @@ impl ArwenWorker {
                     continue;
                 }
                 match read_arwen_scan(&path, cfg) {
-                    Ok(frame) => {
+                    Ok((frame, analysis)) => {
                         let first = *first_time.get_or_insert(frame.timestamp_utc);
                         let lead = (frame.timestamp_utc - first).num_seconds() as f32 / 60.0;
-                        self.publish(Arc::new(frame), lead, false);
+                        self.publish(
+                            Arc::new(frame),
+                            analysis,
+                            lead,
+                            !has_extension(&path, "vrio") && !export_to_watch,
+                        );
                     }
                     Err(err) => {
                         // A producer may still be writing to its final filename.
@@ -1958,7 +2155,7 @@ impl ArwenWorker {
                             final_error = Some(err);
                             continue;
                         }
-                        if let Some(child) = &mut run {
+                        if !radar_da && let Some(child) = &mut run {
                             child.retry_output(&path);
                         } else {
                             seen.remove(&path);
@@ -1969,7 +2166,7 @@ impl ArwenWorker {
                     }
                 }
             }
-            if let Some(status) = exit {
+            if let (Some(status), Some(child)) = (exit, &run) {
                 if status.success() {
                     return final_error.map_or(Ok(()), Err);
                 }
@@ -1978,10 +2175,10 @@ impl ArwenWorker {
                 }
                 return Err(format!(
                     "gpuwm exited with {status}. See {}",
-                    dir.join("gpuwm.stderr.log").display()
+                    child.stderr_log.display()
                 ));
             }
-            thread::park_timeout(Duration::from_millis(400));
+            thread::park_timeout(cadence);
         }
         // ArwenSupervisedRun drops here, terminating and reaping the process tree.
         Ok(())
@@ -1993,30 +2190,39 @@ fn has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
 }
 
-fn read_arwen_scan(path: &Path, cfg: &ArwenRunConfig) -> Result<CompactFrame, String> {
+fn read_arwen_scan(
+    path: &Path,
+    cfg: &ArwenRunConfig,
+) -> Result<(CompactFrame, Option<Analysis>), String> {
     if has_extension(path, "vrio") {
         let mut frame = rs_arwen::read_vrio_file(path)?;
         // Snapshot IDs originated in another process and may alias resident CUDA data.
         frame.id = rs_core::frame::next_frame_id();
-        return Ok(frame);
+        return Ok((frame, None));
     }
-    let grid = if has_extension(path, "arwgrid") {
-        rs_arwen::read_arwgrid_file(path)?
+    let (grid, analysis) = if has_extension(path, "arwgrid") {
+        (rs_arwen::read_arwgrid_file(path)?, None)
     } else {
-        rs_arwen::read_netcdf3_wrfout(path)?
+        let wrf = Arc::new(rs_arwen::read_wrfout_full_state(path, None)?);
+        let meso = Arc::new(rs_arwen::compute_meso_grid(&wrf.as_thermo_view()));
+        (wrf.to_radar_model_grid(), Some((meso, wrf)))
     };
     let frame = rs_arwen::simulate_model_grid(
         &grid,
         &cfg.site_id,
         cfg.center_lat,
         cfg.center_lon,
-        0.0,
-        "ArWen WRF",
+        rs_ingest::find_site(&cfg.site_id).map_or(0.0, |site| site.elev_m),
+        if cfg.launch_mode == ArwenLaunchMode::RadarDaLetkf {
+            "ArWen Radar DA"
+        } else {
+            "ArWen WRF"
+        },
     );
     if frame.sweeps.is_empty() {
         return Err(format!("Invalid model grid in {}", path.display()));
     }
-    Ok(frame)
+    Ok((frame, analysis))
 }
 
 /// Parse an archive modal UTC date (`YYYY-MM-DD`) and `[start_hhmm, end_hhmm]` window.
@@ -2059,6 +2265,39 @@ fn parse_flexible_time(raw: &str) -> Result<NaiveTime, String> {
 }
 
 #[cfg(test)]
+#[path = "../../rs-arwen/tests/support/wrfout.rs"]
+mod wrfout_fixture;
+
+#[cfg(test)]
+pub fn seed_test_scan(engine: &mut RadarEngine) {
+    let grid = rs_arwen::ModelGrid3D {
+        nx: 2,
+        ny: 2,
+        nz: 2,
+        center_lat: DEFAULT_SITE_LAT,
+        center_lon: DEFAULT_SITE_LON,
+        dx_m: 1000.0,
+        timestamp_utc: Utc::now(),
+        refl_dbz: vec![45.0; 8],
+        u_mps: vec![2.0; 8],
+        v_mps: vec![1.0; 8],
+        w_mps: vec![0.0; 8],
+        z_levels_m: vec![0.0, 2000.0],
+        zdr_db: None,
+        cc: None,
+    };
+    let frame = rs_arwen::simulate_model_grid(
+        &grid,
+        DEFAULT_SITE_ID,
+        grid.center_lat,
+        grid.center_lon,
+        0.0,
+        "Test",
+    );
+    engine.ring.replace_all(vec![Arc::new(frame)]);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2089,7 +2328,11 @@ mod tests {
         let mut engine = RadarEngine::new(&mut state, ctx.clone());
 
         assert_eq!(engine.ring.capacity_limit(), FRAME_RING_CAPACITY);
-        assert_eq!(engine.ring.len(), 1);
+        if std::env::var_os(SEED_ENV_VAR).is_none() {
+            assert!(engine.ring.is_empty());
+            assert_eq!(state.feed_mode, DataFeedMode::Archive);
+        }
+        seed_test_scan(&mut engine);
         assert_eq!(state.current_frame_idx, 0);
 
         // Render pane 0 once -> populates cache slot.
@@ -2124,6 +2367,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        seed_test_scan(&mut engine);
         state.pane_products = [
             Product::CompositeReflectivity,
             Product::EchoTops,
@@ -2186,7 +2430,19 @@ mod tests {
         ));
         state.arwen_config.export_dir = dir.to_string_lossy().into_owned();
         state.arwen_config.export_radar_files = true;
-        state.arwen_config.wall_cadence_sec = 5.0;
+        let input = dir.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let path = input.join("wrfout_d01_2026-05-02_03_04_05");
+        std::fs::write(
+            &path,
+            wrfout_fixture::fixture(false, true, &["REFL_10CM", "T2", "U10", "V10"]),
+        )
+        .unwrap();
+        state.arwen_config.launch_mode = ArwenLaunchMode::WatchWrfoutDir;
+        state.arwen_config.arwen_python_or_dir = input.to_string_lossy().into_owned();
+        state.arwen_config.center_lat = 36.5;
+        state.arwen_config.center_lon = -100.0;
+        state.arwen_config.wall_cadence_sec = 0.2;
         let old_tx = engine.tx_events.clone();
         engine.execute_command(UiCommand::StartArwenSim, &mut state, &ctx);
         assert!(old_tx.send(EngineEvent::Error("stale".into())).is_err());
@@ -2213,21 +2469,45 @@ mod tests {
         });
         engine.execute_command(UiCommand::StopArwenSim, &mut state, &ctx);
         assert!(!engine.arwen_status.running);
-        assert_eq!(
-            engine.arwen_status.sim_lead_minutes,
-            state.arwen_config.scan_interval_min
-        );
+        assert_eq!(engine.arwen_status.sim_lead_minutes, 0.0);
         let original = engine.current_frame(&state).unwrap().clone();
-        assert_eq!(original.available_tilts(Product::Reflectivity).len(), 12);
-        assert_eq!(dir.read_dir().unwrap().count(), 2);
+        assert_eq!(original.available_tilts(Product::Reflectivity).len(), 14);
+        assert!(engine.arwen_status.meso_ready && state.meso.enabled && state.meso_bar_open);
+        let grid = engine.current_meso_grid.as_ref().unwrap();
+        assert_eq!(grid.timestamp_utc, original.timestamp_utc);
+        for &field in MesoField::ALL {
+            assert_eq!(grid.field_slice(field).len(), 6);
+        }
+        state.meso.fill_field = Some(MesoField::Temp2m);
+        state.meso.contour_field = Some(MesoField::Temp2m);
+        for backend in [RenderMode::CpuRayon, RenderMode::CudaPtx] {
+            state.render_mode = backend;
+            engine.ensure_meso_layers(&ctx, &state, (320, 240));
+            assert!(engine.meso_fill().is_some());
+            assert!(!engine.meso_contours.is_empty());
+            assert!(!engine.meso_barbs.is_empty());
+            engine.last_meso_us = -1.0;
+            engine.ensure_meso_layers(&ctx, &state, (320, 240));
+            assert_eq!(engine.last_meso_us, -1.0);
+            state.meso.opacity *= 0.9;
+            engine.ensure_meso_layers(&ctx, &state, (320, 240));
+            assert!(engine.last_meso_us >= 0.0);
+        }
+        engine.execute_command(UiCommand::ProbeSoundingAt(36.5, -100.0), &mut state, &ctx);
+        assert!(state.sounding_open);
+        assert_eq!(state.active_sounding.as_ref().unwrap().levels.len(), 2);
+        engine.execute_command(UiCommand::ClearSounding, &mut state, &ctx);
+        assert!(!state.sounding_open && state.active_sounding.is_none());
+        engine.execute_command(UiCommand::ProbeSoundingAt(0.0, 0.0), &mut state, &ctx);
+        assert!(!state.sounding_open);
 
-        state.arwen_config.backend = ArwenSimBackend::WatchWrfinOutDir;
         state.arwen_config.arwen_python_or_dir = state.arwen_config.export_dir.clone();
         state.arwen_config.export_radar_files = false;
         engine.execute_command(UiCommand::StartArwenSim, &mut state, &ctx);
         wait_for(&mut engine, &mut state, |e, _| {
             e.arwen_status.frames_generated == 1
         });
+        assert!(engine.current_meso_grid.is_none() && !engine.arwen_status.meso_ready);
         let restored = engine.current_frame(&state).unwrap();
         assert_eq!(restored.timestamp_utc, original.timestamp_utc);
         assert_ne!(restored.id, original.id);
@@ -2273,13 +2553,58 @@ mod tests {
     }
 
     #[test]
-    fn quad_pane_caching_stress_loop_and_error_handling() {
+    fn bootstrap_jobs_survive_ingest_cancellation_and_reprobe_on_completion() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        // Cancel before run_install_task can start a subprocess. Exercise the same
+        // background channel without modifying the user's Python installation.
+        let cancel = Arc::new(AtomicBool::new(false));
+        engine.bootstrap_cancel = Some(cancel.clone());
+        engine.arwen_status.bootstrap.installing = true;
+        let tx = engine.background_tx.clone();
+        tx.send(BackgroundResult::InstallProgress("gpuwm setup".into(), 0.5))
+            .unwrap();
+        tx.send(BackgroundResult::InstallProgress(
+            "preparing tables".into(),
+            0.7,
+        ))
+        .unwrap();
+        engine.execute_command(UiCommand::CancelLoading, &mut state, &ctx);
+        engine.poll_events(&mut state);
+        assert!(!cancel.load(Ordering::Acquire));
+        let health = &engine.arwen_status.bootstrap;
+        assert_eq!(health.install_stage, "gpuwm setup");
+        assert_eq!(health.install_progress, 0.7);
+        assert_eq!(health.install_log.len(), 2);
+        engine.execute_command(UiCommand::CancelArwenBootstrap, &mut state, &ctx);
+        assert!(cancel.load(Ordering::Acquire));
+        let before = engine.probe_generation;
+        tx.send(BackgroundResult::Installed(Err(
+            "Installation cancelled".into()
+        )))
+        .unwrap();
+        engine.poll_events(&mut state);
+        assert!(!engine.arwen_status.bootstrap.installing);
+        assert_eq!(engine.probe_generation, before + 1);
+        engine.execute_command(UiCommand::ProbeArwenEnv, &mut state, &ctx);
+        assert_eq!(engine.probe_generation, before + 2);
+    }
+
+    #[test]
+    fn quad_pane_caching_and_error_handling() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, ctx.clone());
 
+        seed_test_scan(&mut engine);
         // Render all 4 quad panes (REF, VEL, CC, ZDR).
-        let quad = [(0, (256, 192)), (1, (256, 192)), (2, (256, 192)), (3, (256, 192))];
+        let quad = [
+            (0, (256, 192)),
+            (1, (256, 192)),
+            (2, (256, 192)),
+            (3, (256, 192)),
+        ];
         engine.ensure_pane_textures(&ctx, &state, &quad);
         for pane_idx in 0..4 {
             assert!(
@@ -2294,17 +2619,10 @@ mod tests {
         engine.ensure_pane_textures(&ctx, &state, &[(0, (256, 192))]);
         assert_ne!(engine.pane_slot(0).unwrap().cache_key, key_before);
 
-        // Stress loop command populates ring asynchronously and auto-plays at 30 FPS.
-        engine.execute_command(UiCommand::LoadStressFrames(16), &mut state, &ctx);
-        assert!(state.playing);
-        assert!((state.playback_fps - 30.0).abs() < 1e-6);
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while engine.ring.len() < 16 && Instant::now() < deadline {
-            engine.poll_events(&mut state);
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(engine.ring.len(), 16);
+        let key_before = engine.pane_slot(0).unwrap().cache_key;
+        state.radar_opacity = 0.5;
+        engine.ensure_pane_textures(&ctx, &state, &[(0, (256, 192))]);
+        assert_ne!(engine.pane_slot(0).unwrap().cache_key, key_before);
 
         // ClearVramCache & CancelLoading & bad local dir never panic.
         engine.execute_command(UiCommand::ClearVramCache, &mut state, &ctx);
