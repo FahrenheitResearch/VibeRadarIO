@@ -617,7 +617,7 @@ impl RadarEngine {
                     let health = &mut self.arwen_status.bootstrap;
                     if matches!(
                         line.as_str(),
-                        "pip install" | "gpuwm setup" | "gpuwm fetch-geog"
+                        "Create ArWen venv" | "pip install" | "gpuwm setup" | "gpuwm fetch-geog"
                     ) {
                         health.install_stage.clone_from(&line);
                     }
@@ -678,12 +678,18 @@ impl RadarEngine {
             UiCommand::RunArwenSetup => {
                 self.install_arwen(&state.arwen_config, ArwenInstallTask::RunGpuwmSetupOnly)
             }
-            UiCommand::DownloadWpsGeog => {
+            UiCommand::InstallArwenFullStack | UiCommand::DownloadWpsGeog => {
                 let root = state.arwen_config.geog_root.trim().trim_matches('"');
                 let target_dir = (!root.is_empty()).then(|| PathBuf::from(root));
                 self.install_arwen(
                     &state.arwen_config,
-                    ArwenInstallTask::FetchWpsGeog { target_dir },
+                    if matches!(cmd, UiCommand::InstallArwenFullStack) {
+                        ArwenInstallTask::InstallFullStack {
+                            target_geog_dir: target_dir,
+                        }
+                    } else {
+                        ArwenInstallTask::FetchWpsGeog { target_dir }
+                    },
                 );
             }
             UiCommand::CancelArwenBootstrap => {
@@ -2037,7 +2043,7 @@ impl ArwenWorker {
         if self.cancelled() {
             return Ok(());
         }
-        if !env.available {
+        if !env.available && cfg.launch_mode != RadarDaLetkf {
             return Err(env.summary);
         }
         let dir = rs_ingest::default_cache_dir().join("arwen").join(format!(

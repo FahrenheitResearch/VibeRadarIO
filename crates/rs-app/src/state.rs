@@ -417,6 +417,7 @@ pub enum UiCommand {
     StartArwenSim,
     StopArwenSim,
     ProbeArwenEnv,
+    InstallArwenFullStack,
     InstallArwenGpuwm,
     RunArwenSetup,
     DownloadWpsGeog,

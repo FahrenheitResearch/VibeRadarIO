@@ -19,7 +19,7 @@ pub struct ArwenEnvironment {
     pub summary: String,
 }
 
-fn quiet_command(exe: &Path) -> Command {
+pub(crate) fn quiet_command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
@@ -30,7 +30,10 @@ fn quiet_command(exe: &Path) -> Command {
     cmd
 }
 
-fn python_path(cmd: &mut Command, repo: Option<&Path>) {
+pub(crate) fn python_path(cmd: &mut Command, repo: Option<&Path>) {
+    if Path::new(cmd.get_program()).starts_with(managed_arwen_venv_dir()) {
+        isolate_python(cmd);
+    }
     if let Some(repo) = repo {
         let existing = env::var_os("PYTHONPATH").unwrap_or_default();
         let paths = std::iter::once(repo.to_owned())
@@ -72,40 +75,72 @@ fn executable(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
 }
 
+/// Per-user wheel environment. Keep venv symlinks intact on Unix.
+pub fn managed_arwen_venv_dir() -> PathBuf {
+    #[cfg(windows)]
+    let (key, fallback) = ("LOCALAPPDATA", "AppData/Local");
+    #[cfg(not(windows))]
+    let (key, fallback) = ("XDG_DATA_HOME", ".local/share");
+    env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(fallback)))
+        .unwrap_or_else(env::temp_dir)
+        .join("VibeRadarIO/arwen-venv")
+}
+
+pub(crate) fn managed_bin() -> PathBuf {
+    managed_arwen_venv_dir().join(if cfg!(windows) { "Scripts" } else { "bin" })
+}
+
+pub(crate) fn isolate_python(cmd: &mut Command) {
+    for key in ["PYTHONPATH", "PYTHONHOME", "ARWEN_ROOT", "GPUWM_PYTHON"] {
+        cmd.env_remove(key);
+    }
+    cmd.env("PYTHONNOUSERSITE", "1").env("PYTHONSAFEPATH", "1");
+    let path = env::var_os("PATH").unwrap_or_default();
+    if let Ok(path) = env::join_paths(std::iter::once(managed_bin()).chain(env::split_paths(&path)))
+    {
+        cmd.env("PATH", path);
+    }
+}
+
+fn launchers(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["gpuwm", "python", "python3"]
+        .into_iter()
+        .map(|name| executable(dir, name))
+}
+
 fn discover(hint: &str, deadline: Instant) -> ArwenEnvironment {
-    let mut candidates = Vec::new();
-    let mut roots = Vec::new();
-    let hint = Path::new(hint);
-    if hint.is_file() {
-        let cli = hint
-            .file_stem()
-            .is_some_and(|s| s.eq_ignore_ascii_case("gpuwm"));
-        candidates.push((hint.to_owned(), cli));
-    } else if hint.is_dir() {
-        roots.push(hint.to_owned());
-    }
-    if let Some(root) = env::var_os("ARWEN_ROOT").filter(|v| !v.is_empty()) {
-        roots.push(root.into());
-    }
-    if let Some(py) = env::var_os("GPUWM_PYTHON").filter(|v| !v.is_empty()) {
-        candidates.push((PathBuf::from(py), false));
-    }
-    let explicit_roots = roots.len();
+    let mut checked = HashSet::new();
+    let mut try_launcher = |path: &Path, repo: Option<&Path>| {
+        if Instant::now() >= deadline || !path.is_file() {
+            return None;
+        }
+        let path = std::path::absolute(path).ok()?;
+        let source = repo.map(std::path::absolute).transpose().ok()?;
+        let cli = path.file_stem()?.eq_ignore_ascii_case("gpuwm");
+        if !checked.insert((path.clone(), source.clone())) || !probe(&path, cli, repo, deadline) {
+            return None;
+        }
+        Some(ArwenEnvironment {
+            available: true,
+            summary: format!("ArWen gpuwm via {}", path.display()),
+            python_exe: (!cli).then(|| path.clone()),
+            gpuwm_cli: cli.then_some(path),
+            arwen_repo: source,
+        })
+    };
     let search: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|d| d.is_absolute() && !d.ends_with("WindowsApps"))
         .collect();
-    if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        for sub in ["arwen-public", "arwen"] {
-            roots.push(Path::new(&home).join(sub));
-        }
-    }
-    let source_index = roots
-        .iter()
-        .position(|root| root.join("gpuwm/cli.py").is_file());
-    let repo = source_index.and_then(|i| std::path::absolute(&roots[i]).ok());
-    let explicit_repo = source_index.is_some_and(|i| i < explicit_roots);
-    for root in &roots {
-        for sub in [
+    let system = || {
+        ["gpuwm", "python", "python3"]
+            .into_iter()
+            .flat_map(|name| search.iter().map(move |dir| executable(dir, name)))
+    };
+    let in_root = |root: &Path| {
+        [
             "",
             ".venv/Scripts",
             ".venv/bin",
@@ -113,53 +148,63 @@ fn discover(hint: &str, deadline: Instant) -> ArwenEnvironment {
             "venv/bin",
             "Scripts",
             "bin",
-        ] {
-            let dir = root.join(sub);
-            for name in ["gpuwm", "python", "python3"] {
-                candidates.push((executable(&dir, name), name == "gpuwm"));
-            }
+        ]
+        .into_iter()
+        .flat_map(|sub| launchers(&root.join(sub)).collect::<Vec<_>>())
+        .collect::<Vec<_>>()
+    };
+    let hint = Path::new(hint);
+    if hint.is_file()
+        && let Some(found) = try_launcher(hint, None)
+    {
+        return found;
+    }
+    if hint.is_dir() {
+        let source = hint.join("gpuwm/cli.py").is_file().then_some(hint);
+        let mut candidates = in_root(hint);
+        if source.is_some() {
+            candidates.extend(system().filter(|p| p.file_stem().is_some_and(|s| s != "gpuwm")));
+        }
+        if let Some(found) = candidates.iter().find_map(|p| try_launcher(p, source)) {
+            return found;
         }
     }
-    for name in ["gpuwm", "python", "python3"] {
-        candidates.extend(
-            search
-                .iter()
-                .map(|d| (executable(d, name), name == "gpuwm")),
-        );
+    // Importing with the venv Python is much cheaper than cold-starting the CLI.
+    let bin = managed_bin();
+    for name in ["python", "python3", "gpuwm"] {
+        if let Some(found) = try_launcher(&executable(&bin, name), None) {
+            return found;
+        }
     }
-    let mut checked = HashSet::new();
-    for (path, cli) in candidates {
-        if Instant::now() >= deadline {
-            break;
+    let mut roots = Vec::new();
+    if let Some(root) = env::var_os("ARWEN_ROOT").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(root));
+    }
+    let explicit = !roots.is_empty();
+    if let Some(home) = env::home_dir() {
+        roots.extend([home.join("arwen-public"), home.join("arwen")]);
+    }
+    let repo = roots
+        .iter()
+        .find(|p| p.join("gpuwm/cli.py").is_file())
+        .and_then(|p| std::path::absolute(p).ok());
+    let candidates = env::var_os("GPUWM_PYTHON")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(roots.iter().flat_map(|root| in_root(root)))
+        .chain(system());
+    for path in candidates {
+        if !explicit && let Some(found) = try_launcher(&path, None) {
+            return found;
         }
-        if !path.is_file() {
-            continue;
-        }
-        // Preserve the invoked path: resolving venv symlinks loses pyvenv.cfg.
-        let Ok(path) = std::path::absolute(path) else {
-            continue;
-        };
-        if !checked.insert(path.clone()) {
-            continue;
-        }
-        // A checkout under HOME must not shadow a working installed package.
-        let source = if !explicit_repo && probe(&path, cli, None, deadline) {
-            None
-        } else if repo.is_some()
-            && Instant::now() < deadline
-            && probe(&path, cli, repo.as_deref(), deadline)
+        if let Some(repo) = &repo
+            && let Some(found) = try_launcher(&path, Some(repo))
         {
-            repo
-        } else {
-            continue;
-        };
-        return ArwenEnvironment {
-            available: true,
-            summary: format!("ArWen gpuwm via {}", path.display()),
-            python_exe: (!cli).then(|| path.clone()),
-            gpuwm_cli: cli.then_some(path),
-            arwen_repo: source,
-        };
+            return found;
+        }
+        if explicit && let Some(found) = try_launcher(&path, None) {
+            return found;
+        }
     }
     ArwenEnvironment {
         arwen_repo: repo,
@@ -346,7 +391,7 @@ fn outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
         }
     }
     paths.sort();
-    for subdir in ["hunt", "forecast"] {
+    for subdir in ["run", "hunt", "forecast"] {
         paths.extend(crate::hrrr_runner::scan_forecast_outputs(
             &dir.join(subdir),
             seen,
@@ -412,7 +457,7 @@ impl Drop for ArwenSupervisedRun {
     }
 }
 
-fn supervise(mut cmd: Command, dir: PathBuf) -> io::Result<ArwenSupervisedRun> {
+pub(crate) fn supervise(mut cmd: Command, dir: PathBuf) -> io::Result<ArwenSupervisedRun> {
     let stdout_log = dir.join("gpuwm.stdout.log");
     let stderr_log = dir.join("gpuwm.stderr.log");
     let events_path = dir.join("events.jsonl");
@@ -612,14 +657,12 @@ pub fn spawn_arwen_run(
         c
     } else if let Some(path) = &env.gpuwm_cli {
         // Derive sibling python executable from venv Scripts/bin directory if gpuwm CLI was matched.
-        let sibling_py = path
-            .parent()
-            .and_then(|dir| {
-                ["python", "python3"]
-                    .into_iter()
-                    .map(|n| executable(dir, n))
-                    .find(|p| p.is_file())
-            });
+        let sibling_py = path.parent().and_then(|dir| {
+            ["python", "python3"]
+                .into_iter()
+                .map(|n| executable(dir, n))
+                .find(|p| p.is_file())
+        });
         if let Some(py) = sibling_py {
             let mut c = quiet_command(&py);
             c.arg(LIVE_WRF_SCRIPT);

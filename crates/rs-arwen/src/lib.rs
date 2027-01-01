@@ -17,7 +17,7 @@ pub mod wrfout_thermo;
 pub use bootstrap::*;
 pub use bridge::{
     ArwenEnvironment, ArwenSupervisedRun, detect_arwen_environment, generate_arwen_launch_script,
-    spawn_arwen_run,
+    managed_arwen_venv_dir, spawn_arwen_run,
 };
 pub use export::{read_vrio_file, write_cfradial_nc, write_vrio_file};
 pub use forward_op::{ForwardGridRef, simulate_nexrad_volume};

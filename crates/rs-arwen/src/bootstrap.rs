@@ -1,5 +1,8 @@
 //! First-run checks and cancellable ArWen installation. Call these on a worker thread.
-use crate::bridge::{ArwenEnvironment, detect_arwen_environment};
+use crate::bridge::{
+    ArwenEnvironment, detect_arwen_environment, isolate_python, managed_arwen_venv_dir,
+    managed_bin, python_path,
+};
 use rs_core::ArwenBootstrapStatus;
 use std::env;
 use std::io::{self, BufRead, BufReader};
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArwenInstallTask {
+    InstallFullStack { target_geog_dir: Option<PathBuf> },
     InstallGpuwmAndSetup,
     RunGpuwmSetupOnly,
     FetchWpsGeog { target_dir: Option<PathBuf> },
@@ -180,6 +184,59 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Locate the optional standalone CLI without running it or importing any packages.
+pub fn detect_woof_rda() -> (bool, String) {
+    let cli = env_path("WOOF_RDA_CLI");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let candidates = cli.into_iter().chain(
+        env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(format!("woof-rda{}", env::consts::EXE_SUFFIX))),
+    );
+    for path in candidates {
+        #[cfg(windows)]
+        if path.to_string_lossy().starts_with(r"\\") {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !path
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            {
+                continue;
+            }
+        }
+        if let Ok(path) = std::path::absolute(path) {
+            return (true, path.display().to_string());
+        }
+    }
+    (false, String::new())
+}
+
+// gpuwm 3.1.5 WRF_DEFAULT_GEOG_DIRS. The two soil textures have separate indexes.
+const WRF_DIRS: [&str; 9] = [
+    "topo_gmted2010_30s",
+    "modis_landuse_20class_30s_with_lakes",
+    "soilgrids/texture_top",
+    "soilgrids/texture_bot",
+    "greenfrac_fpar_modis",
+    "lai_modis_10m",
+    "albedo_modis",
+    "maxsnowalb_modis",
+    "soiltemp_era5_1deg",
+];
+
+fn wrf_indexed(root: &Path) -> bool {
+    WRF_DIRS
+        .iter()
+        .all(|dir| root.join(dir).join("index").is_file())
+}
+
 fn geog_indexed(root: &Path) -> bool {
     root.is_dir()
         && (root.join("geo_em").is_file()
@@ -197,10 +254,12 @@ fn geog_indexed(root: &Path) -> bool {
 pub fn find_wps_geog(custom_hint: &str) -> Option<PathBuf> {
     let hint = custom_hint.trim().trim_matches('"');
     let mut roots = Vec::new();
-    if !hint.is_empty() {
-        roots.push(PathBuf::from(hint));
+    if !hint.is_empty() && geog_indexed(Path::new(hint)) {
+        return Some(PathBuf::from(hint));
     }
     roots.extend(env_path("GPUWM_GEOG_ROOT"));
+    roots.extend(env_path("GPUWM_WPS_GEOG"));
+    roots.extend(env_path("WPS_GEOG"));
     roots.extend(env_path("GPUWM_CASE_DATA_ROOT").map(|p| p.join("WPS_GEOG")));
     if let Some(home) = env::home_dir() {
         for sub in ["Downloads/WPS_GEOG", ".gpuwm/WPS_GEOG", "WPS_GEOG"] {
@@ -217,7 +276,11 @@ pub fn find_wps_geog(custom_hint: &str) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     roots.push(PathBuf::from(r"C:\WPS_GEOG"));
-    roots.into_iter().find(|p| geog_indexed(p))
+    roots
+        .iter()
+        .find(|p| wrf_indexed(p))
+        .cloned()
+        .or_else(|| roots.into_iter().find(|p| geog_indexed(p)))
 }
 
 fn python_in(dir: &Path) -> Option<PathBuf> {
@@ -276,7 +339,7 @@ fn python_for(runtime: &ArwenEnvironment, hint: &str) -> Option<PathBuf> {
 }
 
 fn gpuwm_command(runtime: &ArwenEnvironment, action: &str) -> Result<Command, String> {
-    let cmd = if let Some(cli) = &runtime.gpuwm_cli {
+    let mut cmd = if let Some(cli) = &runtime.gpuwm_cli {
         let mut cmd = quiet_command(cli);
         cmd.arg(action);
         cmd
@@ -286,27 +349,33 @@ fn gpuwm_command(runtime: &ArwenEnvironment, action: &str) -> Result<Command, St
         cmd.args(["-m", "gpuwm.cli", action]);
         cmd
     };
-    with_repo(cmd, runtime)
+    python_path(&mut cmd, runtime.arwen_repo.as_deref());
+    Ok(cmd)
 }
 
-fn with_repo(mut cmd: Command, runtime: &ArwenEnvironment) -> Result<Command, String> {
-    if let Some(repo) = &runtime.arwen_repo {
-        let existing = env::var_os("PYTHONPATH").unwrap_or_default();
-        let paths = std::iter::once(repo.clone())
-            .chain(env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
-        cmd.env(
-            "PYTHONPATH",
-            env::join_paths(paths).map_err(|e| e.to_string())?,
-        );
-    }
-    Ok(cmd)
+fn managed_python() -> PathBuf {
+    managed_bin().join(format!("python{}", env::consts::EXE_SUFFIX))
+}
+
+// A copied command should be safe even in a shell with no venv activated.
+fn pip_recommendation(major: u32) -> String {
+    let py = managed_python().display().to_string();
+    let program = if cfg!(windows) {
+        format!("& '{}'", py.replace('\'', "''"))
+    } else {
+        format!("'{}'", py.replace('\'', "'\\''"))
+    };
+    format!(
+        "{program} -m pip install --require-virtualenv --upgrade \"{}\"",
+        package(major)
+    )
 }
 
 fn package(major: u32) -> &'static str {
     if major >= 13 {
-        "gpuwm[all-cu13]>=3.1.5"
+        "gpuwm[all-cu13]==3.1.5"
     } else {
-        "gpuwm[all-cu12]>=3.1.5"
+        "gpuwm[all-cu12]==3.1.5"
     }
 }
 
@@ -315,10 +384,30 @@ fn package(major: u32) -> &'static str {
 fn parse_doctor(text: &str, status: &mut ArwenBootstrapStatus) -> bool {
     let mut bridges = None;
     let mut reported_geog = None;
-    let mut tables = [false; 3];
+    let mut tables = [None; 3];
+    let mut ready = false;
+    let mut cupy = None;
     let mut seen = false;
     for line in text.lines() {
-        let Some((label, rest)) = line.trim().split_once(char::is_whitespace) else {
+        let line = line.trim();
+        let verdict = line.strip_prefix("gpuwm doctor: ").unwrap_or(line);
+        if verdict == "READY" || verdict.starts_with("READY:") {
+            ready = true;
+            seen = true;
+            continue;
+        }
+        if verdict == "NOT READY" || verdict.starts_with("NOT READY:") {
+            seen = true;
+            continue;
+        }
+        if let Some(version) = line
+            .strip_prefix("gpuwm ")
+            .and_then(|s| s.split_whitespace().next())
+            && version.starts_with(|c: char| c.is_ascii_digit())
+        {
+            status.gpuwm_version = version.to_owned();
+        }
+        let Some((label, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
         let (name, detail) = rest.trim().split_once(':').unwrap_or((rest, ""));
@@ -345,10 +434,10 @@ fn parse_doctor(text: &str, status: &mut ArwenBootstrapStatus) -> bool {
                     status.python_info = format!("Python {}", detail.trim());
                 }
             }
-            "cupy (GPU runtime)" | "cupy" => status.cupy_ok = ok,
-            "thompson tables" => tables[0] = ok,
-            "p3 table" => tables[1] = ok,
-            "noah tables" => tables[2] = ok,
+            "cupy (GPU runtime)" | "cupy" => cupy = Some(ok),
+            "thompson tables" => tables[0] = Some(ok),
+            "p3 table" => tables[1] = Some(ok),
+            "noah tables" => tables[2] = Some(ok),
             "WPS_GEOG" => {
                 if ok && status.geog_path.is_empty() {
                     let path = detail
@@ -359,12 +448,7 @@ fn parse_doctor(text: &str, status: &mut ArwenBootstrapStatus) -> bool {
                         status.geog_path = path.display().to_string();
                     }
                 }
-                // A nonstandard custom directory is outside doctor's
-                // CASE_DATA_ROOT/WPS_GEOG search. Preserve its local check.
-                if status.geog_path.is_empty() || Path::new(&status.geog_path).ends_with("WPS_GEOG")
-                {
-                    status.geog_ok = ok;
-                }
+                status.geog_ok = ok;
             }
             s if s == "bridges" || s.starts_with("bridges (") || s.starts_with("bridge ") => {
                 bridges = Some(bridges.unwrap_or(true) && ok);
@@ -373,8 +457,9 @@ fn parse_doctor(text: &str, status: &mut ArwenBootstrapStatus) -> bool {
         }
         seen = true;
     }
-    status.bridges_ok = bridges == Some(true);
-    status.tables_ok = tables.into_iter().all(|ok| ok);
+    status.cupy_ok = cupy.unwrap_or(ready);
+    status.bridges_ok = bridges.unwrap_or(ready);
+    status.tables_ok = tables.into_iter().all(|ok| ok.unwrap_or(ready));
     seen
 }
 
@@ -391,7 +476,7 @@ fn doctor_output(runtime: &ArwenEnvironment, geog: &str) -> Result<(ExitStatus, 
             );
         if !geog.is_empty() {
             let path = Path::new(geog);
-            cmd.env("GPUWM_GEOG_ROOT", path);
+            cmd.env("GPUWM_GEOG_ROOT", path).env("GPUWM_WPS_GEOG", path);
             if path.ends_with("WPS_GEOG")
                 && let Some(parent) = path.parent()
             {
@@ -413,17 +498,19 @@ fn doctor_output(runtime: &ArwenEnvironment, geog: &str) -> Result<(ExitStatus, 
         let mut cmd = quiet_command(py);
         // 3.1.5 folds successful bridge and table checks in the short report.
         cmd.args(["-m", "gpuwm.doctor", "--source", "hrrr", "--explain"]);
-        let result = run(with_repo(cmd, runtime)?)?;
-        if result
-            .1
-            .lines()
-            .any(|line| line == "gpuwm doctor" || line == "gpuwm doctor: runtime estate")
-        {
+        python_path(&mut cmd, runtime.arwen_repo.as_deref());
+        let result = run(cmd)?;
+        if result.1.lines().any(|line| {
+            line == "gpuwm doctor"
+                || line == "gpuwm doctor: runtime estate"
+                || line.starts_with("gpuwm doctor: READY")
+                || line.starts_with("gpuwm doctor: NOT READY")
+        }) {
             return Ok(result);
         }
     }
     let mut cmd = gpuwm_command(runtime, "doctor")?;
-    cmd.arg("--explain");
+    cmd.args(["--source", "hrrr", "--explain"]);
     run(cmd)
 }
 
@@ -437,15 +524,51 @@ fn doctor(runtime: &ArwenEnvironment, status: &mut ArwenBootstrapStatus) -> Resu
             output.lines().last().unwrap_or("no findings")
         ));
     }
-    if !exit.success() {
-        return Err(output
-            .lines()
-            .rev()
-            .find(|s| s.starts_with("gpuwm doctor:") && s.contains("gap"))
+    let blocked = output.lines().find(|s| {
+        let verdict = s.trim().strip_prefix("gpuwm doctor: ").unwrap_or(s.trim());
+        verdict == "NOT READY" || verdict.starts_with("NOT READY:")
+    });
+    if !exit.success() || blocked.is_some() {
+        // MPAS has a separate static-data verdict. Never hide unrelated blockers.
+        if status.ready_for_real_runs()
+            && output.contains("MISSING WPS_GEOG (MPAS static)")
+            && blocked.is_some_and(|s| s.contains("1 problem "))
+            && output
+                .lines()
+                .any(|s| s.trim_start().starts_with("next: gpuwm fetch-geog"))
+        {
+            return Ok(());
+        }
+        status.gpuwm_ok = false;
+        return Err(blocked
+            .or_else(|| output.lines().find(|s| s.contains("gap(s)")))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("gpuwm doctor: {exit}")));
     }
     Ok(())
+}
+
+// A source checkout can report unrelated installed distribution metadata.
+fn gpuwm_version(runtime: &ArwenEnvironment, py: &Path) -> String {
+    if let Some(repo) = &runtime.arwen_repo
+        && let Ok(project) = std::fs::read_to_string(repo.join("pyproject.toml"))
+        && let Some(version) = project
+            .lines()
+            .find_map(|s| s.trim().strip_prefix("version = "))
+    {
+        return version.trim_matches('"').to_owned();
+    }
+    let mut cmd = quiet_command(py);
+    python_path(&mut cmd, runtime.arwen_repo.as_deref());
+    cmd.args([
+        "-c",
+        "from importlib.metadata import version; print(version('gpuwm'))",
+    ]);
+    capture(cmd, Instant::now() + Duration::from_secs(3))
+        .ok()
+        .filter(|(exit, _)| exit.success())
+        .map(|(_, text)| text.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// Probe without installing or downloading anything.
@@ -455,24 +578,39 @@ pub fn probe_arwen_bootstrap(
 ) -> ArwenBootstrapStatus {
     let runtime = detect_arwen_environment(custom_python_or_dir);
     let cuda_major = detect_cuda_major();
-    let geog = find_wps_geog(custom_geog_root);
+    let hint = custom_geog_root.trim().trim_matches('"');
+    let geog = if hint.is_empty() {
+        find_wps_geog("")
+    } else {
+        Some(PathBuf::from(hint))
+    };
+    let (woof_rda_detected, woof_rda_info) = detect_woof_rda();
+    let checkout_da_path = runtime
+        .arwen_repo
+        .as_ref()
+        .filter(|root| root.join("tools/da_nowcast.py").is_file())
+        .map(|root| root.join("tools/da_nowcast_auto.py"))
+        .filter(|file| file.is_file())
+        .map(|file| file.display().to_string());
     let mut status = ArwenBootstrapStatus {
+        woof_rda_detected,
+        woof_rda_info,
+        checkout_da_path,
         probed: true,
         cuda_major,
         gpuwm_ok: runtime.available,
         gpuwm_info: runtime.summary.clone(),
         python_ok: runtime.available,
-        geog_ok: geog.is_some(),
+        geog_ok: geog.as_deref().is_some_and(wrf_indexed),
         geog_path: geog.map(|p| p.display().to_string()).unwrap_or_default(),
-        recommended_pip_cmd: format!(
-            "python -m pip install --upgrade \"{}\" && gpuwm setup",
-            package(cuda_major)
-        ),
+        recommended_pip_cmd: pip_recommendation(cuda_major),
         ..Default::default()
     };
     if let Some(py) = python_for(&runtime, custom_python_or_dir) {
         status.python_info = py.display().to_string();
-        if !runtime.available {
+        if runtime.available {
+            status.gpuwm_version = gpuwm_version(&runtime, &py);
+        } else {
             let mut cmd = quiet_command(&py);
             cmd.arg("--version");
             if let Ok((exit, version)) = capture(cmd, Instant::now() + Duration::from_secs(2)) {
@@ -534,49 +672,88 @@ fn install_commands(
     runtime: &ArwenEnvironment,
     major: u32,
 ) -> Result<Vec<(&'static str, Command)>, String> {
+    use ArwenInstallTask::*;
+    let mut steps = Vec::new();
+    let managed = matches!(task, InstallFullStack { .. } | InstallGpuwmAndSetup);
+    let venv = managed_arwen_venv_dir();
+    let py = managed_python();
+    if managed {
+        check_destination(&venv, runtime)?;
+        let pip_exe = managed_bin().join(format!("pip{}", env::consts::EXE_SUFFIX));
+        if !py.is_file() || !venv.join("pyvenv.cfg").is_file() || !pip_exe.is_file() {
+            let base = python_for(runtime, "")
+                .filter(|p| !p.starts_with(&venv))
+                .or_else(|| python_for(&ArwenEnvironment::default(), ""));
+            let mut create = if let Some(base) = base {
+                quiet_command(base)
+            } else if cfg!(windows) {
+                let mut launcher = quiet_command("py");
+                launcher.arg("-3");
+                launcher
+            } else {
+                return Err("Install Python 3.11+ with venv support and add it to PATH.".into());
+            };
+            create.args(["-m", "venv"]).arg(&venv);
+            steps.push(("Create ArWen venv", create));
+        }
+        let mut pip = quiet_command(&py);
+        pip.args(["-m", "pip", "install", "--upgrade", package(major)]);
+        pip.env("PIP_REQUIRE_VIRTUALENV", "1").env(
+            "PIP_CONFIG_FILE",
+            if cfg!(windows) { "nul" } else { "/dev/null" },
+        );
+        steps.push(("pip install", pip));
+        let mut setup = quiet_command(&py);
+        setup.args(["-m", "gpuwm.cli", "setup"]);
+        steps.push(("gpuwm setup", setup));
+    }
     match task {
-        ArwenInstallTask::InstallGpuwmAndSetup => {
-            let py = python_for(runtime, "").ok_or("Python was not found")?;
-            check_destination(&py, runtime)?;
-            let mut pip = quiet_command(&py);
-            pip.args(["-m", "pip", "install", "--upgrade", package(major)]);
-            // Use the same interpreter even if the newly installed console
-            // script isn't on PATH. Don't shadow the wheel with a checkout.
-            let mut setup = quiet_command(py);
-            setup.args(["-m", "gpuwm.cli", "setup"]);
-            for cmd in [&mut pip, &mut setup] {
-                cmd.env_remove("PYTHONPATH");
-            }
-            for key in [
-                "PIP_TARGET",
-                "PIP_PREFIX",
-                "PYTHONUSERBASE",
-                "PIP_CACHE_DIR",
-            ] {
-                if let Some(path) = env_path(key) {
-                    check_destination(&path, runtime)?;
-                }
-            }
-            Ok(vec![("pip install", pip), ("gpuwm setup", setup)])
+        RunGpuwmSetupOnly => steps.push(("gpuwm setup", gpuwm_command(runtime, "setup")?)),
+        InstallGpuwmAndSetup => {}
+        InstallFullStack {
+            target_geog_dir: target_dir,
         }
-        ArwenInstallTask::RunGpuwmSetupOnly => {
-            Ok(vec![("gpuwm setup", gpuwm_command(runtime, "setup")?)])
-        }
-        ArwenInstallTask::FetchWpsGeog { target_dir } => {
-            let mut cmd = gpuwm_command(runtime, "fetch-geog")?;
-            if let Some(target) = target_dir.or_else(|| env_path("GPUWM_GEOG_ROOT")) {
+        | FetchWpsGeog { target_dir } => {
+            let mut cmd = if managed {
+                let mut cmd = quiet_command(&py);
+                cmd.args(["-m", "gpuwm.cli", "fetch-geog"]);
+                cmd
+            } else {
+                gpuwm_command(runtime, "fetch-geog")?
+            };
+            cmd.args(["--datasets", "wrf"]);
+            if let Some(target) = target_dir
+                .or_else(|| env_path("GPUWM_GEOG_ROOT"))
+                .or_else(|| env_path("GPUWM_WPS_GEOG"))
+            {
                 check_destination(&target, runtime)?;
                 cmd.arg("--root").arg(target);
             } else if let Some(root) = env_path("GPUWM_CASE_DATA_ROOT") {
                 check_destination(&root.join("WPS_GEOG"), runtime)?;
             }
-            Ok(vec![("gpuwm fetch-geog", cmd)])
+            steps.push(("gpuwm fetch-geog", cmd));
         }
     }
+    if managed {
+        for (_, cmd) in &mut steps {
+            isolate_python(cmd);
+            for key in [
+                "PIP_TARGET",
+                "PIP_PREFIX",
+                "PIP_PYTHON",
+                "PIP_USER",
+                "PYTHONUSERBASE",
+                "PIP_CACHE_DIR",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    Ok(steps)
 }
 
 /// Run one user-selected task. Progress is stage-based; only successful
-/// completion emits 1.0. Static geography is a separate, opt-in download.
+/// completion emits 1.0. Only full setup and explicit geography tasks download WRF data.
 pub fn run_install_task<F>(
     task: ArwenInstallTask,
     env: &ArwenEnvironment,
@@ -672,9 +849,9 @@ mod tests {
         ] {
             assert_eq!(cuda_major_from(header), expected);
         }
-        assert_eq!(package(0), "gpuwm[all-cu12]>=3.1.5");
-        assert_eq!(package(12), "gpuwm[all-cu12]>=3.1.5");
-        assert_eq!(package(14), "gpuwm[all-cu13]>=3.1.5");
+        assert_eq!(package(0), "gpuwm[all-cu12]==3.1.5");
+        assert_eq!(package(12), "gpuwm[all-cu12]==3.1.5");
+        assert_eq!(package(14), "gpuwm[all-cu13]==3.1.5");
     }
 
     // Findings from the 2.6.1 source checkout. Unrelated gaps and the
@@ -693,6 +870,36 @@ gpuwm doctor
   present GPUWM_CASE_DATA_ROOT: C:\Users\drew\Downloads
   MISSING WPS_GEOG: C:\Users\drew\Downloads\WPS_GEOG does not exist  -> gpuwm fetch-geog
 gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
+
+    #[test]
+    fn wheel_verdict_keeps_wrf_independent_of_mesh() {
+        let mut status = ArwenBootstrapStatus {
+            gpuwm_ok: true,
+            ..Default::default()
+        };
+        assert!(parse_doctor(
+            "gpuwm doctor: READY: this machine can run a forecast\ngpuwm 3.1.5 (installed wheel)\n  ok      WPS_GEOG: all 9 WRF datasets indexed\n  MISSING WPS_GEOG (MPAS static): optional",
+            &mut status
+        ));
+        assert_eq!(status.gpuwm_version, "3.1.5");
+        assert!(!status.upgrade_available() && status.ready_for_real_runs());
+        assert!(parse_doctor(
+            "gpuwm doctor: NOT READY: 1 problem stops a forecast\n  MISSING cupy\n  ok      WPS_GEOG: all 9 WRF datasets indexed",
+            &mut status
+        ));
+        assert!(!status.ready_for_real_runs());
+        assert!(parse_doctor("READY", &mut status));
+        assert!(status.ready_for_real_runs());
+        for (v, upgrade) in [
+            ("2.6.1", true),
+            ("3.1.4", true),
+            ("3.1.10", false),
+            ("3.10.0", false),
+        ] {
+            status.gpuwm_version = v.into();
+            assert_eq!(status.upgrade_available(), upgrade);
+        }
+    }
 
     #[test]
     fn real_doctor_findings() {
@@ -760,7 +967,86 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
         fs::remove_file(root.join("alt_landuse/index")).unwrap();
         fs::write(root.join("geo_em"), []).unwrap();
         assert_eq!(find_wps_geog(&hint).as_ref(), Some(&root));
+        for dir in WRF_DIRS {
+            assert!(!wrf_indexed(&root));
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("index"), b"type=continuous").unwrap();
+        }
+        assert!(wrf_indexed(&root));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_and_discovery_order() {
+        // Isolate the simulated HOME, PATH and optional CLI from parallel tests.
+        if let Some(root) = env_path("RS_TEST_USER_DATA") {
+            assert_eq!(
+                managed_arwen_venv_dir(),
+                root.join("VibeRadarIO/arwen-venv")
+            );
+            let runtime = ArwenEnvironment {
+                python_exe: Some(env::current_exe().unwrap()),
+                ..Default::default()
+            };
+            let steps = install_commands(
+                ArwenInstallTask::InstallFullStack {
+                    target_geog_dir: Some(root.join("geog")),
+                },
+                &runtime,
+                12,
+            )
+            .unwrap();
+            assert_eq!(steps.len(), 4);
+            assert!(steps[0].1.get_args().take(2).eq(["-m", "venv"]));
+            assert_eq!(
+                steps[0].1.get_args().last(),
+                Some(managed_arwen_venv_dir().as_os_str())
+            );
+            let executable = |dir: PathBuf, name: &str| {
+                fs::create_dir_all(&dir).unwrap();
+                let path = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+                fs::copy(env::current_exe().unwrap(), &path).unwrap();
+                path
+            };
+            let hint = executable(root.join("path"), "gpuwm");
+            let managed = executable(managed_bin(), "gpuwm");
+            assert_eq!(detect_arwen_environment("").gpuwm_cli, Some(managed));
+            assert_eq!(
+                detect_arwen_environment(hint.to_str().unwrap()).gpuwm_cli,
+                Some(hint)
+            );
+            assert!(!detect_woof_rda().0);
+            let cli = executable(root.join("path"), "woof-rda");
+            assert_eq!(detect_woof_rda(), (true, cli.display().to_string()));
+            return;
+        }
+        let root = env::temp_dir().join(format!("rs arwen fresh {}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let result = quiet_command(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bootstrap::tests::fresh_install_and_discovery_order",
+                "--nocapture",
+            ])
+            .env("RS_TEST_USER_DATA", &root)
+            .env(
+                if cfg!(windows) {
+                    "LOCALAPPDATA"
+                } else {
+                    "XDG_DATA_HOME"
+                },
+                &root,
+            )
+            .env("PATH", root.join("path"))
+            .env_remove("WOOF_RDA_CLI")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
@@ -774,16 +1060,40 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
             ..Default::default()
         };
         let steps = install_commands(InstallGpuwmAndSetup, &runtime, 13).unwrap();
-        assert_eq!(steps.len(), 2);
-        assert!(steps.iter().all(|(_, cmd)| cmd.get_program() == py));
+        let venv_py = managed_bin().join(format!("python{}", env::consts::EXE_SUFFIX));
+        let steps = &steps[steps.len() - 2..];
+        assert!(steps.iter().all(|(_, cmd)| cmd.get_program() == venv_py));
         assert!(steps[0].1.get_args().eq([
             "-m",
             "pip",
             "install",
             "--upgrade",
-            "gpuwm[all-cu13]>=3.1.5"
+            "gpuwm[all-cu13]==3.1.5"
         ]));
         assert!(steps[1].1.get_args().eq(["-m", "gpuwm.cli", "setup"]));
+        let full = install_commands(
+            InstallFullStack {
+                target_geog_dir: Some(env::temp_dir()),
+            },
+            &runtime,
+            12,
+        )
+        .unwrap();
+        let steps = &full[full.len() - 3..];
+        assert!(steps.iter().all(|(_, cmd)| cmd.get_program() == venv_py));
+        assert!(steps[0].1.get_args().any(|v| v == "gpuwm[all-cu12]==3.1.5"));
+        assert!(steps[2].1.get_args().take(6).eq([
+            "-m",
+            "gpuwm.cli",
+            "fetch-geog",
+            "--datasets",
+            "wrf",
+            "--root"
+        ]));
+        assert!(steps.iter().all(|(_, cmd)| {
+            cmd.get_envs()
+                .any(|(k, v)| k == "PYTHONPATH" && v.is_none())
+        }));
         let doctor = gpuwm_command(&runtime, "doctor").unwrap();
         let (_, Some(paths)) = doctor.get_envs().find(|(k, _)| *k == "PYTHONPATH").unwrap() else {
             panic!()
@@ -807,7 +1117,13 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
         let dest = env::temp_dir().join("a path with spaces");
         let steps = fetch(dest.clone()).unwrap();
         let args = steps[0].1.get_args().collect::<Vec<_>>();
-        assert!(args.ends_with(&["fetch-geog".as_ref(), "--root".as_ref(), dest.as_os_str()]));
+        assert!(args.ends_with(&[
+            "fetch-geog".as_ref(),
+            "--datasets".as_ref(),
+            "wrf".as_ref(),
+            "--root".as_ref(),
+            dest.as_os_str()
+        ]));
     }
 
     fn helper(mode: &str) -> Command {
@@ -929,9 +1245,11 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
         } else {
             "cu12"
         };
-        assert_eq!(
-            status.recommended_pip_cmd,
-            format!("python -m pip install --upgrade \"gpuwm[all-{extra}]>=3.1.5\" && gpuwm setup")
+        assert!(status.recommended_pip_cmd.contains("arwen-venv"));
+        assert!(
+            status
+                .recommended_pip_cmd
+                .contains(&format!("gpuwm[all-{extra}]==3.1.5"))
         );
         if !status.geog_path.is_empty() {
             assert!(geog_indexed(Path::new(&status.geog_path)));

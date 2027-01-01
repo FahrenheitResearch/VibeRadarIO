@@ -459,6 +459,7 @@ impl eframe::App for RecastScopeApp {
             telemetry.vram_total_mb as f32 / 1024.0,
         ) {
             self.commands.push(match action {
+                ArwenStudioAction::InstallFullStack => UiCommand::InstallArwenFullStack,
                 ArwenStudioAction::InstallArwenGpuwm => UiCommand::InstallArwenGpuwm,
                 ArwenStudioAction::RunArwenSetup => UiCommand::RunArwenSetup,
                 ArwenStudioAction::DownloadWpsGeog => UiCommand::DownloadWpsGeog,

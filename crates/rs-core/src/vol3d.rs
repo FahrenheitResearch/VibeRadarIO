@@ -360,7 +360,7 @@ impl ArwenLaunchMode {
         match self {
             Self::Hrrr1kmLive => "Live HRRR 1 km + NSSL2",
             Self::ReanalysisHistorical => "Historical Reanalysis",
-            Self::RadarDaLetkf => "ArWen Radar DA (LETKF)",
+            Self::RadarDaLetkf => "Radar DA",
             Self::WatchWrfoutDir => "Watch wrfout Dir",
             Self::HuntStorm => "Hunt Storm (300m/100m)",
         }
@@ -427,6 +427,11 @@ pub struct ArwenRunConfig {
     pub rda_multi_radar: bool,
     /// ArWen Radar DA radial velocity dealiasing (`--dealias`).
     pub rda_dealias: bool,
+    /// Inputs for a standalone WOOF-RDA 4D-Var cycle.
+    #[serde(default)]
+    pub rda_mesh_receipt: String,
+    #[serde(default)]
+    pub rda_obs_dir: String,
 }
 
 fn default_hunt_minutes() -> u32 {
@@ -467,6 +472,8 @@ impl Default for ArwenRunConfig {
             rda_leg_seconds: 900,
             rda_multi_radar: true,
             rda_dealias: true,
+            rda_mesh_receipt: String::new(),
+            rda_obs_dir: String::new(),
         }
     }
 }
@@ -480,6 +487,10 @@ pub struct ArwenBootstrapStatus {
     pub python_info: String,
     pub gpuwm_ok: bool,
     pub gpuwm_info: String,
+    pub gpuwm_version: String,
+    pub woof_rda_detected: bool,
+    pub woof_rda_info: String,
+    pub checkout_da_path: Option<String>,
     pub cupy_ok: bool,
     pub cuda_major: u32,
     pub bridges_ok: bool,
@@ -495,9 +506,32 @@ pub struct ArwenBootstrapStatus {
 }
 
 impl ArwenBootstrapStatus {
-    /// True when ArWen has everything needed to launch real HRRR/Reanalysis/ArWen Radar DA forecasts immediately.
+    pub fn upgrade_available(&self) -> bool {
+        let mut parts = self.gpuwm_version.trim_start_matches('v').split('.');
+        let mut version = [0; 3];
+        for part in &mut version {
+            let Some(raw) = parts.next() else { break };
+            let Ok(n) = raw
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("")
+                .parse::<u32>()
+            else {
+                return false;
+            };
+            *part = n;
+        }
+        version < [3, 1, 5]
+    }
+
+    /// The public forecast runtime is independent of optional radar assimilation.
     pub fn ready_for_real_runs(&self) -> bool {
-        self.gpuwm_ok && self.cupy_ok && self.bridges_ok && self.tables_ok && self.geog_ok
+        self.gpuwm_ok
+            && self.cupy_ok
+            && self.bridges_ok
+            && self.tables_ok
+            && self.geog_ok
+            && !self.upgrade_available()
     }
 }
 

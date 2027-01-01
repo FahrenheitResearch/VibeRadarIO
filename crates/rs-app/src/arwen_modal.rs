@@ -24,6 +24,7 @@ pub enum ArwenStudioAction {
     SwitchToLiveRadar,
     ProbeExternalArwen,
     CopyTilesToml(String),
+    InstallFullStack,
     InstallArwenGpuwm,
     RunArwenSetup,
     DownloadWpsGeog,
@@ -31,6 +32,8 @@ pub enum ArwenStudioAction {
 }
 
 const ACTION_HEIGHT: f32 = 36.0;
+const FULL_SETUP: &str = "One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)";
+const DA_MISSING: &str = "WOOF-RDA 4D-Var (woof-rda) is not installed on this machine. Use HRRR 1 km or Hunt 300m/100m for consumer NVIDIA GPUs.";
 
 /// Edit the run configuration in place and return the requested host operation, if any.
 pub fn draw_arwen_studio_modal_v2(
@@ -131,7 +134,7 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
     use ArwenStudioAction::*;
     let health = &status.bootstrap;
     let mut action = None;
-    section_header(ui, "RUNTIME HEALTH");
+    section_header(ui, "ArWen 3.1.5 Runtime Health");
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         if health.probing {
@@ -141,6 +144,12 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
             });
             return;
         }
+        let upgrade = health.upgrade_available();
+        let version = match health.gpuwm_version.as_str() {
+            "" => "gpuwm".into(),
+            v if upgrade => format!("gpuwm {v} (upgrade available)"),
+            v => format!("gpuwm {v}"),
+        };
         let cuda = if health.cuda_major > 0 {
             format!("CuPy CUDA {}", health.cuda_major)
         } else {
@@ -149,7 +158,7 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
         ui.horizontal_wrapped(|ui| {
             for (name, ok, detail) in [
                 ("Python", health.python_ok, health.python_info.as_str()),
-                ("ArWen (gpuwm)", health.gpuwm_ok, health.gpuwm_info.as_str()),
+                (version.as_str(), health.gpuwm_ok && !upgrade, health.gpuwm_info.as_str()),
                 (cuda.as_str(), health.cupy_ok, ""),
                 (
                     "Bridges & Tables",
@@ -205,73 +214,39 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
             ui.add(Label::new(RichText::new(&health.install_stage).small()).truncate())
                 .on_hover_text(health.install_log.join("\n"));
         }
-        if health.gpuwm_ok
-            && !health.cupy_ok
-            && let Some(error) = &health.last_error
-            && error.contains("timed out")
-        {
-            ui.colored_label(
-                ACCENT_WARN_SMW,
-                "Runtime check timed out. Choose Probe ArWen to retry.",
-            );
-            return;
-        }
-        let install = !health.gpuwm_ok || !health.cupy_ok;
-        let setup = !health.bridges_ok || !health.tables_ok;
-        let cuda = cuda_package(health);
-        if !install && ui.small_button("Upgrade ArWen").on_hover_text(&health.recommended_pip_cmd).clicked() {
-            action = Some(InstallArwenGpuwm);
-        }
         if health.ready_for_real_runs() {
-            pill_badge(
-                ui,
-                "Ready · HRRR / NSSL2 / Radar DA (LETKF)",
-                BG_CANVAS,
-                ACCENT_WARN_FFW,
-            );
+            pill_badge(ui, "Ready · HRRR / Reanalysis / Hunt", BG_CANVAS, ACCENT_WARN_FFW);
         } else {
-            let (label, command, hint) = if install {
-                (
-                    format!("Install ArWen (CUDA {cuda})"),
-                    InstallArwenGpuwm,
-                    "Install gpuwm and CuPy, then run gpuwm setup",
-                )
-            } else if setup {
-                (
-                    "Run gpuwm setup (Bridges + Tables)".into(),
-                    RunArwenSetup,
-                    "gpuwm setup",
-                )
-            } else {
-                (
-                    "Download WPS_GEOG (~2 GB one-time)".into(),
-                    DownloadWpsGeog,
-                    "gpuwm fetch-geog",
-                )
-            };
-            ui.horizontal(|ui| {
-                let button = Button::new(RichText::new(label).strong().color(BG_CANVAS))
-                    .fill(ACCENT_CYAN)
-                    .min_size(vec2(0.0, 28.0));
-                if ui.add(button).on_hover_text(hint).clicked() {
-                    action = Some(command);
-                }
-                if install {
-                    let pip = if health.recommended_pip_cmd.is_empty() {
-                        format!("python -m pip install --upgrade \"gpuwm[all-cu{cuda}]>=3.1.5\" && gpuwm setup")
-                    } else {
-                        health.recommended_pip_cmd.clone()
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Copy pip command").clicked() {
-                            ui.ctx().copy_text(pip.clone());
-                        }
-                        ui.add(Label::new(RichText::new(&pip).monospace().small()).truncate())
-                            .on_hover_text(pip);
-                    });
-                }
-            });
+            let button = Button::new(RichText::new(FULL_SETUP).strong().color(BG_CANVAS))
+                .fill(ACCENT_WARN_FFW).min_size(vec2(ui.available_width(), 32.0));
+            if ui.add_enabled(!status.running, button)
+                .on_hover_text("Create a private Python environment, install gpuwm and CuPy, stage bridges and tables, then fetch WRF geography.")
+                .clicked() {
+                action = Some(InstallFullStack);
+            }
         }
+        ui.horizontal_wrapped(|ui| {
+            let install = if upgrade { "Upgrade to ArWen 3.1.5" } else { "Install ArWen 3.1.5" };
+            if (!health.ready_for_real_runs() || upgrade)
+                && ui.add_enabled(!status.running, Button::new(install))
+                    .on_hover_text(format!("Managed venv · gpuwm[all-cu{}]==3.1.5 + setup", cuda_package(health)))
+                    .clicked() {
+                action = Some(InstallArwenGpuwm);
+            }
+            let available = health.gpuwm_ok || !health.gpuwm_version.is_empty();
+            if ui.add_enabled(available && !status.running, Button::new("Run gpuwm setup"))
+                .on_hover_text("Stage bridges and Thompson, P3 and Noah tables").clicked() {
+                action = Some(RunArwenSetup);
+            }
+            if ui.add_enabled(available && !status.running, Button::new("Download WRF Geog"))
+                .on_hover_text("gpuwm fetch-geog --datasets wrf").clicked() {
+                action = Some(DownloadWpsGeog);
+            }
+            if !health.recommended_pip_cmd.is_empty()
+                && ui.small_button("Copy pip command").on_hover_text(&health.recommended_pip_cmd).clicked() {
+                ui.ctx().copy_text(health.recommended_pip_cmd.clone());
+            }
+        });
         if let Some(error) = &health.last_error {
             ui.add(Label::new(RichText::new(error).color(ACCENT_WARN_SMW)).truncate())
                 .on_hover_text(error);
@@ -393,7 +368,7 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
             }
             HuntStorm => hunt_controls(ui, cfg),
             ReanalysisHistorical => historical_controls(ui, cfg),
-            RadarDaLetkf => rda_controls(ui, cfg),
+            RadarDaLetkf => rda_controls(ui, cfg, &status.bootstrap),
             WatchWrfoutDir => {
                 ui.label(
                     "Stream wrfout_d0* files from an ArWen or WRF forecast into 2D, 3D and RHI.",
@@ -609,8 +584,53 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     });
 }
 
-fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
-    use ArwenInitSource::{Gfs, Hrrr};
+fn rda_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, health: &ArwenBootstrapStatus) {
+    use ArwenInitSource::{Gfs, Hrrr, Rrfs};
+    ui.label("WOOF-RDA is a separate proprietary 4D-Var package for gpuwm-hex. Its woof-rda CLI targets GPUs with 32–96 GB of VRAM.");
+    if health.woof_rda_detected {
+        ui.colored_label(ACCENT_WARN_FFW, &health.woof_rda_info);
+        if !matches!(cfg.init_source, Hrrr | Rrfs) {
+            cfg.init_source = Hrrr;
+        }
+        if cfg.reanalysis_cycle_utc == "latest" {
+            cfg.reanalysis_cycle_utc.clear();
+        }
+        ui.horizontal(|ui| {
+            ui.strong("4D-Var background");
+            ui.selectable_value(&mut cfg.init_source, Hrrr, "HRRR");
+            ui.selectable_value(&mut cfg.init_source, Rrfs, "RRFS");
+            cycle_input(ui, "Analysis UTC", &mut cfg.reanalysis_cycle_utc);
+        });
+        for (name, path, hint) in [
+            (
+                "Mesh receipt",
+                &mut cfg.rda_mesh_receipt,
+                "mesh_receipt.json",
+            ),
+            (
+                "Observations",
+                &mut cfg.rda_obs_dir,
+                "WOOF-RDA observations directory",
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.add(
+                    TextEdit::singleline(path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(hint),
+                );
+            });
+        }
+        return;
+    }
+    let Some(path) = &health.checkout_da_path else {
+        if !health.probing {
+            ui.colored_label(ACCENT_WARN_SMW, DA_MISSING);
+        }
+        return;
+    };
+    ui.colored_label(ACCENT_WARN_FFW, format!("Checkout LETKF · {path}"));
     if !matches!(cfg.init_source, Hrrr | Gfs) {
         cfg.init_source = Hrrr;
     }
@@ -839,6 +859,16 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
             .is_empty()
             .then_some("Enter a wrfout directory.");
     }
+    if cfg.launch_mode == RadarDaLetkf {
+        if !health.woof_rda_detected && health.checkout_da_path.is_none() {
+            return Some(DA_MISSING);
+        }
+        if health.woof_rda_detected
+            && (cfg.rda_mesh_receipt.trim().is_empty() || cfg.rda_obs_dir.trim().is_empty())
+        {
+            return Some("Choose a mesh receipt and observations directory.");
+        }
+    }
     let cycle = &cfg.reanalysis_cycle_utc;
     let historical = cfg.launch_mode == ReanalysisHistorical
         || (matches!(cfg.launch_mode, RadarDaLetkf | HuntStorm) && cycle != "latest");
@@ -855,6 +885,19 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     }
     if health.probing {
         return Some("Checking the ArWen runtime…");
+    }
+    if cfg.launch_mode == RadarDaLetkf && health.woof_rda_detected {
+        return health.installing.then_some("Wait for setup to finish.");
+    }
+    if cfg.launch_mode != RadarDaLetkf
+        && (health.gpuwm_version.starts_with("1.") || health.gpuwm_version.starts_with("0."))
+    {
+        return Some("This checkout predates gpuwm prep and sim. Upgrade to ArWen 3.1.5.");
+    }
+    if health.upgrade_available()
+        && (cfg.launch_mode == HuntStorm || cfg.physics == ArwenPhysicsSuite::HrrrNext)
+    {
+        return Some("Upgrade to ArWen 3.1.5 for Hunt or HRRR-Next.");
     }
     // gpuwm hunt and go fetch regional geography on demand.
     let regional = cfg.launch_mode == HuntStorm
@@ -1100,7 +1143,7 @@ mod tests {
     #[test]
     fn copies_the_probe_recommendation_verbatim() {
         let mut app = Studio::new();
-        let command = "python -m pip install --upgrade \"gpuwm[all-cu12]>=3.1.5\" && gpuwm setup";
+        let command = "'/data/arwen-venv/bin/python' -m pip install --require-virtualenv --upgrade \"gpuwm[all-cu12]==3.1.5\"";
         app.status.bootstrap.recommended_pip_cmd = command.into();
         let (out, _) = app.frame(vec![]);
         let (out, action) = app.frame(Studio::click_events(&out, "Copy pip command"));
@@ -1196,6 +1239,9 @@ mod tests {
             assert_eq!(app.cfg.init_source, source);
         }
         app.click("Radar DA");
+        assert!(app.text().contains("WOOF-RDA 4D-Var"));
+        assert_eq!(app.click("Launch ArWen Radar DA"), None);
+        app.status.bootstrap.checkout_da_path = Some("tools/da_nowcast_auto.py".into());
         assert_eq!(app.cfg.launch_mode, RadarDaLetkf);
         assert_eq!(app.cfg.init_source, ArwenInitSource::Hrrr);
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
@@ -1253,35 +1299,19 @@ mod tests {
         assert_eq!(app.click("Launch Live HRRR"), None);
         app.status.bootstrap.probing = false;
         assert_eq!(app.click("Probe ArWen"), Some(ProbeExternalArwen));
-        for cuda in [13, 12] {
-            app.status.bootstrap.cuda_major = cuda;
-            assert_eq!(
-                app.click(&format!("Install ArWen (CUDA {cuda})")),
-                Some(InstallArwenGpuwm)
-            );
-            assert!(app.text().contains(&format!("gpuwm[all-cu{cuda}]")));
-        }
+        assert_eq!(app.click(FULL_SETUP), Some(InstallFullStack));
+        assert_eq!(app.click("Install ArWen 3.1.5"), Some(InstallArwenGpuwm));
         app.status.bootstrap.gpuwm_ok = true;
-        assert_eq!(
-            app.click("Install ArWen (CUDA 12)"),
-            Some(InstallArwenGpuwm)
-        );
+        app.status.bootstrap.gpuwm_version = "2.6.1".into();
+        assert!(app.text().contains("gpuwm 2.6.1 (upgrade available)"));
+        assert_eq!(app.click("Upgrade to ArWen 3.1.5"), Some(InstallArwenGpuwm));
+        app.status.bootstrap.gpuwm_version = "3.1.5".into();
         app.status.bootstrap.cupy_ok = true;
-        assert_eq!(
-            app.click("Run gpuwm setup (Bridges + Tables)"),
-            Some(RunArwenSetup)
-        );
+        assert_eq!(app.click("Run gpuwm setup"), Some(RunArwenSetup));
         app.status.bootstrap.bridges_ok = true;
-        assert_eq!(
-            app.click("Run gpuwm setup (Bridges + Tables)"),
-            Some(RunArwenSetup)
-        );
         app.status.bootstrap.tables_ok = true;
         assert!(app.text().contains("WPS_GEOG path"));
-        assert_eq!(
-            app.click("Download WPS_GEOG (~2 GB one-time)"),
-            Some(DownloadWpsGeog)
-        );
+        assert_eq!(app.click("Download WRF Geog"), Some(DownloadWpsGeog));
         let b = &mut app.status.bootstrap;
         b.installing = true;
         b.install_progress = 0.42;
@@ -1294,11 +1324,22 @@ mod tests {
         assert_eq!(app.click("Cancel"), Some(CancelBootstrap));
         app.status.bootstrap.installing = false;
         app.status.bootstrap.geog_ok = true;
-        assert_eq!(app.click("Upgrade ArWen"), Some(InstallArwenGpuwm));
-        assert!(
-            app.text()
-                .contains("Ready · HRRR / NSSL2 / Radar DA (LETKF)")
-        );
+        assert!(!app.text().contains(FULL_SETUP));
+        assert!(app.text().contains("Ready · HRRR / Reanalysis / Hunt"));
+    }
+
+    #[test]
+    fn standalone_radar_da_needs_its_own_cycle_inputs() {
+        let mut app = Studio::new();
+        app.status.bootstrap.woof_rda_detected = true;
+        app.status.bootstrap.woof_rda_info = "/opt/bin/woof-rda".into();
+        app.click("Radar DA");
+        assert!(app.text().contains("/opt/bin/woof-rda"));
+        assert_eq!(app.click("Launch ArWen Radar DA"), None);
+        app.cfg.rda_mesh_receipt = "mesh.json".into();
+        app.cfg.rda_obs_dir = "obs".into();
+        app.cfg.reanalysis_cycle_utc = "2024-05-21 18:15Z".into();
+        assert_eq!(app.click("Launch ArWen Radar DA"), Some(StartSim));
     }
 
     #[test]

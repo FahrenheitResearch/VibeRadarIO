@@ -1,4 +1,4 @@
-# VibeRadarIO v0.2.0
+# VibeRadarIO v0.2.1
 
 Compare live and archived radar, inspect storms in 3D, or run ArWen forecasts on Windows and Linux. The workstation supports 467 radar sites, synchronized maps, vertical cross-sections and GPU-accelerated rendering.
 
@@ -21,6 +21,8 @@ VibeRadarIO runs on the CPU with Rayon. On NVIDIA systems it loads the CUDA driv
 
 On launch, the app streams up to 180 archived KTLX volumes from the **May 20, 2013 Moore, Oklahoma EF5 outbreak**. Press **`Space`** to pause, **`4`** to compare four products, or **`Ctrl+K`** to pick a live radar.
 
+For a local forecast, press **A** and choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. You’ll need an NVIDIA GPU, a CUDA 12 or 13 compatible driver and Python 3.11+ on your PATH with `venv` and pip available. On Debian or Ubuntu, install `python3-venv` if needed.
+
 ## Explore a storm in 3D
 
 **3D volumetric CUDA PTX ray-marching.** Press **`3`** to cycle through **2D → split view → 3D**. Drag to orbit, scroll to zoom, and double-click to reset the camera. Gradient lighting reveals the shape of the storm. In **3D Controls**, move **Slice X**, **Slice Y**, or **Ceiling Z** to cut away the outer echoes and inspect the core.
@@ -42,21 +44,32 @@ Use synchronized panes to compare products at the same time and location. The fi
 
 ## ArWen forecasts and radar assimilation
 
-Press **A** to open **ArWen Studio**. A background check reports Python, [ArWen (gpuwm)](https://github.com/FahrenheitResearch/arwen), CuPy and CUDA, physics bridges, tables and WPS_GEOG. Choose **Probe ArWen** after changing the Python or geography path.
+Press **A** to open **ArWen Studio**. The runtime card shows the detected [gpuwm version](https://pypi.org/project/gpuwm/3.1.5/), Python, CuPy, CUDA, physics bridges, tables and geography. Choose **Probe ArWen** after changing a path.
 
-### One-click installer
+### One-click setup
 
-On a system with Python and an NVIDIA GPU, choose **Install ArWen** to install the CUDA-specific package and run `gpuwm setup`. If only bridges or tables are missing, choose **Run gpuwm setup**. **Download WPS_GEOG** runs `gpuwm fetch-geog` as a separate download. Follow progress in Studio or cancel the current task. Each task ends with a fresh runtime check.
+Choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. Studio creates a private Python environment, installs `gpuwm[all-cu12]==3.1.5` or `gpuwm[all-cu13]==3.1.5` for the detected driver and runs `gpuwm setup` for prebuilt bridges and Thompson, P3 and Noah tables. Then `gpuwm fetch-geog --datasets wrf` downloads only regional WRF geography. The ~1.3 GB download expands to about 18 GB of geography. Allow additional space for Python wheels and forecast output.
+
+- **Windows** uses `%LOCALAPPDATA%\VibeRadarIO\arwen-venv`.
+- **Linux** uses `$XDG_DATA_HOME/VibeRadarIO/arwen-venv` or `$HOME/.local/share/VibeRadarIO/arwen-venv`.
+
+Leave the gpuwm path blank to prefer this environment over PATH and local source trees. An explicit path takes priority. **Upgrade to ArWen 3.1.5** installs into the managed environment and leaves system Python and existing checkouts alone. **Run gpuwm setup** and **Download WRF Geog** are available separately. Studio shows progress, supports cancellation and checks readiness again after each task.
+
+For HRRR, reanalysis and Hunt, Studio resolves the cycle and calls `gpuwm domain` to write `forecast.toml` with your physics, output cadence and tile settings. It runs `gpuwm go` for ordinary forecasts or `gpuwm hunt` for moving nests, then reads nested WRF history as it arrives. The public forecast modes need no MPAS static archive.
 
 | Mode | Inputs and output |
 | --- | --- |
 | **HRRR 1 km** | Start from the latest HRRR cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
 | **Hunt Storm (300 m / 100 m moving nests)** | With `gpuwm 3.1.5`, track up to three rotating storms from an HRRR or GFS forecast for a set duration or their full lifetime. |
 | **Reanalysis** | Select HRRR, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
-| **Radar DA (LETKF)** | Assimilate NEXRAD observations with an HRRR or GFS background. Choose continuous cycling or a historical window end, ensemble size and free forecast legs. Studio reports cycle and member progress. |
+| **Radar DA** | Optional WOOF-RDA 4D-Var or the LETKF tools from a selected ArWen checkout. Launch stays disabled when neither is available. |
 | **Watch Dir** | Follow an existing output folder without running a forecast. NetCDF-3 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
 
 Choose **HRRR-Next (TEMPO wet hail)** in the Physics suite dropdown to use experimental TEMPO microphysics with MYNN-EDMF, RUC and RRTMG.
+
+### Optional Radar DA
+
+**WOOF-RDA** is a separate proprietary 4D-Var package for `gpuwm-hex` targeting GPUs with 32–96 GB of VRAM. Set `WOOF_RDA_CLI` to the executable or put `woof-rda` on PATH. Studio shows the detected path. Supply the mesh receipt, observations directory, analysis time in UTC and HRRR or RRFS background for a cycle. A selected checkout with `tools/da_nowcast_auto.py` and `tools/da_nowcast.py` also supports LETKF cycling when the standalone CLI is absent. For consumer NVIDIA GPUs, start with **HRRR 1 km** or **Hunt 300m/100m**.
 
 ### Real-time SPC-style mesoanalysis and soundings
 

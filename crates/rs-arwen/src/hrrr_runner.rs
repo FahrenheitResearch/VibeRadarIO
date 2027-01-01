@@ -1,7 +1,8 @@
 //! Real-data ArWen forecasts and moving storm nests. The Python environment that
 //! prepares the domain also owns its physics registry and evidence formats.
 
-use crate::{ArwenEnvironment, ArwenSupervisedRun, render_arwen_tiles_toml, spawn_arwen_run};
+use crate::bridge::{python_path, quiet_command, supervise};
+use crate::{ArwenEnvironment, ArwenSupervisedRun, render_arwen_tiles_toml};
 use rs_core::{ArwenInitSource, ArwenLaunchMode, ArwenRunConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,7 +80,14 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
     // off. Reuse just its table, never its example GFS cycle or physics.
     let rendered = render_arwen_tiles_toml(cfg);
     let (_, tiles) = rendered.rsplit_once("[tiles]").expect("tile_plan schema");
-    let geog = cfg.geog_root.trim();
+    let hint = cfg.geog_root.trim().trim_matches('"');
+    let geog = if hint.is_empty() {
+        crate::find_wps_geog("")
+            .map(|p| absolute(&p))
+            .unwrap_or_default()
+    } else {
+        absolute(Path::new(hint))
+    };
     let settings = json!({
         "root": absolute(work_dir),
         "plan": HrrrRunPlanSummary::from(cfg),
@@ -90,7 +98,7 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
         "hunt_minutes": cfg.hunt_minutes,
         "hunt_storms": cfg.hunt_storms,
         "scan_minutes": cfg.scan_interval_min,
-        "geog": if geog.is_empty() { PathBuf::new() } else { absolute(Path::new(geog)) },
+        "geog": geog,
         "tiles": format!("[tiles]{tiles}"),
     });
     // A JSON string literal prevents paths or user-entered cycles from
@@ -119,7 +127,8 @@ ROOT = Path(CFG["root"])
 DATA = ROOT / "data"
 PREPARED = ROOT / "prepared"
 OUT = ROOT / "wrfout"
-CONFIG = ROOT / ("storms.toml" if CFG["hunt"] else "experiment.toml")
+CONFIG = ROOT / "experiment.toml"
+FORECAST = ROOT / "forecast.toml"
 WPS = ROOT / "namelist.wps"
 PLAN = CFG["plan"]
 SOURCE = PLAN["source"]
@@ -134,57 +143,48 @@ def emit(stage, message, event="stage", **details):
 
 
 def resolve_cycle(seconds, probe):
-    from gpuwm.fetch import parse_cycle, resolve_latest_cycle
-    from gpuwm.hrrr_forecast import hrrr_cycle_horizon
-
     request = PLAN["cycle_utc"]
     hours = math.ceil(seconds / 3600)
     if request.lower() != "latest":
         cycle = datetime.strptime(request, CYCLE_FORMAT)
         if cycle.strftime(CYCLE_FORMAT) != request:
             raise ValueError("Use YYYY-MM-DD HH:00Z for the UTC cycle")
-        parse_cycle(cycle.strftime("%Y-%m-%dT%H"), SOURCE)
-    else:
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        return cycle
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if probe:
+        from gpuwm.fetch import resolve_latest_cycle
         if SOURCE == "era5":
-            # ERA5T has a publication delay and must cover the END too.
-            return resolve_latest_cycle(SOURCE, hours, now=now - timedelta(hours=hours))
-        hour = now.replace(minute=0, second=0, microsecond=0)
-        try:
-            from gpuwm.da.background import plan_background_cycle
-            cycle = plan_background_cycle(
-                SOURCE, init=hour, now=now, run_seconds=seconds).cycle
-        except (ImportError, ValueError) as error:
-            # A long forecast from f00 may fit an extended HRRR cycle
-            # even when a forecast initialized at the current hour cannot.
-            cycle = hour - timedelta(hours=2)
-            if SOURCE == "gfs" or hours > 18:
-                cycle -= timedelta(hours=cycle.hour % 6)
-            emit("resolve", f"{error}. Fallback candidate {cycle:{CYCLE_FORMAT}}")
-        if probe:
-            # The planner estimates lag. The fetcher's HEAD probes check
-            # the last required objects and fetch rechecks named cycles.
-            try:
-                cycle = resolve_latest_cycle(SOURCE, hours, now=now)
-            except (OSError, RuntimeError, ValueError) as error:
-                emit("resolve", f"{error}. Fetch must verify {cycle:{CYCLE_FORMAT}}")
-    if SOURCE == "hrrr" and hours > hrrr_cycle_horizon(cycle):
-        raise ValueError("This HRRR cycle cannot cover the run. Choose 00/06/12/18Z.")
+            now -= timedelta(hours=hours)
+        return resolve_latest_cycle(SOURCE, hours, now=now)
+    # Offline domain preview only. Never substitute an estimate for a published cycle.
+    cycle = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+    if SOURCE == "gfs" or hours > 18:
+        cycle -= timedelta(hours=cycle.hour % 6)
     return cycle
 
 
-def geography():
-    from gpuwm.doctor import geography_gaps
-    from gpuwm.geog_assets import default_geog_root
+def legacy_checkout():
+    import gpuwm
+    project = Path(gpuwm.__file__).resolve().parents[1] / "pyproject.toml"
+    if project.is_file():
+        version = tomllib.loads(project.read_text(encoding="utf-8")).get("project", {}).get("version", "")
+        major = version.partition(".")[0]
+        if major in ("0", "1"):
+            raise ValueError("This checkout predates gpuwm prep and sim. Upgrade to ArWen 3.1.5.")
+        return major == "2"
+    return False
 
-    choices = [CFG["geog"]] if CFG["geog"] else [
-        os.getenv("GPUWM_GEOG_ROOT"), os.getenv("WPS_GEOG"),
-        default_geog_root(), Path.home() / "Downloads" / "WPS_GEOG"]
-    for value in filter(None, choices):
-        path = Path(value).expanduser().resolve()
-        if path.is_dir() and not geography_gaps(path):
-            return path
-    return None
+
+def geography():
+    value = CFG["geog"] or os.getenv("GPUWM_GEOG_ROOT") or os.getenv("WPS_GEOG")
+    if not value:
+        from gpuwm.geog_assets import default_geog_root
+        value = default_geog_root()
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        return None
+    os.environ.update(GPUWM_GEOG_ROOT=str(path), GPUWM_WPS_GEOG=str(path))
+    return path
 
 
 def hrrr_inputs(exp):
@@ -209,19 +209,36 @@ def hrrr_inputs(exp):
     route.verify_round_trip(exp, WPS, paths["namelist_input"])
 
 
-def severe_diagnostics(text):
-    # Update the wizard's [shared] table without duplicating an existing key.
-    if "enable_severe_diagnostics" in tomllib.loads(text)["shared"]:
-        return re.sub(r"(?m)^enable_severe_diagnostics\s*=.*$",
-                      "enable_severe_diagnostics = true", text)
-    return text.replace("[shared]\n", "[shared]\nenable_severe_diagnostics = true\n", 1)
+def patch_forecast(seconds, interval):
+    # Keep the wizard's projection, fetch hints and named-suite physics intact.
+    text = FORECAST.read_text(encoding="utf-8")
+    values = {"[shared]": {"enable_severe_diagnostics": "true"},
+              "[[domain]]": {"history_interval_s": f"{interval}.0"},
+              "[experiment]": {"run_seconds": f"{seconds}.0"}}
+    if not CFG["suite"]:
+        values["[shared]"]["mp_physics"] = str(CFG["mp"])
+    lines = []
+    section = None
+    for line in text.splitlines():
+        header = line.partition('#')[0].strip()
+        if re.fullmatch(r"\[\[?[\w.-]+\]\]?", header):
+            section = header
+            if section != "[tiles]":
+                lines.append(line)
+                for key, value in values.get(section, {}).items():
+                    lines.append(f"{key} = {value}")
+        elif section != "[tiles]" and line.partition("=")[0].strip() not in values.get(section, {}):
+            lines.append(line)
+    text = "\n".join(lines).rstrip() + "\n\n" + CFG["tiles"]
+    config = tomllib.loads(text)
+    if "domain" not in config or "shared" not in config:
+        raise ValueError("gpuwm domain did not emit a WRF forecast")
+    FORECAST.write_bytes(text.encode("utf-8"))
 
 
-def hunt_domain(cycle, seconds, interval):
-    if SOURCE not in ("hrrr", "gfs"):
-        raise ValueError("Hunt requires HRRR or GFS")
-    if not 1 <= CFG["hunt_storms"] <= 3 or (CFG["hunt_minutes"] and
-                                            not 10 <= CFG["hunt_minutes"] <= 180):
+def native_domain(cycle, seconds, interval, preview):
+    if CFG["hunt"] and (not 1 <= CFG["hunt_storms"] <= 3 or
+                        (CFG["hunt_minutes"] and not 10 <= CFG["hunt_minutes"] <= 180)):
         raise ValueError("Choose 1-3 storms and 10-180 minutes or Full Storm")
     lat, lon = CFG["center"]
     dx = PLAN["dx_m"] / 1000
@@ -232,22 +249,27 @@ def hunt_domain(cycle, seconds, interval):
     if CFG["suite"]:
         args += ["--physics-suite", CFG["suite"]]
     else:
+        # Size the domain and generate companion namelists for this physics profile.
         args += ["--physics-profile", PLAN["physics_profile"]]
-    if CFG["geog"]:
-        args += ["--geog-root", CFG["geog"]]
-    run("domain", [*args, "--out", CONFIG.name])
-    text = severe_diagnostics(CONFIG.read_text(encoding="utf-8"))
-    if "tiles" not in tomllib.loads(text):
-        text += "\n" + CFG["tiles"]
-    CONFIG.write_bytes(text.encode("utf-8"))
+    if preview:
+        # Permit offline config validation on hosts without a GPU.
+        args += ["--vram-gib", "24"]
+    run("domain", [*args, "--out", FORECAST.name])
+    patch_forecast(seconds, interval)
 
 
-def hunt():
-    args = [*CLI, "hunt", CONFIG.name, "--outdir", ROOT / "hunt"]
-    if CFG["hunt_minutes"]:
-        args += ["--minutes", str(CFG["hunt_minutes"])]
-    args += ["--storms", str(CFG["hunt_storms"])]
-    run("hunt", args)
+def native_run(geog):
+    if CFG["hunt"]:
+        args = [*CLI, "hunt", FORECAST.name, "--outdir", ROOT / "hunt"]
+        if CFG["hunt_minutes"]:
+            args += ["--minutes", str(CFG["hunt_minutes"])]
+        args += ["--storms", str(CFG["hunt_storms"])]
+        run("hunt", args)
+    else:
+        args = [*CLI, "go", FORECAST.name, "--outdir", ROOT / "run"]
+        if geog:
+            args += ["--geog-root", geog]
+        run("run", [*args, "--render-products", "none"])
 
 
 def domain(cycle, seconds, interval):
@@ -266,10 +288,7 @@ def domain(cycle, seconds, interval):
         name="arwen_meso", start_time=cycle, hours=seconds / 3600,
         **geometry, fetch_hints=fetch, case_data=None,
         profile=PLAN["physics_profile"], history_interval_s=interval,
-        cumulus_requested=SOURCE == "hrrr" and not CFG["suite"])
-    if CFG["suite"]:
-        from gpuwm.named_suite import named_in_text
-        text = severe_diagnostics(named_in_text(text, CFG["suite"]))
+        cumulus_requested=SOURCE == "hrrr")
     # Keep the wizard's stable clock unless a requested whole-second
     # duration or scan would fall between model steps. Only shorten it.
     dt = wizard.root_time_step_s(CFG["center"][0], dx)
@@ -279,9 +298,7 @@ def domain(cycle, seconds, interval):
         text = re.sub(r"(?m)^time_step_fract_(num|den) = .*\n", "", text)
         text = re.sub(r"(?m)^time_step = .*$", f"time_step = {step}", text)
     text = re.sub(r"(?m)^run_seconds = .*$", f"run_seconds = {seconds}.0", text)
-    # Keep the native suite history, including MSLP_MIN/MAX and wet hail.
-    if not CFG["suite"]:
-        text += "\n[output]\nhistory_vars = " + json.dumps(PLAN["history_vars"]) + "\n\n"
+    text += "\n[output]\nhistory_vars = " + json.dumps(PLAN["history_vars"]) + "\n\n"
     text += "\n" + CFG["tiles"]
     exp = wizard.experiment_from_text(text, source=SOURCE)
     if exp.root.run.mp_physics != CFG["mp"]:
@@ -291,7 +308,7 @@ def domain(cycle, seconds, interval):
     wps = re.sub(r"interval_seconds\s*=\s*\d+", "interval_seconds = 3600", wps)
     CONFIG.write_bytes(text.encode("utf-8"))
     WPS.write_bytes(wps.encode("utf-8"))
-    if SOURCE == "hrrr" and not CFG["suite"]:
+    if SOURCE == "hrrr":
         hrrr_inputs(exp)
     return fetch
 
@@ -309,12 +326,19 @@ def run(stage, command):
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace") as process:
         last = ""
+        unsupported_flag = False
         for line in process.stdout:
+            if "unrecognized arguments: --render-products" in line:
+                unsupported_flag = True
             print(line, end="", flush=True)
             if line.strip():
                 last = line.strip()
                 emit(stage, last, "progress")
         if process.wait():
+            # PyPI 3.1.5 calls this option --products. Retry only a parser refusal,
+            # never a forecast that may already have written data.
+            if process.returncode == 2 and unsupported_flag and "--render-products" in command:
+                return run(stage, [*command[:-2], "--products", "none"])
             raise RuntimeError(f"ArWen {stage} exited with status {process.returncode}. {last}")
 
 
@@ -472,42 +496,39 @@ def main():
             raise ValueError("Select HRRR, GFS or ERA5")
         if not 0.5 <= PLAN["duration_hours"] <= 48 or not 1 <= CFG["scan_minutes"] <= 60:
             raise ValueError("Use 0.5–48 hours and a 1–60 minute history interval")
+        legacy = legacy_checkout()
         seconds = round(PLAN["duration_hours"] * 3600)
         interval = round(CFG["scan_minutes"] * 60)
         emit(stage, f"Resolving {SOURCE} {PLAN['cycle_utc']}")
-        # hunt and go can stage regional geography themselves.
-        automatic = CFG["hunt"] or CFG["suite"] is not None
-        geog = None if domain_only or automatic else geography()
-        cycle = resolve_cycle(seconds, probe=not domain_only and (automatic or geog is not None))
+        cycle = resolve_cycle(seconds, probe=not domain_only)
         write_plan(cycle)
+        geog = geography()
+        if CFG["geog"] and geog is None:
+            stage = "geog_missing"
+            raise ValueError("WPS_GEOG missing — click Download WRF Geog in ArWen Studio")
         stage = "domain"
         emit(stage, f"{SOURCE} {cycle:{CYCLE_FORMAT}}")
-        if CFG["hunt"]:
-            hunt_domain(cycle, seconds, interval)
-        else:
-            fetch = domain(cycle, seconds, interval)
+        if not legacy:
+            native_domain(cycle, seconds, interval, domain_only)
+            if not domain_only:
+                stage = "hunt" if CFG["hunt"] else "run"
+                emit(stage, "Tracking rotating storms" if CFG["hunt"] else "Running forecast")
+                native_run(geog)
+            emit("done", "Domain validated" if domain_only else "Forecast complete")
+            return 0
+
+        # Older source trees refuse native HRRR domain/go. Their prepared route
+        # cannot produce moving nests or preserve named-suite overrides.
+        if CFG["hunt"] or CFG["suite"]:
+            raise ValueError("Upgrade to ArWen 3.1.5 for Hunt or HRRR-Next")
+        emit(stage, "Legacy checkout: using staged fetch, prep and sim")
+        fetch = domain(cycle, seconds, interval)
         if domain_only:
             emit("done", "Domain validated")
             return 0
-        if CFG["hunt"]:
-            stage = "hunt"
-            emit(stage, "Running the forecast and tracking rotating storms")
-            hunt()
-            emit("done", "Storm hunt complete")
-            return 0
-        if CFG["suite"]:
-            # The profile-only HRRR prep path would discard the suite overrides.
-            stage = "sim"
-            emit(stage, f"Running {CFG['suite']}")
-            if CFG["geog"]:
-                os.environ["GPUWM_GEOG_ROOT"] = CFG["geog"]
-            run(stage, [*CLI, "go", CONFIG, "--outdir", ROOT / "forecast", "--run-stamp", "off",
-                        "--products", "none", "--no-soundings"])
-            emit("done", "Forecast complete")
-            return 0
         if geog is None:
-            emit("geog_missing", "WPS_GEOG missing — click Download WPS_GEOG in ArWen Studio", "error")
-            return 1
+            stage = "geog_missing"
+            raise ValueError("WPS_GEOG missing — click Download WRF Geog in ArWen Studio")
         if PREPARED.exists() or (OUT.exists() and any(OUT.iterdir())):
             raise FileExistsError("Choose a fresh work directory for this forecast")
         stage = "fetch"
@@ -626,47 +647,6 @@ fn python_for(env: &ArwenEnvironment) -> Result<PathBuf, String> {
     Err("Select the Python interpreter with gpuwm installed in ArWen Studio".into())
 }
 
-// bridge::supervise is private. Its public spawn entry point takes an
-// executable and appends legacy arguments. Give both branches the same
-// fixed launcher, which ignores those arguments and only runs our driver.
-fn launcher(dir: &Path, python: &Path) -> std::io::Result<PathBuf> {
-    let py = python.to_str().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Non-UTF-8 Python path")
-    })?;
-    #[cfg(windows)]
-    {
-        if py.contains(['"', '\r', '\n']) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Invalid Python path",
-            ));
-        }
-        let file = dir.join("launch.cmd");
-        fs::write(
-            &file,
-            format!(
-                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n\"{}\" -B -u \"..\\{SCRIPT}\"\r\nexit /b %errorlevel%\r\n",
-                py.replace('%', "%%")
-            ),
-        )?;
-        Ok(file)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let file = dir.join("launch.sh");
-        fs::write(
-            &file,
-            format!(
-                "#!/bin/sh\nexec '{}' -B -u '../{SCRIPT}'\n",
-                py.replace('\'', "'\\''")
-            ),
-        )?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
-        Ok(file)
-    }
-}
-
 /// Start a forecast in a dedicated work directory. The bridge owns process
 /// tree cancellation, log handles, live event tailing and output polling.
 pub fn spawn_hrrr_or_reanalysis_run(
@@ -693,11 +673,8 @@ pub fn spawn_hrrr_or_reanalysis_run(
     }
     let python = python_for(env)?;
     let root = std::path::absolute(work_dir).map_err(|e| e.to_string())?;
-    let control = root.join(".arwen-supervisor");
-    let setup = || -> std::io::Result<PathBuf> {
+    let launch = || -> std::io::Result<ArwenSupervisedRun> {
         fs::create_dir_all(&root)?;
-        // Keep the bridge's own config files isolated from real authorities.
-        fs::create_dir(&control)?;
         fs::write(
             root.join(SCRIPT),
             generate_hrrr_orchestrator_script(cfg, &root),
@@ -706,30 +683,12 @@ pub fn spawn_hrrr_or_reanalysis_run(
             root.join("run_plan.json"),
             serde_json::to_vec_pretty(&HrrrRunPlanSummary::from(cfg))?,
         )?;
-        launcher(&control, &python)
+        let mut cmd = quiet_command(&python);
+        python_path(&mut cmd, env.arwen_repo.as_deref());
+        cmd.args(["-B", "-u", SCRIPT]);
+        supervise(cmd, root.clone())
     };
-    let executable = setup().map_err(|e| format!("Setting up {} failed: {e}", root.display()))?;
-    let launch_env = ArwenEnvironment {
-        python_exe: Some(executable.clone()),
-        gpuwm_cli: Some(executable),
-        ..env.clone()
-    };
-    let result = spawn_arwen_run(&launch_env, cfg, &control);
-    // These fixed bridge inputs were just created in our exclusive
-    // directory. The launcher never consumes any of them.
-    for name in [
-        "arwen_viberadar_live_wrf.py",
-        "arwen_viberadar.py",
-        "arwen_viberadar.json",
-        "arwen_viberadar.toml",
-        "arwen_viberadar.namelist.wps",
-    ] {
-        let _ = fs::remove_file(control.join(name));
-    }
-    let mut run = result?;
-    run.events_path = root.join("events.jsonl");
-    run.work_dir = root;
-    Ok(run)
+    launch().map_err(|e| format!("Starting forecast in {} failed: {e}", root.display()))
 }
 
 #[cfg(test)]
@@ -775,7 +734,12 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            fs::read_to_string(self.0.join("experiment.toml")).unwrap()
+            let file = if self.0.join("forecast.toml").exists() {
+                "forecast.toml"
+            } else {
+                "experiment.toml"
+            };
+            fs::read_to_string(self.0.join(file)).unwrap()
         }
     }
 
@@ -809,6 +773,25 @@ mod tests {
         let env = crate::detect_arwen_environment(py.to_str().unwrap());
         if !env.available {
             eprintln!("ArWen integration unavailable: {}", env.summary);
+            return None;
+        }
+        // The real domain tests require either the staged CLI or the wheel.
+        if let Some(root) = &env.arwen_repo
+            && let Ok(project) = fs::read_to_string(root.join("pyproject.toml"))
+            && project
+                .lines()
+                .any(|l| l.starts_with("version = \"1.") || l.starts_with("version = \"0."))
+        {
+            let work = Work::new("pre-staged");
+            let result = Command::new(python_for(&env).unwrap())
+                .env("PYTHONPATH", root)
+                .arg("-B")
+                .arg(work.write(&ArwenRunConfig::default()))
+                .arg("--domain-only")
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Upgrade to ArWen 3.1.5"));
             return None;
         }
         Some(ArwenEnvironment {
@@ -891,6 +874,7 @@ mod tests {
             physics: rs_core::ArwenPhysicsSuite::HrrrNext,
             reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
             hunt_storms: 3,
+            geog_root: work.0.display().to_string(),
             ..Default::default()
         };
         // Exercise the generated driver and both subprocess boundaries offline.
@@ -917,11 +901,12 @@ if args[0] == "domain":
     assert args == ["domain", "--point", "35.3331,-97.2778", "--point-extent-km", "240",
                     "--root-dx", "1", "--source", "gfs", "--cycle", "2024-05-21T18",
                     "--hours", "3", "--history-interval", "300", "--physics-suite", "hrrr_next",
-                    "--out", "storms.toml"], args
-    Path("storms.toml").write_text('[shared]\nphysics_suite = "hrrr_next"\n')
+                    "--out", "forecast.toml"], args
+    Path("forecast.toml").write_text('[shared]\nphysics_suite = "hrrr_next"\nmp_physics = 900\n[[domain]]\n')
 else:
-    assert tomllib.loads(Path("storms.toml").read_text())["shared"]["enable_severe_diagnostics"]
-    assert args[:4] == ["hunt", "storms.toml", "--outdir", str(Path.cwd() / "hunt")]
+    config = tomllib.loads(Path("forecast.toml").read_text())
+    assert config["shared"]["enable_severe_diagnostics"] and config["shared"]["mp_physics"] == 900
+    assert args[:4] == ["hunt", "forecast.toml", "--outdir", str(Path.cwd() / "hunt")]
     Path("flags").write_text(" ".join(args[4:]))
 print("started")
 "#,
@@ -951,6 +936,83 @@ print("started")
                 .any(|e| e["stage"] == "hunt" && e["event"] == "progress")
         );
         assert_eq!(events.last().unwrap()["stage"], "done");
+    }
+
+    #[test]
+    fn native_go_resolves_cycles_replaces_settings_and_accepts_the_wheel_flag() {
+        for mode in [
+            ArwenLaunchMode::Hrrr1kmLive,
+            ArwenLaunchMode::ReanalysisHistorical,
+        ] {
+            let work = Work::new("native go");
+            let package = work.0.join("gpuwm");
+            fs::create_dir(&package).unwrap();
+            fs::write(package.join("__init__.py"), "").unwrap();
+            fs::write(
+                package.join("fetch.py"),
+                r#"
+from datetime import datetime
+def resolve_latest_cycle(source, hours, now):
+    assert source == 'hrrr' and hours == 3
+    return datetime(2024, 5, 21, 18)
+"#,
+            )
+            .unwrap();
+            fs::write(package.join("cli.py"), r#"
+import os, sys, tomllib
+from pathlib import Path
+args = sys.argv[1:]
+assert os.environ["GPUWM_WRFOUT_WRITER"] == "rust"
+assert Path(os.environ["GPUWM_GEOG_ROOT"]) == Path.cwd()
+config = Path("forecast.toml")
+if args[0] == "domain":
+    assert args[args.index("--cycle") + 1] == "2024-05-21T18"
+    assert args[-2:] == ["--out", config.name]
+    config.write_text("[experiment]\nrun_seconds = 10800.0\n[shared]\n mp_physics=8\nenable_severe_diagnostics=false\n[tiles]\nmode='off'\n[[domain]]\nhistory_interval_s=3600\n")
+else:
+    assert args[:6] == ["go", config.name, "--outdir", str(Path.cwd() / "run"), "--geog-root", str(Path.cwd())]
+    if args[6:] == ["--render-products", "none"]:
+        Path("attempt").touch()
+        print("gpuwm: error: unrecognized arguments: --render-products none")
+        sys.exit(2)
+    assert Path("attempt").exists() and args[6:] == ["--products", "none"]
+    data = tomllib.loads(config.read_text())
+    assert data["shared"] == {"mp_physics":18, "enable_severe_diagnostics":True}
+    assert data["tiles"]["mode"] == "auto" and data["domain"][0]["history_interval_s"] == 150
+    path = Path("run/stamp/run/wrfout/wrfout_d01_2024-05-21_18_00_00")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"frame")
+"#).unwrap();
+            let cfg = ArwenRunConfig {
+                launch_mode: mode,
+                reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+                scan_interval_min: 2.5,
+                geog_root: work.0.display().to_string(),
+                ..Default::default()
+            };
+            let runtime = ArwenEnvironment {
+                available: true,
+                python_exe: Some(python()),
+                arwen_repo: Some(work.0.clone()),
+                ..Default::default()
+            };
+            let mut run = spawn_hrrr_or_reanalysis_run(&runtime, &cfg, &work.0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let exit = loop {
+                if let Some(exit) = run.try_wait().unwrap() {
+                    break exit;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            assert!(
+                exit.success(),
+                "{}",
+                fs::read_to_string(&run.stderr_log).unwrap()
+            );
+            assert_eq!(run.poll_outputs().len(), 1);
+            assert!(run.poll_outputs().is_empty());
+        }
     }
 
     #[test]
@@ -997,16 +1059,23 @@ print("started")
             "mp_physics = 18",
             "dx = 1000.0",
             "nx = 240",
-            "ny = 240",
+            "ny = ",
             "run_seconds = 1800.0",
             "history_interval_s = 300.0",
             "hours = 1",
             "[tiles]\nmode = \"auto\"",
-            "[output]\nhistory_vars = ",
+            "time_step = ",
         ] {
             assert!(toml.contains(line), "{line}");
         }
         assert!(!toml.contains("tile_nx"));
+        if work.0.join("forecast.toml").exists() {
+            assert!(toml.contains("enable_severe_diagnostics = true"));
+            assert!(work.0.join("forecast.namelist.wps").is_file());
+            assert!(work.0.join("forecast.namelist.input").is_file());
+            return;
+        }
+        assert!(toml.contains("ny = 240") && toml.contains("[output]\nhistory_vars = "));
         let target: Value =
             serde_json::from_slice(&fs::read(work.0.join("experiment.d01-target.json")).unwrap())
                 .unwrap();
@@ -1080,8 +1149,19 @@ print("started")
             assert!(toml.contains(&format!("history_interval_s = {interval}.0")));
             assert!(toml.contains(&format!("run_seconds = {seconds}.0")));
             assert!(toml.contains(&format!("hours = {leads}\n")));
-            let namelist = fs::read_to_string(work.0.join("experiment.namelist.input")).unwrap();
-            assert!(namelist.contains("cu_physics = 1,"));
+            let prefix = if work.0.join("forecast.toml").exists() {
+                "forecast"
+            } else {
+                "experiment"
+            };
+            let namelist =
+                fs::read_to_string(work.0.join(format!("{prefix}.namelist.input"))).unwrap();
+            assert!(
+                namelist
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("cu_physics=1,")
+            );
         }
     }
 
@@ -1118,7 +1198,7 @@ print("started")
             if stage == "geog_missing" {
                 assert_eq!(
                     last["message"],
-                    "WPS_GEOG missing — click Download WPS_GEOG in ArWen Studio"
+                    "WPS_GEOG missing — click Download WRF Geog in ArWen Studio"
                 );
             }
             assert!(!work.0.join("data").exists());

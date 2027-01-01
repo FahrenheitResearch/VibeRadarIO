@@ -1,14 +1,15 @@
 //! Supervised ArWen Radar DA cycling and archived nowcasts.
 //! Poll the case directory with `parse_radar_da_status_dir` and `scan_radar_da_wrfouts`.
 
-use crate::bridge::{ArwenEnvironment, ArwenSupervisedRun, spawn_arwen_run};
+use crate::bridge::{ArwenEnvironment, ArwenSupervisedRun, python_path, quiet_command, supervise};
 use rs_core::{ArwenInitSource, ArwenRunConfig};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -262,50 +263,37 @@ fn python_executable(env: &ArwenEnvironment) -> Option<PathBuf> {
         })
 }
 
-// The bridge's public spawn function accepts an executable but supplies
-// fixed gpuwm arguments. Use a per-run executable that ignores those arguments
-// and starts exactly the requested Python module under the same supervisor.
-#[cfg(windows)]
-fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<PathBuf> {
-    let launcher = dir.join("radar-da.cmd");
-    let mut script = String::from(
-        "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset PYTHONDONTWRITEBYTECODE=1\r\nchcp 65001 >nul\r\n",
-    );
-    let python = python.to_string_lossy();
-    for word in std::iter::once(python.as_ref()).chain(args.iter().map(String::as_str)) {
-        // Keep cmd metacharacters inside quotes, suppress percent expansion
-        // and double trailing backslashes before the Windows argv delimiter.
-        if word.contains(['"', '\r', '\n', '\0']) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Windows argument",
-            ));
-        }
-        script.push('"');
-        script.push_str(&word.replace('%', "%%"));
-        script.push_str(&word[word.trim_end_matches('\\').len()..]);
-        script.push_str("\" ");
+fn woof_command(
+    cli: &Path,
+    cfg: &ArwenRunConfig,
+    out: &Path,
+) -> Result<std::process::Command, String> {
+    let start =
+        chrono::NaiveDateTime::parse_from_str(cfg.reanalysis_cycle_utc.trim(), "%Y-%m-%d %H:%MZ")
+            .map_err(|_| "Enter the WOOF-RDA analysis time as YYYY-MM-DD HH:MMZ")?;
+    let receipt = Path::new(cfg.rda_mesh_receipt.trim().trim_matches('"'));
+    let obs = Path::new(cfg.rda_obs_dir.trim().trim_matches('"'));
+    if !receipt.is_file() || !obs.is_dir() {
+        return Err(
+            "Choose an existing gpuwm-hex mesh receipt and WOOF-RDA observations directory".into(),
+        );
     }
-    script.push_str("\r\nexit /b %errorlevel%\r\n");
-    fs::write(&launcher, script)?;
-    Ok(launcher)
-}
-
-#[cfg(unix)]
-fn write_launcher(dir: &Path, python: &Path, args: &[String]) -> io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let launcher = dir.join("radar-da.sh");
-    let mut script = String::from("#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1\nexec");
-    let python = python.to_string_lossy();
-    for word in std::iter::once(python.as_ref()).chain(args.iter().map(String::as_str)) {
-        script.push_str(" '");
-        script.push_str(&word.replace('\'', "'\\''"));
-        script.push('\'');
-    }
-    script.push('\n');
-    fs::write(&launcher, script)?;
-    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))?;
-    Ok(launcher)
+    let background = match cfg.init_source {
+        ArwenInitSource::Hrrr => "hrrr",
+        ArwenInitSource::Rrfs => "rrfs",
+        _ => return Err("WOOF-RDA requires an HRRR or RRFS background".into()),
+    };
+    let mut cmd = quiet_command(cli);
+    cmd.args(["run", "--engine", "4dvar", "--background", background])
+        .arg("--mesh-receipt")
+        .arg(std::path::absolute(receipt).map_err(|e| e.to_string())?)
+        .arg("--obs-dir")
+        .arg(std::path::absolute(obs).map_err(|e| e.to_string())?)
+        .arg("--start")
+        .arg(start.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .arg("--out-dir")
+        .arg(out);
+    Ok(cmd)
 }
 
 /// Start the foreground loop for an empty or latest cycle, or a single
@@ -315,80 +303,49 @@ pub fn spawn_radar_da_run(
     cfg: &ArwenRunConfig,
     out_dir: &Path,
 ) -> Result<ArwenSupervisedRun, String> {
-    if !env.available {
-        return Err(format!("ArWen unavailable. {}", env.summary));
-    }
-    let mut python =
-        python_executable(env).ok_or("ArWen Radar DA requires a Python interpreter")?;
-    if python.components().count() > 1 {
-        if !python.is_file() {
-            return Err(format!("Missing Python interpreter {}", python.display()));
+    let out = std::path::absolute(out_dir).map_err(|e| e.to_string())?;
+    let (standalone, cli) = crate::detect_woof_rda();
+    let mut cmd = if standalone {
+        woof_command(Path::new(&cli), cfg, &out)?
+    } else {
+        if !env.available {
+            return Err(format!("ArWen unavailable. {}", env.summary));
         }
-        // Preserve virtualenv symlinks when switching to the supervisor directory.
-        python = std::path::absolute(&python).map_err(|e| e.to_string())?;
-    }
-    let cycle = cfg.reanalysis_cycle_utc.trim();
-    let live = cycle.is_empty() || cycle.eq_ignore_ascii_case("latest");
-    let module = if live { LIVE } else { REPLAY };
-    let repo = env
-        .arwen_repo
-        .as_ref()
-        .map(std::path::absolute)
-        .transpose()
-        .map_err(|e| format!("Resolving ArWen root failed: {e}"))?;
-    if let Some(root) = &repo {
-        // The auto module also imports the one-shot front door.
+        let repo = env
+            .arwen_repo
+            .as_deref()
+            .ok_or("WOOF-RDA or a checkout with tools/da_nowcast_auto.py is required")?;
+        let cycle = cfg.reanalysis_cycle_utc.trim();
+        let live = cycle.is_empty() || cycle.eq_ignore_ascii_case("latest");
         for file in ["tools/da_nowcast.py", "tools/da_nowcast_auto.py"]
             .into_iter()
             .take(if live { 2 } else { 1 })
         {
-            let path = root.join(file);
-            if !path.is_file() {
-                return Err(format!("Missing ArWen Radar DA tool {}", path.display()));
+            if !repo.join(file).is_file() {
+                return Err(format!(
+                    "Missing ArWen Radar DA tool {}",
+                    repo.join(file).display()
+                ));
             }
         }
-    } else {
-        let mut probe = Command::new(&python);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            probe.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let python =
+            python_executable(env).ok_or("ArWen Radar DA requires a Python interpreter")?;
+        let mut cmd = quiet_command(&python);
+        python_path(&mut cmd, Some(repo));
+        let mut cfg = cfg.clone();
+        if live && !cfg.geog_root.trim().is_empty() {
+            cfg.geog_root = std::path::absolute(cfg.geog_root.trim())
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string();
         }
-        let result = probe
-            .args(["-B", "-c", &format!("import {module}")])
-            .output()
-            .map_err(|e| format!("Checking {module} with {} failed: {e}", python.display()))?;
-        if !result.status.success() {
-            return Err(format!(
-                "Cannot import {module}: {}",
-                String::from_utf8_lossy(&result.stderr).trim()
-            ));
-        }
-    }
-
-    let out = std::path::absolute(out_dir)
-        .map_err(|e| format!("Resolving ArWen Radar DA output failed: {e}"))?;
-    let mut cfg = cfg.clone();
-    if live && !cfg.geog_root.trim().is_empty() {
-        let geog = std::path::absolute(cfg.geog_root.trim())
-            .map_err(|e| format!("Resolving WPS geography directory failed: {e}"))?;
-        cfg.geog_root = geog.to_string_lossy().into_owned();
-    }
-    let args = build_radar_da_args(&cfg, &out, live);
-    // Isolate the bridge's generated plan and logs from existing case files.
+        cmd.args(build_radar_da_args(&cfg, &out, live));
+        cmd
+    };
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     let dir = out.join(".radar-da");
     fs::create_dir_all(&dir).map_err(|e| format!("Creating {} failed: {e}", dir.display()))?;
-    let launcher = write_launcher(&dir, &python, &args)
-        .map_err(|e| format!("Writing ArWen Radar DA launcher failed: {e}"))?;
-    let launch_env = ArwenEnvironment {
-        available: true,
-        python_exe: Some(launcher),
-        arwen_repo: repo,
-        ..Default::default()
-    };
-    // spawn_arwen_run prepends the checkout to PYTHONPATH, sets
-    // GPUWM_WRFOUT_WRITER=rust and PYTHONUNBUFFERED=1, and redirects both logs.
-    let mut run = spawn_arwen_run(&launch_env, &cfg, &dir)?;
+    let mut run = supervise(cmd, dir).map_err(|e| format!("Starting Radar DA failed: {e}"))?;
     run.work_dir = out;
     Ok(run)
 }
@@ -435,6 +392,34 @@ mod tests {
             geog_root: "WPS GEOG".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn standalone_cycle_uses_4dvar_inputs() {
+        let case = Case::new("standalone");
+        let receipt = case.write("mesh receipt.json", "{}");
+        let mut cfg = config();
+        cfg.reanalysis_cycle_utc = "2024-05-21 18:15Z".into();
+        cfg.rda_mesh_receipt = receipt.display().to_string();
+        cfg.rda_obs_dir = case.0.display().to_string();
+        let cmd = woof_command(Path::new("woof-rda"), &cfg, &case.0).unwrap();
+        assert!(cmd.get_args().eq([
+            "run",
+            "--engine",
+            "4dvar",
+            "--background",
+            "hrrr",
+            "--mesh-receipt",
+            cfg.rda_mesh_receipt.as_str(),
+            "--obs-dir",
+            cfg.rda_obs_dir.as_str(),
+            "--start",
+            "2024-05-21T18:15:00Z",
+            "--out-dir",
+            cfg.rda_obs_dir.as_str()
+        ]));
+        cfg.rda_obs_dir.clear();
+        assert!(woof_command(Path::new("woof-rda"), &cfg, &case.0).is_err());
     }
 
     #[test]
