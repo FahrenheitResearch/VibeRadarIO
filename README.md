@@ -1,15 +1,14 @@
-# VibeRadarIO v0.2.2
+# VibeRadarIO v0.2.5
 
-Compare live and archived radar, inspect storms in 3D, or run ArWen forecasts on Windows and Linux. The workstation supports 467 radar sites, synchronized maps, vertical cross-sections and GPU-accelerated rendering.
+*Vibe-coded name. Hand-written CUDA PTX.*
 
-[Download for Windows or Linux](https://github.com/FahrenheitResearch/VibeRadarIO/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [RTX 3080 benchmarks](#rtx-3080-benchmarks) · [Build from source](#build-from-source)
+Follow a supercell from its first radar echo to a one-hour nowcast. VibeRadarIO brings live and archived radar, 3D storm structure, atmospheric soundings and local forecast verification to one map on **Windows and Linux**.
+
+[Download x64 builds](https://github.com/FahrenheitResearch/VibeRadarIO/releases) · [Quick start](#quick-start) · [FlashDA](#flashda-and-4denvar) · [Shortcuts](#keyboard-shortcuts) · [RTX 3080 benchmarks](#rtx-3080-benchmarks) · [Build from source](#build-from-source)
 
 ## Quick start
 
-Download the x64 binary for your platform and `SHA256SUMS` from the same release.
-
-- **Windows x64** — Run `Get-FileHash .\VibeRadarIO.exe -Algorithm SHA256` in PowerShell. Compare the hash with the `VibeRadarIO.exe` entry in `SHA256SUMS`, then double-click the executable.
-- **Linux x64** — From the download directory, verify the checksum and launch the app.
+Download the binary and `SHA256SUMS` from the same release. On **Windows x64**, run `Get-FileHash .\VibeRadarIO.exe -Algorithm SHA256` in PowerShell. Compare the hash with the `VibeRadarIO.exe` entry, then open the executable. On **Linux x64**, run the following in the download directory.
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -17,143 +16,134 @@ chmod +x VibeRadarIO-linux-x64 &&
 ./VibeRadarIO-linux-x64
 ```
 
-VibeRadarIO starts on the CPU with Rayon and decodes the first cached KTLX volume while the window opens. On NVIDIA systems it loads the CUDA driver dynamically (`nvcuda.dll` or `libcuda.so.1`). The radar renderer needs no CUDA toolkit. Press **`G`** to compare the two renderers.
+The radar viewer runs on the CPU with Rayon. On NVIDIA systems it loads the CUDA driver dynamically, so the viewer needs no CUDA toolkit. Press `G` to switch renderers when CUDA is available.
 
-On launch, the app streams up to 180 archived KTLX volumes from the **May 20, 2013 Moore, Oklahoma EF5 outbreak**. Press **`Space`** to pause, **`4`** to compare four products, or **`Ctrl+K`** to pick a live radar.
+1. **Replay Moore.** The opening KTLX archive covers the May 20, 2013 Moore, Oklahoma EF5. Press `Space` to pause and `4` for four synchronized products. For current observations, open `Ctrl+K` and choose **Switch to live radar**.
+2. **Inspect the storm.** Hover over the hook echo and follow the crosshairs across panes. Press `X` and drag a line through the core to see its vertical structure.
+3. **Check a nowcast.** With reflectivity loaded, press `F` and choose **Launch 5-Min FlashDA Sim**. Once simulated frames arrive, open **OBS | SIM** with `C` and select **Swipe**.
 
-For a local forecast, press **A** and choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. You’ll need an NVIDIA GPU, a CUDA 12 or 13 compatible driver and Python 3.11+ on your PATH with `venv` and pip available. On Debian or Ubuntu, install `python3-venv` if needed.
+## Next-Gen Obsidian Frosted-Glass Weather OS
 
-## Explore a storm in 3D
+The full-bleed map canvas fills **100% of the window**, edge to edge. Floating obsidian-glass HUD islands have specular rims one physical pixel wide. On Windows, `Segoe UI Variable` and `Cascadia Mono` keep labels and tabular telemetry numerals aligned as values change.
 
-**3D volumetric CUDA PTX ray-marching.** Press **`3`** to cycle through **2D → split view → 3D**. Drag to orbit, scroll to zoom, and double-click to reset the camera. Gradient lighting reveals the shape of the storm. In **3D Controls**, move **Slice X**, **Slice Y**, or **Ceiling Z** to cut away the outer echoes and inspect the core.
+All 20 canvas and glass token pairs pass [WCAG 2.1 AA contrast checks](crates/rs-app/src/theme.rs). **19 pairs measure ≥ 5.32:1**. Crimson on glass measures 5.30:1.
 
-**Vertical cross-sections (RHI).** Press **`X`** and drag an **A→B** line across a storm on the map. The range-height indicator plots height against distance along that line. Switch between `REF`, `VEL`, `CC`, and `ZDR` without redrawing it. The **0°C** freezing line (~3.5 km) and **-20°C** hail-growth line (~6.5 km) are approximate height guides.
+### Find and follow a cell
 
-## 12 radar products
+- **Command Palette** · Press `Ctrl+K` for Raycast-style search across **467 radar sites**, **26 SOTA mesoanalysis fields**, **15 presets**, **70 NWS RAOB stations** and **8 tactical raster layers**. Instant actions launch a forecast, refresh surface observations or export the active view.
+- **Active Storm Threats Banner** · Click a threat once for a smooth fly-to. Synchronized hover crosshairs mark the same geographic point in **Dual**, **Quad** and **OBS | SIM** side-by-side views.
+- **Floating Cursor Telemetry Probe** · Press `I` to toggle the probe. Its zero-allocation sampling path takes **202 ns**. Live dual-pol callouts flag nearby 3D tornado debris signature (TDS) candidates and differential reflectivity (ZDR) columns.
+- **Cinema Timeline Scrubber** · Source-tinted keyframe ticks distinguish observed and simulated scans. Drag through the sequence, then use `←` and `→` to inspect individual volumes.
 
-Use synchronized panes to compare products at the same time and location. The first eight products use the selected tilt. The four **multi-tilt severe weather products** combine all available reflectivity tilts using CUDA PTX or CPU Rayon.
+### OBS | SIM Swipe Curtain
+
+Press `C` and choose **Swipe**. Use **Match NEXRAD** to load observations for the simulation window. Drag the curtain across the storm to reveal observed radar on the left and simulated radar on the right. Both sides keep the same map scale. Switch products inline to check another signature without moving the curtain.
+
+For matched scans, the live verification strip reports the critical success index (**CSI**), probability of detection (**POD**) and false alarm ratio (**FAR**) for 35 dBZ echoes. Compare the fractions skill score (**FSS**) at **10, 25 and 50 km** to see how agreement changes with neighborhood size.
+
+### Explore a storm in 3D
+
+**3D Volumetric Supercell Viewer** · Press `3` to cycle through 2D, split view and 3D. Drag to orbit, scroll to zoom and use the Orbit Compass to stay oriented. Jump to `Hook`, `Vault`, `Top-Down` or `Side`. Move the **BWER Cutaway** sliders along X and Y and lower the Z-cap to expose a bounded weak echo region inside the storm.
+
+**Interactive RHI Cross-Section** · Press `X` and drag an A→B transect. Hover over a pixel to read its value, height and distance. Switch among `REF`, `VEL`, `CC` and `ZDR` without redrawing the line. The **0 °C** freezing level follows the live SHARPpyRS sounding when available. The `STD` label marks the fallback height.
+
+### Export and recovery
+
+- **Lossless, pure-Rust export** · `Ctrl+P` saves a branded PNG snapshot of the active pane at up to **4K** (3,840 px on the long edge). In `Ctrl+K`, choose **Export 5-Min Nowcast APNG Loop** for up to 12 frames at the current playback rate, capped at 1,920 px on the long edge. Captions include the site, product and UTC time.
+- **Adaptive anti-collision HUD layout** · The [layout solver](crates/rs-app/src/layout_engine.rs) positions floating controls as the window and display scale change. Validation covered **9,600 resolution × DPI combinations** and **500,000 fractional-scale stress cases**.
+- **Crash-Guard** · Guarded UI passes can recover from panics. Windows diagnostics go to `%LOCALAPPDATA%\VibeRadarIO\crash.log`. Atomic writes to `prefs.json` preserve the last complete set of preferences.
+
+## FlashDA and 4DEnVar
+
+**FlashDA + 4DEnVar targets a 7-second analysis cycle on consumer NVIDIA GPUs with 8–10 GB of VRAM.** The radar-only nowcast can start from loaded reflectivity without installing ArWen. Full assimilation uses a 3D WRF background.
+
+1. **Stage 1 · 3D Cressman radar analysis.** Hand-written CUDA PTX maps radar observations onto the model grid in **7.85–9.46 ms** on an RTX 3080. Physical cloud analysis adjusts hydrometeors, heating and moisture and suppresses spurious echoes in clear air.
+2. **Stage 2 · Localized 4DEnVar.** The ensemble refines the analysis across the observation window. Keeping the ensemble in host memory leaves GPU space for the radar volumes.
+3. **Five-minute rapid refresh.** Press `D` to monitor cycles and toggle auto-cycling. Two-pass Barnes objective analysis blends ASOS/METAR surface observations into the model. Press `B` for a manual surface refresh. Nowcast frames extend to **+60 minutes** at five-minute intervals.
+
+### Frontier severe weather science
+
+Press `M` to combine shaded fields, contours and wind barbs. Use the Command Palette to add tactical rasters for analysis increments, ensemble spread, exceedance probabilities and vorticity.
+
+| Question | Diagnostics |
+| --- | --- |
+| Where can storms initiate? | Moisture flux convergence (MFC), frontogenesis, dryline and outflow boundary detection |
+| How much energy is available? | Entraining CAPE (ECAPE), surface and mixed-layer CAPE, inhibition and downdraft CAPE (DCAPE) |
+| What feeds the updraft? | 0–500 m storm-relative helicity (SRH), Streamwise %, effective inflow layer (EIL), effective SRH (ESRH), STP-Eff and SCP |
+| Where is rotation developing? | 3D non-hydrostatic vertical perturbation pressure gradient force (VPPGF) for dynamic suction, 3D vorticity tilting and stretching, and TPI |
+| How deep are the signatures? | Dual-pol ZDR column height above freezing and 3D TDS lofting depth |
+| Where is the cell headed? | WSR-88D SCIT-style storm tracking with forecast cones at +15, +30, +45 and +60 minutes |
+
+**SHARPpyRS Sounding Studio** · Press `S` to open the Skew-T and hodograph. The sounding physics engine was written from the ground up in Rust and runs in **0.168 ms**. Fetch live radiosonde observations from **70 NWS RAOB stations** without an API key or inspect a model profile.
+
+### ArWen forecasts and storage
+
+Press `A` and choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. Local model runs need an NVIDIA GPU, a CUDA 12 or 13 compatible driver and Python 3.11+ with `venv` and pip on PATH. The installer creates a private [gpuwm](https://pypi.org/project/gpuwm/3.1.5/) environment. Allow about **18 GB** for expanded geography, plus space for Python packages and model output.
+
+| Mode | Workflow |
+| --- | --- |
+| **HRRR 1 km** | Start from a recent cycle and set the domain, grid spacing, duration and output interval. Use **Auto** tiling to stream large grids through VRAM from host RAM. |
+| **Hunt Storm** | Follow up to three rotating storms with 300 m or 100 m moving nests. |
+| **Reanalysis** | Replay an archived UTC cycle from HRRR, HRRR Pressure, GFS or ERA5. ERA5 requires CDS credentials. |
+| **Watch Dir** | Follow existing NetCDF-3 or NetCDF-4/HDF5 WRF history, or play radar-only `.arwgrid` and `.vrio` files. |
+
+**C: drive auto-prune** removes generated `wrfout_d0*` scratch files after decoding into RAM/VRAM. Hunt runs can retain files until completion. Watched files and explicit exports are preserved. Enable **Export radar volumes** to keep CfRadial `.nc` and lossless `.vrio` copies in a separate directory.
+
+## Radar products and data
 
 | Group | Products |
 | --- | --- |
-| Reflectivity and motion | `REF` Super-resolution reflectivity · `VEL` Base velocity · `SRV` Storm-relative velocity · `SW` Spectrum width |
-| Dual polarization | `CC` Correlation coefficient · `ZDR` Differential reflectivity · `PHI` Differential phase |
-| Rotation | `AZS` Azimuthal shear |
-| Multi-tilt | `CREF` Composite reflectivity (dBZ) · `ET` Echo Tops at 18 dBZ (kft) · `VIL` Vertically integrated liquid (kg/m²) · `MESH` Maximum expected size of hail (in) |
+| Reflectivity and motion | `REF` reflectivity · `VEL` base velocity · `SRV` storm-relative velocity · `SW` spectrum width |
+| Dual polarization | `CC` correlation coefficient · `ZDR` differential reflectivity · `PHI` differential phase |
+| Rotation | `AZS` azimuthal shear |
+| Multi-tilt | `CREF` composite reflectivity · `ET` 18 dBZ echo tops · `VIL` vertically integrated liquid · `MESH` maximum expected size of hail |
 
-**Rotation Tracks** follow peaks in azimuthal shear across up to 240 sampled frames. Compare the track with dealiased Doppler velocity and the tornado debris signature (TDS), mesocyclone, and hail detection badges.
-
-## ArWen forecasts and radar assimilation
-
-Press **A** to open **ArWen Studio**. The runtime card shows the detected [gpuwm version](https://pypi.org/project/gpuwm/3.1.5/), Python, CuPy, CUDA, physics bridges, tables and geography. Choose **Probe ArWen** after changing a path.
-
-### One-click setup
-
-Choose **One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)**. Studio creates a private Python environment, installs `gpuwm[all-cu12]==3.1.5` or `gpuwm[all-cu13]==3.1.5` for the detected driver and runs `gpuwm setup` for prebuilt bridges and Thompson, P3 and Noah tables. Then `gpuwm fetch-geog --datasets wrf` downloads only regional WRF geography. The ~1.3 GB download expands to about 18 GB of geography. Allow additional space for Python wheels and forecast output.
-
-- **Windows** uses `%LOCALAPPDATA%\VibeRadarIO\arwen-venv`.
-- **Linux** uses `$XDG_DATA_HOME/VibeRadarIO/arwen-venv` or `$HOME/.local/share/VibeRadarIO/arwen-venv`.
-
-Leave the gpuwm path blank to prefer this environment over PATH and local source trees. An explicit path takes priority. **Upgrade to ArWen 3.1.5** installs into the managed environment and leaves system Python and existing checkouts alone. **Run gpuwm setup** and **Download WRF Geog** are available separately. Studio shows progress, supports cancellation and checks readiness again after each task.
-
-For HRRR, reanalysis and Hunt, Studio resolves the cycle and calls `gpuwm domain` to write `forecast.toml` with your physics, output cadence and tile settings. It runs `gpuwm go` for the parent forecast and `gpuwm hunt` for moving nests, then reads nested WRF history as it arrives. The public forecast modes need no MPAS static archive.
-
-Downloads are shared under `cache/arwen-data`. gpuwm 3.1.5 reserves `--prepared-store` for ensembles, so Studio uses `--prepare-only` and `--prepared-root` to reuse matching boundaries under `cache/arwen-prepared`. Uncompressed history trades disk space for faster streaming. The runtime check runs when you first open Studio.
-
-| Mode | Inputs and output |
-| --- | --- |
-| **HRRR 1 km** | Start from the latest native HRRR or HRRR Pressure cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
-| **Hunt Storm (300 m / 100 m moving nests)** | With `gpuwm 3.1.5`, track up to three rotating storms from an HRRR or GFS forecast for a set duration or their full lifetime. |
-| **Reanalysis** | Select HRRR, HRRR Pressure, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
-| **Radar DA** | Optional WOOF-RDA 4D-Var or the LETKF tools from a selected ArWen checkout. Launch stays disabled when neither is available. |
-| **Watch Dir** | Follow an existing output folder without running a forecast. NetCDF-3 and NetCDF-4/HDF5 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
-
-Choose **HRRR-Next (TEMPO wet hail)** in the Physics suite dropdown to use experimental TEMPO microphysics with MYNN-EDMF, RUC and RRTMG.
-
-### Optional Radar DA
-
-**WOOF-RDA** is a separate proprietary 4D-Var package for `gpuwm-hex` targeting GPUs with 32–96 GB of VRAM. Set `WOOF_RDA_CLI` to the executable or put `woof-rda` on PATH. Studio shows the detected path. Supply the mesh receipt, observations directory, analysis time in UTC and HRRR or RRFS background for a cycle. A selected checkout with `tools/da_nowcast_auto.py` and `tools/da_nowcast.py` also supports LETKF cycling when the standalone CLI is absent. For consumer NVIDIA GPUs, start with **HRRR 1 km** or **Hunt 300m/100m**.
-
-### Real-time SPC-style mesoanalysis and soundings
-
-Each new WRF history file produces a 14-tilt dual-polarization radar volume and a georeferenced analysis of the same model state. The first analysis opens the **MESO** toolbar. Choose a preset or combine shaded fields beneath the echoes with contours and 10 m wind barbs above them. The fields are computed locally from ArWen output.
-
-| Group | Fields |
-| --- | --- |
-| Instability | Surface-based CAPE, 100 hPa mixed-layer CAPE, surface-based CIN |
-| Wind and rotation | 0–1 km and 0–3 km storm-relative helicity, 0–6 km bulk shear, 2–5 km updraft helicity |
-| Composite | Significant tornado parameter |
-| Surface | 2 m temperature and dewpoint, mean sea-level pressure, 10 m wind speed |
-
-Press **S** and click within the model domain in any map pane to open the **Skew-T and hodograph**. Inspect the temperature, dewpoint, parcel ascent, wind profile and derived parameters. The app retains the latest full WRF volume and hides its map layers on scans with a different valid time.
-
-### Out-of-core tile streaming
-
-For large **500 m or 1 km** domains on **8–24 GB NVIDIA GPUs**, start with **Auto**. When the full grid exceeds the VRAM budget, ArWen can keep the domain in pinned host RAM and stream smaller tiles through the GPU. Check the memory estimate against available VRAM and host RAM. **Force On** exposes tile dimensions, buffering, and storage controls.
-
-Use **Copy [tiles]** to reuse the settings in an ArWen configuration. For automatic tile selection, use this block.
-
-```toml
-[tiles]
-mode = "auto"
-```
-
-### Radar export
-
-Enable **Export radar volumes** and choose an output folder separate from the watched directory. New model volumes are written as NetCDF-3 CfRadial (`.nc`) and lossless `.vrio` snapshots. To save just the current scan, use **Export Scan (.nc)** in the drawer.
-
-Use **Return to live radar** in Studio or choose **Live radar** in the feed menu to stop the model and resume observations.
-
-## Live radar, maps, and reports
-
-- **467 global sites.** [recast-radar-tools](https://github.com/recastsystems/recast-radar-tools) supplies US WSR-88D, 45 TDWR, research feeds, and 240 international radars. Stream live NEXRAD Level II chunks or download historical volumes from AWS S3 over 32 parallel streams with local disk caching.
-- **Archives and local files.** Replay Moore, El Reno, Mayfield, Rolling Fork, Greenfield, Bridge Creek–Moore, Joplin, or the 24-hour KTLX marathon. Load local folders in parallel for Level II, Level III, ODIM_H5, CfRadial, DORADE, BUFR, and JMA data.
-- **Zero-API-key OpenFreeMap native vector map.** A Rust decoder reads vector tiles directly. Water and roads sit beneath radar echoes. County and state boundaries, highway shields, and city labels stay visible above them. Offline coverage includes 51,437 US state boundary segments and 121 cities. Other basemaps include Esri Dark Gray, Esri Satellite, and OpenStreetMap Dark.
-- **Live NWS warnings and mPING storm reports.** Click a warning polygon to read the NWS bulletin. Compare radar signatures with crowdsourced reports of hail, wind damage, flooding, and tornadoes. For authorized mPING API access, set `MPING_API_KEY`. Radar and OpenFreeMap need no key.
-- **Measurements.** Use range rings, the great-circle distance and bearing ruler, and the multi-product cursor inspector with 4/3-Earth beam geometry.
+- **Feeds and archives** · [recast-radar-tools](https://github.com/recastsystems/recast-radar-tools) supplies WSR-88D, TDWR, research and international feeds. Stream live NEXRAD Level II data, replay cached archives or open local Level II, Level III, ODIM_H5, CfRadial, DORADE, BUFR and JMA files.
+- **Maps and reports** · Radar and OpenFreeMap vector tiles need no API key. Click an NWS warning polygon to read the bulletin. For authorized mPING storm reports, set `MPING_API_KEY`.
 
 ## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| `3` | Cycle 2D → split view → 3D |
-| `A` | Open or close ArWen Studio |
-| `M` | Toggle mesoanalysis controls or the overlay when a grid is loaded |
-| `S` | Toggle sounding selection on the map |
-| `Tab` | Toggle the inspector drawer |
-| `X` | Draw or redraw an A→B RHI slice |
-| `G` | Switch CUDA PTX ↔ CPU Rayon when CUDA is available |
-| `Ctrl+K` | Open the 467-site picker |
-| `1` / `2` / `4` | Show one, two, or four synchronized panes |
-| `↑` / `↓` | Move up or down one elevation tilt |
-| `Space` | Play or pause the timeline |
-| `←` / `→` | Step to the previous or next volume |
-| `R` | Toggle the distance and bearing ruler |
-| `C` / `Home` | Recenter on the active radar / reset zoom |
-| `Esc` | Close a dialog or exit the active map tool |
+| `Ctrl+K` | Open the Command Palette |
+| `Space` · `←` / `→` | Play or pause · step backward or forward one volume |
+| `↑` / `↓` | Raise or lower the elevation tilt |
+| `1` / `2` / `4` | Select Single, Dual or Quad panes |
+| `C` | Toggle OBS / SIM comparison, then select **Split** or **Swipe** |
+| `3` | Cycle 2D → split 2D/3D → 3D |
+| `X` | Draw or redraw an A→B range-height cross-section |
+| `I` · `Tab` | Toggle the cursor probe · toggle the inspector drawer |
+| `T` · `R` | Toggle storm cones and boundaries · toggle the distance and bearing ruler |
+| `Shift+C` · `Home` | Recenter on the radar · reset zoom |
+| `F` · `A` | Open FlashDA setup · open or close ArWen Studio |
+| `D` · `B` | Toggle the assimilation telemetry card · refresh Barnes surface analysis |
+| `M` · `S` | Toggle mesoanalysis · open SHARPpyRS Sounding Studio |
+| `Ctrl+P` | Export the active pane as a branded PNG |
+| `G` | Switch between CUDA PTX and CPU Rayon when CUDA is available |
+| `Esc` | Dismiss a dialog or exit the active map tool |
 
 ## RTX 3080 benchmarks
 
-Verified on an **NVIDIA GeForce RTX 3080 10 GB** and **AMD Ryzen 9 9950X3D**. The 3D renderer builds the volume once and reuses it as the camera moves. Orbit and scrub rates measure rendering throughput.
+**NVIDIA RTX 3080 (10 GB) · Nsight Systems PTX benchmarks · v0.2.5**
 
-| Operation | Result |
-| --- | --- |
-| CUDA PTX volume build, 256×256×96 | **0.35 ms** |
-| CUDA PTX ray-march, 960×600 | **1.03 ms** · **~850 FPS** orbiting |
-| Vertical RHI cross-section | **0.024 ms** (24 µs) |
-| Multi-tilt PTX products, 1280×720 | **0.90 ms** · **3,686,400/3,686,400 pixels bit-exact** across CREF, Echo Tops, VIL, and MESH |
-| 2,000 Super-Res sweeps, 720×1200 | **1,653 MB** VRAM · **505 ms** preload (3.20 GB/s) |
-| 100 bilinear VRAM scrubs, 1280×720, PTX + readback | **0.539 ms** median (1,857 FPS) · 0.363 ms minimum |
-| Single-sweep PTX render | **0.178 ms** |
-| PTX TDS, mesocyclone, and hail detection | **0.108 ms** (107.5 µs) |
-| PTX Doppler velocity dealiasing | **0.410 ms** |
-| CPU Rayon render, 1280×720 | **0.572 ms** nearest · **0.710 ms** bilinear |
-| Parallel local load of 16 Level II storms | **66.7 ms** |
+The scrub benchmark renders 100 frames from a ring of 2,000 VRAM-resident sweeps. FPS describes render throughput. Kernel timings cover individual operations within the analysis and rendering pipelines.
 
-The VRAM ring stores quantized `u8` polar sweeps (~0.5–1.3 MB each). At the measured sweep size, estimated capacity is **~8,252 sweeps**. Scrubbing reuses resident data without uploading each sweep again.
+| Benchmark or release check | Verified result |
+| --- | ---: |
+| 1280×720 VRAM scrub | **2,695 FPS** · **371 µs** median |
+| 2,000-sweep VRAM preload | **626 ms** |
+| FlashDA Cressman 3D | **7.85 ms** |
+| 2-pass Barnes OI | **259 µs** |
+| 3D ray march | **40.3 µs** |
+| RHI cross-section | **8.8 µs** |
+| 3D vorticity tilting and stretching | **37.9 µs** |
+| PTX kernels verified | **19/19** |
+| Workspace tests passing | **762** |
+| Clippy warnings | **0** |
 
 ## Build from source
 
-Use **Rust 1.94+** (edition 2024). On Ubuntu 24.04, install the native dependencies for `eframe` and `egui` first.
+Use **Rust 1.94+** (edition 2024). On Ubuntu 24.04, install the native dependencies first.
 
 ```bash
 sudo apt-get update
@@ -161,28 +151,20 @@ sudo apt-get install -y libxkbcommon-dev libwayland-dev libgtk-3-dev \
   libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
 ```
 
-Build the `VibeRadarIO` binary from the `rs-app` crate on either platform.
+From the workspace root on Windows or Linux, build and run the release binary.
 
-```bash
-cargo build --locked --release --bin VibeRadarIO
+```sh
+cargo build --release --bin VibeRadarIO
+cargo run --release --bin VibeRadarIO
 ```
 
-[CI](.github/workflows/ci-release.yml) builds on Windows x64 and Ubuntu 24.04 x64 with Rust 1.94.0. Pushing a `v*` tag publishes both binaries and `SHA256SUMS` after both builds pass. Hosted runners compile the CUDA tests and run the rest of the workspace suite.
+[CI](.github/workflows/ci-release.yml) builds Windows and Linux x64 releases, runs the CPU suite and compiles the CUDA tests. To run the workspace suite and additional GPU checks on an NVIDIA system, use the following commands.
 
-```bash
-cargo test --locked --release --workspace --exclude rs-cuda -- --test-threads=1
-cargo test --locked --release -p rs-cuda --no-run
-```
-
-On a CUDA-capable NVIDIA system, run the workspace suite and the additional GPU tests.
-
-```bash
+```sh
 cargo test --workspace --release -- --test-threads=1
 cargo test -p rs-cuda --release -- --include-ignored --test-threads=1
 ```
 
-To time decoding, mesoanalysis and radar simulation on one local WRF file, run `cargo run --release -p rs-arwen --example verify_wrfout -- "path/to/wrfout_d01_file"`.
-
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)

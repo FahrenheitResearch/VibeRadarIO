@@ -80,12 +80,11 @@ fn build_site_catalog() -> Vec<SiteInfo> {
             .sort_rank()
             .cmp(&b.network.sort_rank())
             .then_with(|| match (&a.network, &b.network) {
-                (SiteNetwork::International { .. }, SiteNetwork::International { .. }) => {
-                    a.country
-                        .cmp(&b.country)
-                        .then_with(|| a.code.cmp(&b.code))
-                        .then_with(|| a.id.cmp(&b.id))
-                }
+                (SiteNetwork::International { .. }, SiteNetwork::International { .. }) => a
+                    .country
+                    .cmp(&b.country)
+                    .then_with(|| a.code.cmp(&b.code))
+                    .then_with(|| a.id.cmp(&b.id)),
                 _ => a.code.cmp(&b.code).then_with(|| a.id.cmp(&b.id)),
             })
     });
@@ -96,7 +95,11 @@ fn record_to_site_info(record: SiteRecord) -> Option<SiteInfo> {
     let (lat_f32, lon_f32) = record.lat_lon?;
     let lat = f64::from(lat_f32);
     let lon = f64::from(lon_f32);
-    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
         return None;
     }
 

@@ -587,7 +587,9 @@ mod tests {
         assert_eq!(hit_moore.id, "urn:oid:tor-warn-moore");
 
         // Point inside MultiPolygon second ring of Tornado Watch only -> must return Tornado Watch
-        let hit_watch = mgr.hit_test(35.50, -95.50).expect("eastern OK must hit watch");
+        let hit_watch = mgr
+            .hit_test(35.50, -95.50)
+            .expect("eastern OK must hit watch");
         assert_eq!(hit_watch.kind, AlertKind::TornadoWatch);
 
         // Point far outside all polygons (Dallas, TX) -> None

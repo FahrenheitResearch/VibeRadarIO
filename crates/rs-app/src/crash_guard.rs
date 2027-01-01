@@ -3,10 +3,11 @@
 
 use std::any::Any;
 use std::backtrace::Backtrace;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +34,10 @@ impl Labels {
 
 static LABELS: Labels = Labels::new();
 static ACTIVE: AtomicUsize = AtomicUsize::new(usize::MAX);
+thread_local! {
+    // A pass can publish a more specific breadcrumb before it unwinds.
+    static LOCAL_LABEL: Cell<usize> = const { Cell::new(usize::MAX) };
+}
 
 fn label_index(label: &'static str) -> usize {
     let mut page = &LABELS;
@@ -52,7 +57,9 @@ fn label_index(label: &'static str) -> usize {
 }
 
 pub fn set_ui_breadcrumb(label: &'static str) {
-    ACTIVE.store(label_index(label), Ordering::Release);
+    let index = label_index(label);
+    LOCAL_LABEL.set(index);
+    ACTIVE.store(index, Ordering::Release);
 }
 
 pub fn current_ui_breadcrumb() -> &'static str {
@@ -89,6 +96,7 @@ pub fn drain_runtime_notices() -> Vec<String> {
 }
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+const LOG_LIMIT: usize = 2 * 1024 * 1024;
 
 fn fallback_path() -> PathBuf {
     env::temp_dir().join("VibeRadarIO-crash.log")
@@ -98,7 +106,12 @@ fn open_log(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    OpenOptions::new().create(true).append(true).open(path)
+    // Windows needs write access (append alone cannot lock or truncate).
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
 }
 
 fn log_path() -> &'static Path {
@@ -115,13 +128,33 @@ fn log_path() -> &'static Path {
     })
 }
 
-// Never take a logging mutex or propagate an I/O error during a panic.
+fn append_bounded(path: &Path, entry: &str) -> io::Result<()> {
+    const MARKER: &str = "\n[entry truncated]\n";
+    let (entry, suffix) = if entry.len() > LOG_LIMIT {
+        let end = entry.floor_char_boundary(LOG_LIMIT - MARKER.len());
+        (&entry[..end], MARKER)
+    } else {
+        (entry, "")
+    };
+
+    let mut file = open_log(path)?;
+    // Serialize the size check and write across processes without waiting in a hook.
+    file.try_lock()?;
+    let remaining = LOG_LIMIT - entry.len() - suffix.len();
+    if file.seek(SeekFrom::End(0))? > remaining as u64 {
+        file.set_len(0)?;
+        file.rewind()?;
+    }
+    file.write_all(entry.as_bytes())?;
+    file.write_all(suffix.as_bytes())
+}
+
+// Never wait for a logging mutex or propagate an I/O error during a panic.
 fn append_entry(path: &Path, entry: &str) {
-    let append = |path: &Path| open_log(path)?.write_all(entry.as_bytes());
-    if append(path).is_err() {
+    if append_bounded(path, entry).is_err() {
         let fallback = fallback_path();
         if path != fallback {
-            let _ = append(&fallback);
+            let _ = append_bounded(&fallback, entry);
         }
     }
 }
@@ -176,16 +209,19 @@ pub fn install_crash_hook() -> PathBuf {
 // Isolate guarded failures from other tests running in parallel.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static RECOVERED_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static RECOVERED_PANICS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Skips a failed pass and restores the enclosing UI breadcrumb.
 /// Recovery requires unwinding and does not roll back mutations made by `f`.
 pub fn guard_ui_pass<R, F: FnOnce() -> R>(label: &'static str, f: F) -> Option<R> {
     let index = label_index(label);
+    let outer = LOCAL_LABEL.replace(index);
     let previous = ACTIVE.swap(index, Ordering::AcqRel);
     let result = panic::catch_unwind(AssertUnwindSafe(f));
-    let _ = ACTIVE.compare_exchange(index, previous, Ordering::AcqRel, Ordering::Acquire);
+    let last = LOCAL_LABEL.replace(outer);
+    // Leave a newer breadcrumb from another thread alone.
+    let _ = ACTIVE.compare_exchange(last, previous, Ordering::AcqRel, Ordering::Acquire);
     match result {
         Ok(value) => Some(value),
         Err(payload) => {
@@ -215,6 +251,32 @@ mod tests {
     use super::*;
     use std::process::{self, Command};
     use std::thread;
+
+    #[test]
+    fn crash_log_truncates_before_overflow_and_bounds_large_entries() {
+        let path = env::temp_dir().join(format!(
+            "VibeRadarIO-rotation-{}-{}.log",
+            process::id(),
+            utc_timestamp()
+        ));
+        let seed = fs::File::create_new(&path).unwrap();
+        seed.set_len((LOG_LIMIT - 1) as u64).unwrap();
+        drop(seed);
+
+        append_bounded(&path, "x").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), LOG_LIMIT as u64);
+        append_bounded(&path, "new\n").unwrap();
+        append_bounded(&path, "next\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\nnext\n");
+
+        let oversized = "界".repeat(LOG_LIMIT / 3 + 1);
+        append_bounded(&path, &oversized).unwrap();
+        let log = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(log.len() <= LOG_LIMIT);
+        assert!(log.starts_with('界'));
+        assert!(log.ends_with("[entry truncated]\n"));
+    }
 
     #[test]
     fn breadcrumbs_are_visible_across_threads_and_scoped_to_passes() {
@@ -350,10 +412,33 @@ mod tests {
         assert_eq!(log.matches("backtrace:\n").count(), 2);
         assert!(!log.contains("disabled backtrace"));
 
+        let before = RECOVERED_PANICS.get();
+        let outer = guard_ui_pass("map", || {
+            let inner: Option<()> = guard_ui_pass("tiles", || {
+                set_ui_breadcrumb("decode");
+                panic!("bad tile");
+            });
+            (inner, current_ui_breadcrumb())
+        });
+        assert_eq!(outer, Some((None, "map")));
+        assert_eq!(current_ui_breadcrumb(), "frame");
+        assert_eq!(RECOVERED_PANICS.get(), before + 1);
+        assert_eq!(PRIOR_CALLS.load(Ordering::Relaxed), 3);
+        let notice = "Recovered UI fault in tiles: bad tile";
+        assert_eq!(drain_runtime_notices(), [notice]);
+        let log = fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("--- VibeRadarIO panic ---").count(), 3);
+        assert_eq!(log.matches("breadcrumb=decode\n").count(), 1);
+        assert_eq!(log.matches(notice).count(), 1);
+
         // Simulate a primary log becoming unwritable after installation.
         fs::rename(&path, root.join("saved.log")).unwrap();
         fs::create_dir(&path).unwrap();
         assert_eq!(fallback_path(), root.join("VibeRadarIO-crash.log"));
+        fs::File::create(fallback_path())
+            .unwrap()
+            .set_len(LOG_LIMIT as u64 + 1)
+            .unwrap();
         struct FaultyPayload;
         impl Drop for FaultyPayload {
             fn drop(&mut self) {
@@ -363,6 +448,7 @@ mod tests {
         let recovered: Option<()> = guard_ui_pass("overlay", || panic::panic_any(FaultyPayload));
         assert_eq!(recovered, None);
         let fallback = fs::read_to_string(fallback_path()).unwrap();
+        assert!(fallback.len() <= LOG_LIMIT);
         assert!(fallback.contains("Recovered UI fault in overlay: <non-string panic payload>"));
         assert!(fallback.contains("message=payload cleanup failed"));
         fs::remove_dir(&path).unwrap();

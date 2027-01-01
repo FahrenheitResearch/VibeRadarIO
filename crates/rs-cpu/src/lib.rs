@@ -12,7 +12,10 @@ pub mod volume3d;
 pub use dealias::dealias_sweep_cpu;
 pub use derived::{compute_rotation_tracks, render_derived_mercator_cpu};
 pub use detect::detect_signatures_cpu;
-pub use meso_render::{ContourPolyline, MesoGridLookup, WindBarbSample, extract_meso_contours, render_meso_mercator_cpu, sample_wind_barbs};
+pub use meso_render::{
+    ContourPolyline, MesoGridLookup, WindBarbSample, extract_meso_contours,
+    render_meso_mercator_cpu, sample_wind_barbs,
+};
 pub use render::render_sweep_cpu;
 #[cfg(test)]
 use synth::{synthesize_demo_supercell, synthesize_stress_loop};
@@ -98,7 +101,10 @@ mod tests {
             ..base_params
         };
         render_sweep_cpu(&frame, vel_sweep, &camera, &srv_params, &mut srv_rgba);
-        assert_ne!(vel_rgba, srv_rgba, "SRV must shift velocity by storm motion");
+        assert_ne!(
+            vel_rgba, srv_rgba,
+            "SRV must shift velocity by storm motion"
+        );
 
         // Verify opacity scaling halves alpha cleanly.
         let ref_sweep = frame.sweep_for(Product::Reflectivity, 0.5).expect("ref");
@@ -195,7 +201,9 @@ mod tests {
         let ng = 160usize;
         let nyq = 24.0f32;
         let two_nyq = 2.0 * nyq;
-        let azimuths: Vec<f32> = (0..nr).map(|r| (r as f32 + 0.5) * (360.0 / nr as f32)).collect();
+        let azimuths: Vec<f32> = (0..nr)
+            .map(|r| (r as f32 + 0.5) * (360.0 / nr as f32))
+            .collect();
 
         // Build a true unaliased velocity field with a strong mesocyclone couplet (+/- 42 m/s)
         // embedded in smooth background flow, then wrap it modulo 2 * nyq into [-nyq, +nyq].
@@ -297,8 +305,16 @@ mod tests {
             fix_rate * 100.0,
             overall_rate * 100.0
         );
-        assert!(fix_rate >= 0.98, "expected >= 98% folded gates restored, got {:.2}%", fix_rate * 100.0);
-        assert!(overall_rate >= 0.99, "expected >= 99% overall accuracy, got {:.2}%", overall_rate * 100.0);
+        assert!(
+            fix_rate >= 0.98,
+            "expected >= 98% folded gates restored, got {:.2}%",
+            fix_rate * 100.0
+        );
+        assert!(
+            overall_rate >= 0.99,
+            "expected >= 99% overall accuracy, got {:.2}%",
+            overall_rate * 100.0
+        );
     }
 
     #[test]
@@ -308,7 +324,11 @@ mod tests {
         let markers = detect_signatures_cpu(&frame, 0.5);
         let detect_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        eprintln!("detect_signatures_cpu found {} markers in {:.2} ms:", markers.len(), detect_ms);
+        eprintln!(
+            "detect_signatures_cpu found {} markers in {:.2} ms:",
+            markers.len(),
+            detect_ms
+        );
         for m in &markers {
             eprintln!(
                 "  {:?} at ({:.4}, {:.4}) strength={:.1} ref={:.1} dBZ cc={:.2} shear={:.1}e-3/s",
@@ -365,7 +385,10 @@ mod tests {
         let s31 = loop_frames[31]
             .sweep_for(Product::Reflectivity, 0.5)
             .expect("ref sweep");
-        assert_ne!(s0.gates, s31.gates, "seeded loop must advect echoes across frames");
+        assert_ne!(
+            s0.gates, s31.gates,
+            "seeded loop must advect echoes across frames"
+        );
     }
 
     #[test]
@@ -410,11 +433,15 @@ mod tests {
         // Warmup
         render_sweep_cpu(mid_frame, sweep, &camera, &params_nn, &mut rgba);
         for _ in 0..15 {
-            nearest_us.push(render_sweep_cpu(mid_frame, sweep, &camera, &params_nn, &mut rgba));
+            nearest_us.push(render_sweep_cpu(
+                mid_frame, sweep, &camera, &params_nn, &mut rgba,
+            ));
         }
         render_sweep_cpu(mid_frame, sweep, &camera, &params_bl, &mut rgba);
         for _ in 0..15 {
-            bilinear_us.push(render_sweep_cpu(mid_frame, sweep, &camera, &params_bl, &mut rgba));
+            bilinear_us.push(render_sweep_cpu(
+                mid_frame, sweep, &camera, &params_bl, &mut rgba,
+            ));
         }
 
         nearest_us.sort_by(f64::total_cmp);

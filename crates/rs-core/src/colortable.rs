@@ -270,7 +270,9 @@ pub fn sample_stops_with_palette(product: Product, value: f32, arwen_palette: bo
             let span = (b.value - a.value).max(1e-6);
             let t = ((value - a.value) / span).clamp(0.0, 1.0);
             let lerp = |c0: u8, c1: u8| -> u8 {
-                (c0 as f32 + (c1 as f32 - c0 as f32) * t).round().clamp(0.0, 255.0) as u8
+                (c0 as f32 + (c1 as f32 - c0 as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
             };
             return [
                 lerp(a.rgba[0], b.rgba[0]),
@@ -337,8 +339,14 @@ mod tests {
     #[test]
     fn normal_radar_uses_standard_refl_and_arwen_uses_rustwx_ladder() {
         // Real radar uses classic RadarScope / NWS reflectivity (-20..80 dBZ)
-        assert_eq!(sample_stops(Product::Reflectivity, 20.0), [22, 220, 42, 240]);
-        assert_eq!(sample_stops(Product::Reflectivity, 50.0), [235, 22, 12, 255]);
+        assert_eq!(
+            sample_stops(Product::Reflectivity, 20.0),
+            [22, 220, 42, 240]
+        );
+        assert_eq!(
+            sample_stops(Product::Reflectivity, 50.0),
+            [235, 22, 12, 255]
+        );
         assert_eq!(colorbar_range(Product::Reflectivity), (-20.0, 80.0));
 
         // ArWen / WOOF model reflectivity uses the 27-color discrete 2.5 dBZ ladder (5..75 dBZ)

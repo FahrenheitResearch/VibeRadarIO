@@ -91,14 +91,16 @@ fn allow_hud_glyph_bearings(ctx: &egui::Context) {
         (Foreground, "flash_da_telemetry_card"),
         (Foreground, "sim_progress_island"),
     ];
+    let half_pixel = 0.5 / ctx.pixels_per_point();
     let panels = ctx.memory(|m| {
         layers.map(|(order, name)| {
             let layer = egui::LayerId::new(order, egui::Id::new(name));
-            m.area_rect(layer.id).map(|rect| (layer, rect))
+            let scaled = m.to_global.get(&layer).is_some_and(|t| t.scaling != 1.0);
+            m.area_rect(layer.id).map(|rect| (layer, rect, scaled))
         })
     });
     ctx.graphics_mut(|graphics| {
-        for (layer, panel) in panels.into_iter().flatten() {
+        for (layer, panel, scaled) in panels.into_iter().flatten() {
             let Some(list) = graphics.get_mut(layer) else {
                 continue;
             };
@@ -114,6 +116,13 @@ fn allow_hud_glyph_bearings(ctx: &egui::Context) {
                                 .expand2(egui::vec2(2.0, 0.0))
                                 .contains_rect(ink)
                         {
+                            // egui scales clip edges and glyph vertices separately.
+                            // Allow for rounding without opening the vertical scroll clip.
+                            let ink = if scaled {
+                                ink.expand2(egui::vec2(half_pixel, 0.0)).intersect(panel)
+                            } else {
+                                ink
+                            };
                             entry.clip_rect = entry.clip_rect.union(ink);
                         }
                     }

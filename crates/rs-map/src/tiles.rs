@@ -438,21 +438,18 @@ fn alpha_composite_over(base: &mut RgbaImage, overlay: &RgbaImage) {
             let da_scaled = (da * inv_a + 127) / 255;
             let out_a = (sa + da_scaled).min(255);
             if out_a > 0 {
-                dst_px[0] = ((u32::from(src_px[0]) * sa
-                    + u32::from(dst_px[0]) * da_scaled
-                    + out_a / 2)
-                    / out_a)
-                    .min(255) as u8;
-                dst_px[1] = ((u32::from(src_px[1]) * sa
-                    + u32::from(dst_px[1]) * da_scaled
-                    + out_a / 2)
-                    / out_a)
-                    .min(255) as u8;
-                dst_px[2] = ((u32::from(src_px[2]) * sa
-                    + u32::from(dst_px[2]) * da_scaled
-                    + out_a / 2)
-                    / out_a)
-                    .min(255) as u8;
+                dst_px[0] =
+                    ((u32::from(src_px[0]) * sa + u32::from(dst_px[0]) * da_scaled + out_a / 2)
+                        / out_a)
+                        .min(255) as u8;
+                dst_px[1] =
+                    ((u32::from(src_px[1]) * sa + u32::from(dst_px[1]) * da_scaled + out_a / 2)
+                        / out_a)
+                        .min(255) as u8;
+                dst_px[2] =
+                    ((u32::from(src_px[2]) * sa + u32::from(dst_px[2]) * da_scaled + out_a / 2)
+                        / out_a)
+                        .min(255) as u8;
             }
             dst_px[3] = out_a as u8;
         }
@@ -519,9 +516,7 @@ fn write_disk_cache_atomic(path: &Path, bytes: &[u8]) {
         seq
     );
     let tmp_path = parent.join(tmp_name);
-    if fs::write(&tmp_path, bytes).is_ok()
-        && fs::rename(&tmp_path, path).is_err()
-    {
+    if fs::write(&tmp_path, bytes).is_ok() && fs::rename(&tmp_path, path).is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
 }
@@ -655,9 +650,15 @@ mod tests {
             BasemapStyle::OpenFreeMapVector.label(),
             "OpenFreeMap Vector (Free · No Key)"
         );
-        assert_eq!(BasemapStyle::EsriDarkGray.label(), "Esri Dark Gray + Labels");
+        assert_eq!(
+            BasemapStyle::EsriDarkGray.label(),
+            "Esri Dark Gray + Labels"
+        );
         assert_eq!(BasemapStyle::EsriImagery.label(), "Esri Satellite + Labels");
-        assert_eq!(BasemapStyle::OpenStreetMapDark.label(), "OpenStreetMap Dark");
+        assert_eq!(
+            BasemapStyle::OpenStreetMapDark.label(),
+            "OpenStreetMap Dark"
+        );
         assert_eq!(BasemapStyle::VectorOnly.label(), "Offline Vector Only");
 
         assert_eq!(BasemapStyle::OpenFreeMapVector.slug(), "openfreemap_vector");
@@ -678,23 +679,31 @@ mod tests {
         assert_eq!(BasemapStyle::VectorOnly.tile_url(7, 29, 50), None);
         assert_eq!(
             BasemapStyle::EsriDarkGray.tile_url(7, 29, 50).as_deref(),
-            Some("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/7/50/29")
+            Some(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/7/50/29"
+            )
         );
         assert_eq!(
             BasemapStyle::EsriDarkGray
                 .reference_overlay_url(7, 29, 50)
                 .as_deref(),
-            Some("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/7/50/29")
+            Some(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/7/50/29"
+            )
         );
         assert_eq!(
             BasemapStyle::EsriImagery.tile_url(7, 29, 50).as_deref(),
-            Some("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/7/50/29")
+            Some(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/7/50/29"
+            )
         );
         assert_eq!(
             BasemapStyle::EsriImagery
                 .reference_overlay_url(7, 29, 50)
                 .as_deref(),
-            Some("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/7/50/29")
+            Some(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/7/50/29"
+            )
         );
         assert_eq!(
             BasemapStyle::OpenStreetMapDark
@@ -702,7 +711,10 @@ mod tests {
                 .as_deref(),
             Some("https://tile.openstreetmap.org/7/29/50.png")
         );
-        assert_eq!(BasemapStyle::OpenStreetMapDark.reference_overlay_url(7, 29, 50), None);
+        assert_eq!(
+            BasemapStyle::OpenStreetMapDark.reference_overlay_url(7, 29, 50),
+            None
+        );
     }
 
     #[test]
@@ -755,7 +767,10 @@ mod tests {
         assert!(union_my_max >= bounds.my_max - 1e-12);
 
         // Verify total area equals exact union rectangle area (zero gaps, zero overlaps)
-        let sum_area: f64 = tiles.iter().map(|(_, x0, y0, x1, y1)| (x1 - x0) * (y1 - y0)).sum();
+        let sum_area: f64 = tiles
+            .iter()
+            .map(|(_, x0, y0, x1, y1)| (x1 - x0) * (y1 - y0))
+            .sum();
         let union_area = (union_mx_max - union_mx_min) * (union_my_max - union_my_min);
         assert!(
             (sum_area - union_area).abs() < 1e-12,
@@ -803,18 +818,28 @@ mod tests {
         let land = *osm.get_pixel(0, 0);
         let text = *osm.get_pixel(1, 0);
         let water = *osm.get_pixel(2, 0);
-        assert!(land[0] < 40 && land[1] < 40 && land[2] < 45, "land too bright: {land:?}");
-        assert!(land[2] >= land[0], "land should have cool blue-slate tint: {land:?}");
-        assert!(text[0] > 160 && text[1] > 180 && text[2] > 200, "text too dim: {text:?}");
-        assert!(water[2] > water[0] && water[2] < 110, "water should stay dark cool blue: {water:?}");
+        assert!(
+            land[0] < 40 && land[1] < 40 && land[2] < 45,
+            "land too bright: {land:?}"
+        );
+        assert!(
+            land[2] >= land[0],
+            "land should have cool blue-slate tint: {land:?}"
+        );
+        assert!(
+            text[0] > 160 && text[1] > 180 && text[2] > 200,
+            "text too dim: {text:?}"
+        );
+        assert!(
+            water[2] > water[0] && water[2] < 110,
+            "water should stay dark cool blue: {water:?}"
+        );
     }
 
     #[test]
     fn disk_cache_async_decode_and_repaint_callback() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "rs_map_tile_test_{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("rs_map_tile_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
 
         let key = TileKey {
@@ -841,14 +866,15 @@ mod tests {
         }));
 
         // Non-raster styles never queue fetches
-        assert!(mgr
-            .get_or_request(TileKey {
+        assert!(
+            mgr.get_or_request(TileKey {
                 style: BasemapStyle::OpenFreeMapVector,
                 z: 7,
                 x: 29,
                 y: 50,
             })
-            .is_none());
+            .is_none()
+        );
         assert_eq!(mgr.pending_count(), 0);
 
         // First call returns None and queues async disk read
@@ -859,7 +885,10 @@ mod tests {
             if let Some(t) = mgr.get_or_request(key) {
                 break t;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for disk-cached tile");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for disk-cached tile"
+            );
             thread::sleep(Duration::from_millis(10));
         };
 

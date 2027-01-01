@@ -1,5 +1,7 @@
 //! Best-effort cleanup of generated ArWen model data. All sizes are logical file
 //! lengths. A locked file is left for the next sweep and earns no reclaimed bytes.
+//! Callers must serialize changes to the run tree with cleanup. Path validation
+//! and deletion are separate filesystem operations.
 
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
@@ -69,14 +71,47 @@ fn prefixed(path: &Path, prefix: &str) -> bool {
         .is_some_and(|n| n.as_encoded_bytes().starts_with(prefix.as_bytes()))
 }
 
+fn user_file(path: &Path) -> bool {
+    named(path, "prefs.json") || named(path, "crash.log")
+}
+
+// A prefix alone also matches sidecars and unrelated names such as wrfout_d0notes.
+fn model_file(path: &Path, prefix: &str) -> bool {
+    let Some(rest) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    matches!(
+        rest.as_bytes(),
+        [b'1'..=b'9'] | [b'1'..=b'9', b'_' | b'.', ..]
+    ) && rest.split_once('.').is_none_or(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "nc" | "nc4" | "h5" | "hdf5"
+        )
+    })
+}
+
 // Check the original components too. Canonicalizing alone could turn a link
 // under the cache into an apparently legitimate target elsewhere.
 fn checked_path(path: &Path) -> Option<PathBuf> {
-    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+    if path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    canonical_without_links(path)
+}
+
+fn canonical_without_links(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
         return None;
     }
     let absolute = std::path::absolute(path).ok()?;
-    for part in absolute.ancestors() {
+    // Inspect parents first, before looking up anything through a redirect.
+    let ancestors: Vec<_> = absolute.ancestors().collect();
+    for part in ancestors.into_iter().rev() {
         if is_link(&fs::symlink_metadata(part).ok()?) {
             return None;
         }
@@ -92,8 +127,12 @@ struct Guard {
 
 impl Guard {
     fn new(temp: &Path, active: Option<&Path>) -> Option<Self> {
-        // Fail closed if an active run was supplied but cannot be resolved.
-        let active = active.map(fs::canonicalize).transpose().ok()?;
+        // A link to the live run could itself be inside a stale tree. Protecting
+        // only its resolved target would still allow the sweep to unlink it.
+        let active = match active {
+            Some(path) => Some(canonical_without_links(path).filter(|p| p.is_dir())?),
+            None => None,
+        };
         let home = env::home_dir().map(fs::canonicalize).transpose().ok()?;
         let temp = temp.canonicalize().ok()?;
         temp.parent()?;
@@ -168,7 +207,7 @@ fn walk(root: &Path, remove: bool) -> CleanupReport {
     let mut report = CleanupReport::default();
     let mut pending = vec![(root.to_owned(), false)];
     while let Some((path, visited)) = pending.pop() {
-        if remove && !unchanged_parent(&path) {
+        if remove && (user_file(&path) || !unchanged_parent(&path)) {
             continue;
         }
         if visited {
@@ -223,11 +262,14 @@ pub fn prune_ingested_wrfout(path: &Path, keep_for_hunt: bool) -> u64 {
     let Some(guard) = Guard::new(&env::temp_dir(), None) else {
         return 0;
     };
-    let temporary_input = prefixed(&path, "wrfinput_d0")
-        && path
-            .ancestors()
-            .any(|p| prefixed(p, "run-") || prefixed(p, TEMP_PREFIX));
-    if (prefixed(&path, "wrfout_d0") || temporary_input) && guard.in_workspace(&path) {
+    let in_run = path
+        .ancestors()
+        .skip(1)
+        .any(|p| prefixed(p, "run-") || prefixed(p, TEMP_PREFIX));
+    let history =
+        model_file(&path, "wrfout_d0") && (in_run || path.ancestors().any(|p| named(p, "arwen")));
+    let temporary_input = in_run && model_file(&path, "wrfinput_d0");
+    if (history || temporary_input) && guard.in_workspace(&path) {
         return remove_output(&path).bytes_reclaimed;
     }
     0
@@ -307,7 +349,7 @@ fn sweep(
             let loose = meta.is_file()
                 && ["wrfout_d0", "wrfrst_d0", "wrfbdy_d0"]
                     .iter()
-                    .any(|p| prefixed(&path, p));
+                    .any(|p| model_file(&path, p));
             if stale_run {
                 report.merge(walk(&path, true));
             } else if loose {
@@ -315,9 +357,12 @@ fn sweep(
             }
         }
     }
-    if policy.remove_finished_run_dirs {
+    if policy.remove_finished_run_dirs && checked_path(temp).as_ref() == Some(&guard.temp) {
         for path in children(&guard.temp) {
-            if prefixed(&path, TEMP_PREFIX) && guard.permits(&path) {
+            if prefixed(&path, TEMP_PREFIX)
+                && guard.permits(&path)
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !is_link(&m))
+            {
                 report.merge(walk(&path, true));
             }
         }
@@ -358,7 +403,7 @@ fn oldest_first(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<_> = children(&dir)
         .filter_map(|path| {
             let meta = fs::symlink_metadata(&path).ok()?;
-            if is_link(&meta) || !(meta.is_file() || meta.is_dir()) {
+            if user_file(&path) || is_link(&meta) || !(meta.is_file() || meta.is_dir()) {
                 return None;
             }
             Some((meta.modified().ok()?, path))
@@ -439,6 +484,9 @@ mod tests {
 
         for name in [
             "arwen/run-123/notes",
+            "arwen/run-123/wrfout_d0notes",
+            "arwen/run-123/wrfout_d01.nc.json",
+            "personal/wrfout_d01",
             "wrfout_d10_x",
             "wrfinput_d01",
             "arwen-prepared/bundle/run-1/wrfinput_d01",
@@ -449,6 +497,10 @@ mod tests {
             assert!(keep.exists());
         }
         let input = tmp.file("arwen/run-123/nest/wrfinput_d02", 256);
+        let outside = tmp.file("arwen/wrfout_d01", 17);
+        let traversal = tmp.0.join("arwen/run-123/../wrfout_d01");
+        assert_eq!(prune_ingested_wrfout(&traversal, false), 0);
+        assert!(outside.exists());
         assert_eq!(prune_ingested_wrfout(&input, false), 256);
         let directory = tmp.file("arwen/run-123/wrfout_d01_dir/keep", 1);
         assert_eq!(prune_ingested_wrfout(directory.parent().unwrap(), false), 0);
@@ -516,6 +568,39 @@ mod tests {
         }
         assert_eq!(purge_run_dir(plan.parent().unwrap()).bytes_reclaimed, 7);
         assert!(!plan.exists());
+    }
+
+    #[test]
+    fn sweep_counts_only_generated_files_beside_user_state() {
+        let tmp = Sandbox::new();
+        let root = tmp.0.join("cache");
+        let keep = [
+            tmp.file("cache/prefs.json", 1),
+            tmp.file("cache/arwen/crash.log", 2),
+            tmp.file("cache/arwen/run-old/prefs.json", 3),
+            tmp.file("cache/arwen/run-old/nested/Crash.LOG", 4),
+            tmp.file("cache/arwen-data/crash.log", 5),
+            tmp.file("cache/arwen-prepared/prefs.json", 6),
+            tmp.file("viberadario-arwen-notes", 7),
+            tmp.file("cache/arwen/wrfout_d01_x.json", 8),
+        ];
+        let stale = tmp.file("cache/arwen/run-old/nested/wrfout_d01", 31);
+        let policy = CleanupPolicy {
+            max_prepared_bundles: 0,
+            max_raw_cache_mb: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            tmp.sweep(&root, None, &policy),
+            CleanupReport {
+                files_removed: 1,
+                dirs_removed: 0,
+                bytes_reclaimed: 31,
+            }
+        );
+        assert!(!stale.exists());
+        assert!(keep.iter().all(|p| p.exists()));
+        assert_eq!(tmp.sweep(&root, None, &policy), CleanupReport::default());
     }
 
     #[test]
@@ -638,34 +723,57 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn links_cannot_redirect_cleanup_or_loop_back() {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as symlink_dir;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir;
         let tmp = Sandbox::new();
+        let link_dir = |target: &str, link: &str| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(tmp.0.join(target), tmp.0.join(link)).unwrap();
+            #[cfg(windows)]
+            if let Err(err) =
+                std::os::windows::fs::symlink_dir(tmp.0.join(target), tmp.0.join(link))
+            {
+                // Junctions exercise reparse-point handling without Developer Mode.
+                assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+                let result = std::process::Command::new("cmd.exe")
+                    .current_dir(&tmp.0)
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(link.replace('/', "\\"))
+                    .arg(target.replace('/', "\\"))
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+            }
+        };
         let keep = tmp.file("elsewhere/run-123/wrfout_d01", 101);
         let root = tmp.0.join("cache");
         let run = root.join("arwen/run-1");
         fs::create_dir_all(&run).unwrap();
-        if let Err(err) = symlink_dir(tmp.0.join("elsewhere"), root.join("arwen-data")) {
-            #[cfg(windows)]
-            if err.raw_os_error() == Some(1314) {
-                eprintln!("Symlink test skipped: Windows symlink privilege unavailable");
-                return; // Windows requires Developer Mode or symlink privilege.
-            }
-            panic!("{err}");
-        }
-        symlink_dir(&run, run.join("loop")).unwrap();
-        symlink_dir(keep.parent().unwrap(), run.join("external")).unwrap();
+        link_dir("elsewhere", "cache/arwen-data");
+        link_dir("cache/arwen/run-1", "cache/arwen/run-1/loop");
+        link_dir("elsewhere/run-123", "cache/arwen/run-1/external");
+        link_dir("elsewhere/run-123", "cache/arwen/run-linked");
         let alias = root.join("arwen-data/run-123");
         assert_eq!(prune_ingested_wrfout(&alias.join("wrfout_d01"), false), 0);
+        let linked = root.join("arwen/run-linked");
+        assert_eq!(prune_ingested_wrfout(&linked.join("wrfout_d01"), false), 0);
         assert_eq!(purge_run_dir(&alias), CleanupReport::default());
         assert_eq!(disk_usage_bytes(&root), 0);
         let policy = CleanupPolicy {
             max_raw_cache_mb: 0,
             ..Default::default()
         };
-        tmp.sweep(&root, None, &policy);
-        assert!(keep.exists() && !run.exists());
+        let active = run.join("external");
+        assert_eq!(
+            tmp.sweep(&root, Some(&active), &policy),
+            CleanupReport::default()
+        );
+        assert!(active.exists());
+        assert_eq!(
+            tmp.sweep(&root, None, &policy),
+            CleanupReport {
+                dirs_removed: 1,
+                ..Default::default()
+            }
+        );
+        assert!(keep.exists() && linked.exists() && !run.exists());
     }
 }

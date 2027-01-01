@@ -131,10 +131,7 @@ pub fn load_local_dir_parallel(
         .filter_map(|path| match load_local_file(path) {
             Ok(frame) => {
                 let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
-                let file_name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("radar");
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("radar");
                 on_frame(
                     Arc::clone(&frame),
                     LoadProgress {
@@ -197,11 +194,7 @@ pub fn fetch_live_us_latest(
         && let Ok(vol) = read_supported_volume_bytes(&bytes)
         && !vol.sweeps.is_empty()
     {
-        let state = if rt_vol.complete {
-            "complete"
-        } else {
-            "live"
-        };
+        let state = if rt_vol.complete { "complete" } else { "live" };
         let label = format!(
             "LIVE {site} v{:03} ({} chunks, {state})",
             rt_vol.volume_id,
@@ -285,12 +278,8 @@ fn fetch_live_international(
 
     // Download & decode parts (in parallel for multi-part split feeds like DWD/SHMU/CHMI/ORD).
     let decoded_parts: Vec<Result<Volume, IngestError>> = if plan.parts.len() == 1 {
-        let bytes = fetch_intl_part_bytes(
-            &plan.parts[0].url,
-            &plan.identity,
-            0,
-            intl_cache.as_deref(),
-        )?;
+        let bytes =
+            fetch_intl_part_bytes(&plan.parts[0].url, &plan.identity, 0, intl_cache.as_deref())?;
         vec![read_supported_volume_bytes(&bytes).map_err(IngestError::from)]
     } else {
         let workers = plan.parts.len().min(MAX_PARALLEL_INTL_PARTS);
@@ -718,7 +707,10 @@ fn inclusive_date_range(start: NaiveDate, end: NaiveDate) -> Vec<NaiveDate> {
 }
 
 fn run_in_pool<R: Send>(num_threads: usize, op: impl FnOnce() -> R + Send) -> R {
-    match ThreadPoolBuilder::new().num_threads(num_threads.max(1)).build() {
+    match ThreadPoolBuilder::new()
+        .num_threads(num_threads.max(1))
+        .build()
+    {
         Ok(pool) => pool.install(op),
         Err(_) => op(),
     }

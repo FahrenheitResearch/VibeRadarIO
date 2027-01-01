@@ -11,19 +11,20 @@ use egui::{
 
 /// Opaque backing for radar and map viewports.
 pub const BG_CANVAS: Color32 = Color32::from_rgb(5, 8, 14);
-pub const BG_PANEL: Color32 = Color32::from_rgba_unmultiplied_const(10, 15, 26, 232);
-pub const BG_FAINT: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 31, 232);
-pub const BG_HEADER: Color32 = Color32::from_rgba_unmultiplied_const(14, 21, 36, 240);
+// Limit light from the map so even crimson warning text passes AA over white tiles.
+pub const BG_PANEL: Color32 = Color32::from_rgba_unmultiplied_const(10, 15, 26, 240);
+pub const BG_FAINT: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 31, 244);
+pub const BG_HEADER: Color32 = Color32::from_rgba_unmultiplied_const(14, 21, 36, 246);
 pub const BG_SURFACE: Color32 = BG_HEADER;
-pub const BG_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(19, 28, 46, 244);
+pub const BG_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(17, 24, 42, 250);
 pub const BG_CARD: Color32 = BG_ELEVATED;
-pub const BG_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(27, 40, 64, 248);
+pub const BG_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(21, 28, 53, 254);
 /// Cool cyan tint for pressed controls and persistent selections.
-pub const BG_ACTIVE: Color32 = Color32::from_rgba_unmultiplied_const(10, 32, 50, 248);
+pub const BG_ACTIVE: Color32 = Color32::from_rgba_unmultiplied_const(8, 29, 49, 254);
 
-pub const GLASS_BASE: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 218);
+pub const GLASS_BASE: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 238);
 pub const GLASS_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(10, 15, 24, 240);
-pub const GLASS_PILL: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 30, 212);
+pub const GLASS_PILL: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 30, 244);
 pub const GLASS_RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 22);
 pub const GLASS_SPECULAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 44);
 pub const GLASS_SHADOW: Color32 = Color32::from_black_alpha(128);
@@ -52,7 +53,7 @@ pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(244, 63, 94);
 /// Hail markers and overlays.
 #[allow(dead_code, reason = "Reserved for hail overlays")]
-pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(168, 85, 247);
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(175, 95, 248);
 pub const ACCENT_WARN_TOR: Color32 = ACCENT_CRIMSON;
 pub const ACCENT_WARN_SVR: Color32 = ACCENT_AMBER;
 /// Flash Flood Warning accent (`#22C55E`).
@@ -116,10 +117,16 @@ fn workstation_fonts() -> &'static egui::FontDefinitions {
 }
 
 #[cfg(windows)]
+fn windows_font_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("Fonts")
+}
+
+#[cfg(windows)]
 fn prepend_windows_fonts(mut fonts: egui::FontDefinitions) -> egui::FontDefinitions {
     use egui::{FontData, FontFamily};
 
-    let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    let dir = windows_font_dir();
     for (family, candidates) in [
         (
             FontFamily::Proportional,
@@ -358,71 +365,110 @@ mod tests {
     use crate::visual_qa::wcag_contrast_ratio;
 
     #[test]
-    fn wcag_2_1_contrast_matrix() {
+    fn canvas_and_glass_contrast_reference_values() {
         // Reference ratios for opaque canvas and glass composited over that canvas.
-        // Apply the AA floor before rounding, including for small colored labels.
         for (name, ink, canvas, glass) in [
-            ("TEXT_PRIMARY", TEXT_PRIMARY, 18.299309, 17.831111),
-            ("TEXT_SECONDARY", TEXT_SECONDARY, 13.502511, 13.157042),
-            ("TEXT_MUTED", TEXT_MUTED, 7.011722, 6.832323),
-            ("ACCENT_CYAN", ACCENT_CYAN, 9.357895, 9.118468),
-            ("ACCENT_AMBER", ACCENT_AMBER, 9.334_43, 9.095604),
-            ("ACCENT_EMERALD", ACCENT_EMERALD, 7.903003, 7.700_8),
-            ("ACCENT_CRIMSON", ACCENT_CRIMSON, 5.459764, 5.320073),
-            ("ACCENT_VIOLET", ACCENT_VIOLET, 5.066642, 4.937009),
-            ("ACCENT_WARN_FFW", ACCENT_WARN_FFW, 8.798001, 8.572_9),
-            ("ACCENT_WARN_SMW", ACCENT_WARN_SMW, 8.857666, 8.631038),
+            ("TEXT_PRIMARY", TEXT_PRIMARY, 18.299309, 17.757653),
+            ("TEXT_SECONDARY", TEXT_SECONDARY, 13.502511, 13.102839),
+            ("TEXT_MUTED", TEXT_MUTED, 7.011722, 6.804176),
+            ("ACCENT_CYAN", ACCENT_CYAN, 9.357895, 9.080903),
+            ("ACCENT_AMBER", ACCENT_AMBER, 9.334_43, 9.058133),
+            ("ACCENT_EMERALD", ACCENT_EMERALD, 7.903003, 7.669076),
+            ("ACCENT_CRIMSON", ACCENT_CRIMSON, 5.459764, 5.298156),
+            ("ACCENT_VIOLET", ACCENT_VIOLET, 5.551299, 5.386981),
+            ("ACCENT_WARN_FFW", ACCENT_WARN_FFW, 8.798001, 8.537582),
+            ("ACCENT_WARN_SMW", ACCENT_WARN_SMW, 8.857666, 8.595481),
         ] {
             for (surface, bg, expected) in [
                 ("BG_CANVAS", BG_CANVAS, canvas),
                 ("GLASS_BASE", GLASS_BASE, glass),
             ] {
                 let ratio = wcag_contrast_ratio(ink, bg);
-                assert!(ratio >= 4.5, "{name} on {surface} has contrast {ratio}:1");
                 assert!(
                     (ratio - expected).abs() < 1e-5,
                     "{name} on {surface} expected {expected}:1, got {ratio}:1"
                 );
             }
         }
-        // A white map tile gives the brightest possible backing for muted text.
-        assert!(wcag_contrast_ratio(TEXT_MUTED, Color32::WHITE.blend(GLASS_BASE)) >= 4.5);
     }
 
     #[test]
-    fn glass_surfaces_preserve_text_and_signal_contrast_over_the_canvas() {
-        for surface in [
-            BG_CANVAS,
-            BG_PANEL,
-            BG_FAINT,
-            BG_SURFACE,
-            BG_CARD,
-            BG_HOVER,
-            BG_ACTIVE,
-            GLASS_BASE,
-            GLASS_ELEVATED,
-            GLASS_PILL,
-        ] {
-            assert!(wcag_contrast_ratio(TEXT_PRIMARY, surface) >= 7.0);
-            assert!(wcag_contrast_ratio(TEXT_SECONDARY, surface) >= 7.0);
-            for fg in [
-                TEXT_MUTED,
-                ACCENT_CYAN,
-                ACCENT_LIVE,
-                ACCENT_WARN_SVR,
-                ACCENT_WARN_FFW,
-                ACCENT_WARN_SMW,
-            ] {
-                let ratio = wcag_contrast_ratio(fg, surface);
-                assert!(
-                    ratio >= 4.5,
-                    "{fg:?} on {surface:?} has contrast {ratio:.2}:1"
-                );
+    fn wcag_2_1_contrast_matrix() {
+        // Include aliases independently so changing one cannot bypass the AA check.
+        let inks = [
+            ("TEXT_PRIMARY", TEXT_PRIMARY),
+            ("TEXT_SECONDARY", TEXT_SECONDARY),
+            ("TEXT_MUTED", TEXT_MUTED),
+            ("ACCENT_PRIMARY", ACCENT_PRIMARY),
+            ("ACCENT_CYAN", ACCENT_CYAN),
+            ("ACCENT_EMERALD", ACCENT_EMERALD),
+            ("ACCENT_PHOSPHOR", ACCENT_PHOSPHOR),
+            ("ACCENT_CUDA", ACCENT_CUDA),
+            ("ACCENT_LIVE", ACCENT_LIVE),
+            ("ACCENT_AMBER", ACCENT_AMBER),
+            ("ACCENT_CRIMSON", ACCENT_CRIMSON),
+            ("ACCENT_VIOLET", ACCENT_VIOLET),
+            ("ACCENT_WARN_TOR", ACCENT_WARN_TOR),
+            ("ACCENT_WARN_SVR", ACCENT_WARN_SVR),
+            ("ACCENT_WARN_FFW", ACCENT_WARN_FFW),
+            ("ACCENT_WARN_SMW", ACCENT_WARN_SMW),
+        ];
+        // Rims, reflections and shadows are decorative strokes, not text backings.
+        let surfaces = [
+            ("BG_CANVAS", BG_CANVAS),
+            ("BG_PANEL", BG_PANEL),
+            ("BG_FAINT", BG_FAINT),
+            ("BG_HEADER", BG_HEADER),
+            ("BG_SURFACE", BG_SURFACE),
+            ("BG_ELEVATED", BG_ELEVATED),
+            ("BG_CARD", BG_CARD),
+            ("BG_HOVER", BG_HOVER),
+            ("BG_ACTIVE", BG_ACTIVE),
+            ("GLASS_BASE", GLASS_BASE),
+            ("GLASS_ELEVATED", GLASS_ELEVATED),
+            ("GLASS_PILL", GLASS_PILL),
+        ];
+        // White is the brightest possible tile behind a translucent surface.
+        for (backing, tile) in [("canvas", BG_CANVAS), ("white", Color32::WHITE)] {
+            let mut lowest = (f32::INFINITY, "", "");
+            for (surface, fill) in surfaces {
+                let bg = tile.blend(fill);
+                for (name, ink) in inks {
+                    let ratio = wcag_contrast_ratio(ink, bg);
+                    let floor = match ink {
+                        TEXT_PRIMARY | TEXT_SECONDARY => 7.0,
+                        _ => 4.5,
+                    };
+                    assert!(
+                        ratio >= floor,
+                        "{name} on {surface} over {backing} has contrast {ratio}:1"
+                    );
+                    if ratio < lowest.0 {
+                        lowest = (ratio, name, surface);
+                    }
+                }
             }
-            // Hover uses brighter primary text. Violet is a marker color.
-            let min_text = if surface == BG_HOVER { 4.0 } else { 4.5 };
-            assert!(wcag_contrast_ratio(ACCENT_WARN_TOR, surface) >= min_text);
-            assert!(wcag_contrast_ratio(ACCENT_VIOLET, surface) >= 3.0);
+            let (ratio, name, surface) = lowest;
+            println!("Minimum over {backing}: {name} on {surface} = {ratio}:1");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_windows_fonts_take_priority() {
+        use egui::FontFamily::{Monospace, Proportional};
+
+        let fonts = workstation_fonts();
+        for (family, name) in [
+            (Proportional, "SegUIVar.ttf"),
+            (Monospace, "CascadiaMono.ttf"),
+        ] {
+            if let Ok(bytes) = std::fs::read(windows_font_dir().join(name))
+                && !bytes.is_empty()
+            {
+                assert_eq!(fonts.families[&family][0], name);
+                assert_eq!(fonts.font_data[name].font.as_ref(), bytes);
+            }
         }
     }
 
@@ -450,14 +496,18 @@ mod tests {
                         let font = &style.text_styles[&role];
                         let names = &fonts.definitions().families[&font.family];
                         assert!(names.ends_with(&defaults.families[&font.family]));
-                        assert!(fonts.has_glyphs(font, "−12° · 65 dBZ →"));
+                        for glyph in "−12° · 65 dBZ → Δ".chars() {
+                            assert!(fonts.has_glyph(font, glyph), "{role:?} missing {glyph:?}");
+                        }
                     }
                     let mono = &style.text_styles[&TextStyle::Monospace];
                     assert_eq!(fonts.glyph_width(mono, '1'), fonts.glyph_width(mono, '8'));
                 });
             });
         };
-        check_fonts(workstation_fonts());
+        let cached = workstation_fonts();
+        assert!(std::ptr::eq(cached, workstation_fonts()));
+        check_fonts(cached);
         ctx.set_fonts(defaults.clone());
         check_fonts(&defaults);
     }

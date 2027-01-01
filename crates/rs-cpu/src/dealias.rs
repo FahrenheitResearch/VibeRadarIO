@@ -231,31 +231,28 @@ pub fn dealias_sweep_cpu(sweep: &CompactSweep) -> CompactSweep {
     let inv_two_nyq = 1.0 / two_nyq;
     let residual_limit = 0.55 * nyq;
 
-    let record_pair = |map: &mut HashMap<(u32, u32), [u32; 5]>,
-                       ra: u32,
-                       rb: u32,
-                       va: f32,
-                       vb: f32| {
-        if ra == u32::MAX || rb == u32::MAX || ra == rb {
-            return;
-        }
-        let (lo, hi, v_lo, v_hi) = if ra < rb {
-            (ra, rb, va, vb)
-        } else {
-            (rb, ra, vb, va)
+    let record_pair =
+        |map: &mut HashMap<(u32, u32), [u32; 5]>, ra: u32, rb: u32, va: f32, vb: f32| {
+            if ra == u32::MAX || rb == u32::MAX || ra == rb {
+                return;
+            }
+            let (lo, hi, v_lo, v_hi) = if ra < rb {
+                (ra, rb, va, vb)
+            } else {
+                (rb, ra, vb, va)
+            };
+            let diff = v_lo - v_hi;
+            let k = (diff * inv_two_nyq).round() as i32;
+            if k.abs() > 2 {
+                return;
+            }
+            let residual = (diff - (k as f32) * two_nyq).abs();
+            if residual > residual_limit {
+                return;
+            }
+            let entry = map.entry((lo, hi)).or_insert([0u32; 5]);
+            entry[(k + 2) as usize] += 1;
         };
-        let diff = v_lo - v_hi;
-        let k = (diff * inv_two_nyq).round() as i32;
-        if k.abs() > 2 {
-            return;
-        }
-        let residual = (diff - (k as f32) * two_nyq).abs();
-        if residual > residual_limit {
-            return;
-        }
-        let entry = map.entry((lo, hi)).or_insert([0u32; 5]);
-        entry[(k + 2) as usize] += 1;
-    };
 
     let edge_votes: HashMap<(u32, u32), [u32; 5]> = (0..nr)
         .into_par_iter()
@@ -471,9 +468,7 @@ pub fn dealias_sweep_cpu(sweep: &CompactSweep) -> CompactSweep {
                     _ => {
                         let v = src_val[g];
                         *slot = if v.is_finite() {
-                            ((v - out_offset) * inv_out_scale)
-                                .round()
-                                .clamp(2.0, 255.0) as u8
+                            ((v - out_offset) * inv_out_scale).round().clamp(2.0, 255.0) as u8
                         } else {
                             0
                         };

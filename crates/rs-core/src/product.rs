@@ -103,10 +103,9 @@ impl Product {
     pub const fn source_product(self) -> Product {
         match self {
             Product::StormRelativeVelocity | Product::AzimuthalShear => Product::Velocity,
-            Product::CompositeReflectivity
-            | Product::EchoTops
-            | Product::Vil
-            | Product::Mesh => Product::Reflectivity,
+            Product::CompositeReflectivity | Product::EchoTops | Product::Vil | Product::Mesh => {
+                Product::Reflectivity
+            }
             other => other,
         }
     }

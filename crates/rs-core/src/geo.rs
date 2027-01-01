@@ -90,7 +90,13 @@ impl MercatorCamera {
 
     /// Convert `(lat_deg, lon_deg)` to viewport-local screen pixel `(sx, sy)`.
     #[inline]
-    pub fn lat_lon_to_screen(self, lat_deg: f64, lon_deg: f64, width_px: f64, height_px: f64) -> (f32, f32) {
+    pub fn lat_lon_to_screen(
+        self,
+        lat_deg: f64,
+        lon_deg: f64,
+        width_px: f64,
+        height_px: f64,
+    ) -> (f32, f32) {
         let b = self.viewport_bounds(width_px, height_px);
         let (mx, my) = lat_lon_to_merc_norm(lat_deg, lon_deg);
         let sx = (mx - b.mx_min) * b.world_px;
@@ -148,7 +154,12 @@ impl MercatorCamera {
 }
 
 /// Great-circle `(distance_km, initial_bearing_deg_cw_from_north)` from point 1 to point 2.
-pub fn haversine_bearing_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> (f64, f64) {
+pub fn haversine_bearing_km(
+    lat1_deg: f64,
+    lon1_deg: f64,
+    lat2_deg: f64,
+    lon2_deg: f64,
+) -> (f64, f64) {
     let lat1 = lat1_deg.to_radians();
     let lat2 = lat2_deg.to_radians();
     let dlat = lat2 - lat1;
@@ -168,7 +179,12 @@ pub fn haversine_bearing_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_de
 
 /// Destination `(lat_deg, lon_deg)` starting from `(lat_deg, lon_deg)` moving `distance_km`
 /// along `bearing_deg` clockwise from north.
-pub fn destination_lat_lon(lat_deg: f64, lon_deg: f64, distance_km: f64, bearing_deg: f64) -> (f64, f64) {
+pub fn destination_lat_lon(
+    lat_deg: f64,
+    lon_deg: f64,
+    distance_km: f64,
+    bearing_deg: f64,
+) -> (f64, f64) {
     let lat1 = lat_deg.to_radians();
     let lon1 = lon_deg.to_radians();
     let brng = bearing_deg.to_radians();
@@ -178,16 +194,20 @@ pub fn destination_lat_lon(lat_deg: f64, lon_deg: f64, distance_km: f64, bearing
     let y = brng.sin() * ang.sin() * lat1.cos();
     let x = ang.cos() - lat1.sin() * lat2.sin();
     let lon2 = lon1 + y.atan2(x);
-    (lat2.to_degrees(), ((lon2.to_degrees() + 540.0) % 360.0) - 180.0)
+    (
+        lat2.to_degrees(),
+        ((lon2.to_degrees() + 540.0) % 360.0) - 180.0,
+    )
 }
 
 /// Standard 4/3 effective Earth radius radar beam height `(msl_m, agl_m)`.
 pub fn beam_height_m_43(slant_range_m: f64, elev_deg: f64, radar_elev_m: f64) -> (f64, f64) {
     let el = elev_deg.to_radians();
     let r = slant_range_m.max(0.0);
-    let agl = (r * r + EFFECTIVE_EARTH_RADIUS_M * EFFECTIVE_EARTH_RADIUS_M
+    let agl = (r * r
+        + EFFECTIVE_EARTH_RADIUS_M * EFFECTIVE_EARTH_RADIUS_M
         + 2.0 * r * EFFECTIVE_EARTH_RADIUS_M * el.sin())
-        .sqrt()
+    .sqrt()
         - EFFECTIVE_EARTH_RADIUS_M;
     (agl + radar_elev_m, agl)
 }

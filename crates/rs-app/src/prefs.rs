@@ -2,11 +2,13 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DEFAULT_SITE_ID: &str = "KTLX";
+// A normal file is a few hundred bytes. Bound allocations even for a corrupt file.
+const MAX_PREFS_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -66,11 +68,39 @@ pub fn load_prefs() -> UserPrefs {
 }
 
 pub fn load_prefs_from(path: &Path) -> UserPrefs {
-    File::open(path)
+    read_prefs_bytes(path)
         .ok()
-        .and_then(|file| serde_json::from_reader(BufReader::new(file)).ok())
+        .and_then(|bytes| parse_prefs(&bytes))
         .map(UserPrefs::sanitized)
         .unwrap_or_default()
+}
+
+fn parse_prefs(bytes: &[u8]) -> Option<UserPrefs> {
+    // Serde also accepts structs as positional arrays, which are unsafe
+    // across schema changes. Only named JSON fields are preferences.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn read_prefs_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_PREFS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    check_prefs_size(&bytes)?;
+    Ok(bytes)
+}
+
+fn check_prefs_size(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_PREFS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "preferences file too large",
+        ));
+    }
+    Ok(())
 }
 
 pub fn save_prefs(prefs: &UserPrefs) -> Result<(), String> {
@@ -78,10 +108,30 @@ pub fn save_prefs(prefs: &UserPrefs) -> Result<(), String> {
 }
 
 pub fn save_prefs_to(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&prefs.clone().sanitized())
-        .map_err(|err| format!("Could not serialize preferences: {err}"))?;
-    write_atomic(path, &bytes)
+    save_merged_prefs(path, prefs)
         .map_err(|err| format!("Could not save preferences to {}: {err}", path.display()))
+}
+
+fn save_merged_prefs(path: &Path, prefs: &UserPrefs) -> io::Result<()> {
+    // The UI constructs a fresh UserPrefs on every change. Preserve fields
+    // from newer versions on disk, and never mistake a read failure for {}.
+    let mut fields = match retry_sharing_conflicts(path, || read_prefs_bytes(path)) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Map<_, _>>(&bytes) {
+            Ok(fields) => fields,
+            // Loading can skip a future value too deeply nested to reserialize.
+            // Refuse to discard it, but allow genuinely corrupt files to recover.
+            Err(err) if parse_prefs(&bytes).is_some() => return Err(err.into()),
+            Err(_) => serde_json::Map::new(),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => return Err(err),
+    };
+    if let serde_json::Value::Object(current) = serde_json::to_value(prefs.clone().sanitized())? {
+        fields.extend(current);
+    }
+    let bytes = serde_json::to_vec_pretty(&fields)?;
+    check_prefs_size(&bytes)?;
+    write_atomic(path, &bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -103,26 +153,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
     let written = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
-    let result = written.and_then(|_| replace_file(&tmp, path));
+    // Windows rename requests replacement. Never delete the previous file first.
+    let result = written.and_then(|_| retry_sharing_conflicts(path, || fs::rename(&tmp, path)));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
 }
 
-fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
-    // Windows rename already requests replacement. Retry transient sharing
-    // conflicts without deleting the last good file or exposing a missing path.
+fn retry_sharing_conflicts<T>(
+    _path: &Path,
+    operation: impl Fn() -> io::Result<T>,
+) -> io::Result<T> {
     #[cfg(windows)]
     for delay_ms in [5, 15, 30] {
-        match fs::rename(tmp, path) {
-            Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) && path.is_file() => {
+        match operation() {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) && _path.is_file() => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             result => return result,
         }
     }
-    fs::rename(tmp, path)
+    operation()
 }
 
 #[cfg(test)]
@@ -186,10 +238,67 @@ mod tests {
         let path = dir.0.join("prefs.json");
         assert_eq!(load_prefs_from(&path), UserPrefs::default());
         assert_eq!(load_prefs_from(&dir.0), UserPrefs::default());
-        for data in ["", "invalid", r#"{"use_cuda":false"#, r#"{"use_cuda":1}"#] {
+        for data in [
+            "",
+            "   \r\n",
+            "invalid",
+            r#"{"use_cuda":false"#,
+            r#"{"use_cuda":1}"#,
+            r#"{"use_cuda":false} trailing"#,
+            r#"{"use_cuda":false,"use_cuda":true}"#,
+            r#"["KFWS",true,false,false,false,false,false]"#,
+        ] {
             fs::write(&path, data).unwrap();
             assert_eq!(load_prefs_from(&path), UserPrefs::default());
         }
+        fs::write(&path, b"{\"last_site_id\":\"\xff\"}").unwrap();
+        assert_eq!(load_prefs_from(&path), UserPrefs::default());
+        let prefs = UserPrefs {
+            use_cuda: false,
+            ..UserPrefs::default()
+        };
+        save_prefs_to(&path, &prefs).unwrap();
+        assert_eq!(load_prefs_from(&path), prefs);
+    }
+
+    #[test]
+    fn oversized_file_is_neither_partially_loaded_nor_overwritten() {
+        let dir = TestDir::new();
+        let path = dir.0.join("prefs.json");
+        let mut data = br#"{"use_cuda":false}"#.to_vec();
+        data.resize(MAX_PREFS_BYTES + 1, b' ');
+        fs::write(&path, &data).unwrap();
+        assert_eq!(load_prefs_from(&path), UserPrefs::default());
+        assert!(save_prefs_to(&path, &UserPrefs::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn deeply_nested_future_value_is_not_silently_discarded() {
+        let dir = TestDir::new();
+        let path = dir.0.join("prefs.json");
+        let nested = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        let data = format!(r#"{{"use_cuda":false,"future":{nested}}}"#);
+        fs::write(&path, &data).unwrap();
+        assert!(!load_prefs_from(&path).use_cuda);
+        assert!(save_prefs_to(&path, &UserPrefs::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn newer_fields_survive_changes_to_known_preferences() {
+        let dir = TestDir::new();
+        let path = dir.0.join("prefs.json");
+        let future = serde_json::json!({"layers": [true, null, "radar"], "zoom": 5});
+        let data = serde_json::json!({"future": future, "use_cuda": false});
+        fs::write(&path, data.to_string()).unwrap();
+        let mut prefs = load_prefs_from(&path);
+        assert!(!prefs.use_cuda);
+        prefs.use_cuda = true;
+        save_prefs_to(&path, &prefs).unwrap();
+        assert_eq!(load_prefs_from(&path), prefs);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future"], future);
     }
 
     #[test]
@@ -287,11 +396,35 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn reader_without_delete_sharing_blocks_only_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new();
+        let path = dir.0.join("prefs.json");
+        let original = br#"{"use_cuda":false}"#;
+        fs::write(&path, original).unwrap();
+        let reader = File::options()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        assert!(!load_prefs_from(&path).use_cuda);
+        assert!(save_prefs_to(&path, &UserPrefs::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.0.join("prefs.json.tmp").exists());
+        drop(reader);
+        save_prefs_to(&path, &UserPrefs::default()).unwrap();
+        assert!(load_prefs_from(&path).use_cuda);
+    }
+
+    #[test]
     fn failed_replace_cleans_up_its_temp_file() {
         let dir = TestDir::new();
         let path = dir.0.join("prefs.json");
         fs::create_dir(&path).unwrap();
         assert!(save_prefs_to(&path, &UserPrefs::default()).is_err());
+        assert!(write_atomic(&path, b"{}").is_err());
         assert!(path.is_dir());
         assert!(!dir.0.join("prefs.json.tmp").exists());
     }

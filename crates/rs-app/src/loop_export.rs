@@ -554,16 +554,92 @@ mod tests {
         }
     }
 
-    #[test]
-    fn file_exports_match_memory_and_invalid_input_preserves_existing_file() {
-        let dir = env::temp_dir().join(format!(
+    fn export_test_dir() -> PathBuf {
+        env::temp_dir().join(format!(
             "viberadar-export-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "full 4K round trip runs in release mode")]
+    fn branded_4k_png_and_apng_round_trip() {
+        use std::time::Instant;
+
+        const W: u32 = 3840;
+        const H: u32 = 2160;
+        let mut pixels = vec![0; (W * H * 4) as usize];
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % W as usize, i / W as usize);
+            pixel.copy_from_slice(&[x as u8, y as u8, (x ^ y) as u8, (x + y) as u8]);
+        }
+        let mut next = pixels.clone();
+        next.reverse();
+        let mut snapshot = plain(W, H, &pixels);
+        snapshot.label = "VIBERADARIO | KTLX | REF 0.5 DEG | 2026-12-31 21:05Z";
+        let mut frames = [plain(W, H, &pixels), plain(W, H, &next)];
+        frames[0].label = "VIBERADARIO | KTLX | REF | 21:05Z | F01/02";
+        frames[1].label = "VIBERADARIO | KTLX | REF | 21:10Z | F02/02";
+
+        // Compare the encoder's cropped footer with a full-image stamp.
+        let verify = |data: &[u8], frame: ExportFrame<'_>| {
+            let decoded = decode(data, W as usize, H as usize);
+            let mut expected = frame.rgba.to_vec();
+            stamp_export_badge(&mut expected, W, H, frame.label);
+            assert!(decoded == expected, "pixel mismatch for {}", frame.label);
+
+            // The leading V starts at (54, 2082), with 6x6 pixels per glyph cell.
+            let v = [
+                0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+            ];
+            for y in 0..42 {
+                for x in 0..30 {
+                    let offset = ((2082 + y) * W as usize + 54 + x) * 4;
+                    let white = decoded[offset..offset + 4] == [255; 4];
+                    assert_eq!(white, v[y / 6] & (1 << (x / 6)) != 0);
+                }
+            }
+        };
+
+        let dir = export_test_dir().with_extension("4k");
+        let png = dir.join("snapshot.png");
+        let apng = dir.join("loop.apng");
+        let start = Instant::now();
+        let size = snapshot.write_png(&png).unwrap();
+        println!("4K PNG: {size} bytes in {:?}", start.elapsed());
+        let bytes = fs::read(&png).unwrap();
+        assert_eq!(bytes.len(), size);
+        let parts = chunks(&bytes);
+        assert_eq!(be32(parts[0].1), W);
+        assert_eq!(be32(&parts[0].1[4..]), H);
+        verify(parts[1].1, snapshot);
+        drop(bytes);
+        fs::remove_file(png).unwrap();
+
+        let start = Instant::now();
+        let size = write_nowcast_loop_apng(&apng, &frames, 200).unwrap();
+        println!("4K APNG (2 frames): {size} bytes in {:?}", start.elapsed());
+        let bytes = fs::read(&apng).unwrap();
+        assert_eq!(bytes.len(), size);
+        let parts = chunks(&bytes);
+        assert_eq!(be32(parts[0].1), W);
+        assert_eq!(be32(&parts[0].1[4..]), H);
+        assert_eq!(be32(parts[1].1), 2);
+        assert_eq!(parts[3].0, b"IDAT");
+        assert_eq!(parts[5].0, b"fdAT");
+        verify(parts[3].1, frames[0]);
+        verify(&parts[5].1[4..], frames[1]);
+        fs::remove_file(apng).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn file_exports_match_memory_and_invalid_input_preserves_existing_file() {
+        let dir = export_test_dir();
         let path = dir.join("radar.png");
         let pixels = [0; 160 * 48 * 4];
         let raw = plain(160, 48, &pixels);

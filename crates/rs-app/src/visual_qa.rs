@@ -129,6 +129,19 @@ fn finite_text(text: &TextShape) -> bool {
         })
 }
 
+fn restricted_emoji(c: char) -> bool {
+    matches!(c as u32,
+        // The HUD excludes these entire symbol and pictograph ranges.
+        0x2600..=0x27BF | 0x1F300..=0x1FAFF |
+        // Other default emoji (Unicode 17 Emoji_Presentation), including flags.
+        0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE |
+        0x2B1B..=0x2B1C | 0x2B50 | 0x2B55 | 0x1F004 | 0x1F0CF | 0x1F18E |
+        0x1F191..=0x1F19A | 0x1F1E6..=0x1F1FF | 0x1F201 | 0x1F21A | 0x1F22F |
+        0x1F232..=0x1F236 | 0x1F238..=0x1F23A | 0x1F250..=0x1F251 |
+        // Keycaps and explicit emoji presentation, without banning plain digits.
+        0x20E3 | 0xFE0F)
+}
+
 impl VisualQaReport {
     fn check_shape(&mut self, shape: &Shape, screen: Rect, clip: Rect) {
         self.shapes_checked += 1;
@@ -183,18 +196,12 @@ impl VisualQaReport {
         self.text_shapes_checked += 1;
         let label = text.galley.text();
         // Layout can insert its own overflow character when truncating a label.
-        let restricted = |c: char| {
-            matches!(c as u32,
-                0x2600..=0x27BF | 0x1F300..=0x1FAFF |
-                // Regional indicators, keycaps and explicit emoji presentation.
-                0x1F1E6..=0x1F1FF | 0x20E3 | 0xFE0F)
-        };
-        if label.chars().any(restricted)
+        if label.chars().any(restricted_emoji)
             || text
                 .galley
                 .rows
                 .iter()
-                .any(|row| row.glyphs.iter().any(|g| restricted(g.chr)))
+                .any(|row| row.glyphs.iter().any(|g| restricted_emoji(g.chr)))
         {
             self.non_ascii_emoji_found.push(label.to_owned());
         }
@@ -223,6 +230,8 @@ impl VisualQaReport {
 
         // Match egui's glyph color precedence. Background and decoration vertices
         // share the row mesh but must never contribute to text contrast.
+        let rotation = egui::emath::Rot2::from_angle(text.angle);
+        let mut rect = Rect::NOTHING;
         let mut previous = Color32::TRANSPARENT;
         for row in &text.galley.rows {
             let visuals = &row.visuals;
@@ -236,7 +245,19 @@ impl VisualQaReport {
                     None => vertex.color,
                 };
                 let ink = color.gamma_multiply(text.opacity_factor.min(1.0));
-                if ink == previous || ink == Color32::TRANSPARENT {
+                // Zero alpha with nonzero RGB is visible additive ink in egui.
+                if ink == Color32::TRANSPARENT {
+                    continue;
+                }
+                // Build bounds in galley space before translating to screen
+                // coordinates, matching egui's rounding at fractional scales.
+                // Rotating individual vertices excludes empty galley corners.
+                let point = (rotation * (row.pos.to_vec2() + vertex.pos.to_vec2())).to_pos2();
+                if !point.is_finite() {
+                    return false;
+                }
+                rect.extend_with(point);
+                if ink == previous {
                     continue;
                 }
                 previous = ink;
@@ -246,8 +267,8 @@ impl VisualQaReport {
                 }
             }
         }
-        if finite && previous != Color32::TRANSPARENT {
-            let rect = text.visual_bounding_rect();
+        if finite && rect != Rect::NOTHING {
+            let rect = rect.translate(text.pos.to_vec2());
             if !finite_rect(rect) {
                 return false;
             }
@@ -326,7 +347,7 @@ mod tests {
         assert_eq!(BG_CANVAS, Color32::from_rgb(5, 8, 14));
         assert_eq!(
             composite_over(GLASS_BASE, BG_CANVAS),
-            Color32::from_rgb(9, 12, 21)
+            Color32::from_rgb(8, 13, 22)
         );
     }
 
@@ -363,6 +384,51 @@ mod tests {
         assert_eq!(report.shapes_checked, 7);
         assert_eq!(report.non_finite_geometry_count, 5);
         assert_eq!(report.text_shapes_checked, 0);
+        assert_eq!(report.min_glass_text_contrast, 0.0);
+    }
+
+    #[test]
+    fn rejects_nan_strokes_even_on_transparent_shapes() {
+        use egui::epaint::{CubicBezierShape, PathStroke, QuadraticBezierShape};
+
+        let stroke = Stroke::new(f32::NAN, Color32::TRANSPARENT);
+        let output = frame(|ui| {
+            let p = SCREEN.center();
+            // Converting an empty Stroke to PathStroke would discard its width.
+            let path = PathStroke::new(f32::NAN, Color32::TRANSPARENT);
+            ui.painter().add(Shape::Vec(vec![
+                Shape::circle_stroke(p, 5.0, stroke),
+                Shape::ellipse_stroke(p, egui::vec2(2.0, 3.0), stroke),
+                Shape::rect_stroke(SCREEN, 0, stroke, egui::StrokeKind::Inside),
+                Shape::line_segment([SCREEN.min, p], stroke),
+                Shape::line(vec![SCREEN.min, p, SCREEN.max], path.clone()),
+                QuadraticBezierShape::from_points_stroke(
+                    [SCREEN.min, p, SCREEN.max],
+                    false,
+                    Color32::TRANSPARENT,
+                    path.clone(),
+                )
+                .into(),
+                CubicBezierShape::from_points_stroke(
+                    [
+                        SCREEN.min,
+                        SCREEN.right_top(),
+                        SCREEN.left_bottom(),
+                        SCREEN.max,
+                    ],
+                    false,
+                    Color32::TRANSPARENT,
+                    path,
+                )
+                .into(),
+                label(ui, "hidden", p)
+                    .with_underline(stroke)
+                    .with_opacity_factor(0.0)
+                    .into(),
+            ]));
+        });
+        let report = audit_egui_output(&output, SCREEN);
+        assert_eq!(report.non_finite_geometry_count, 8);
         assert_eq!(report.min_glass_text_contrast, 0.0);
     }
 
@@ -467,11 +533,75 @@ mod tests {
     }
 
     #[test]
-    fn detects_both_restricted_ranges_without_rejecting_units() {
-        let codes = [0x2600, 0x27BF, 0x1F300, 0x1FAFF, 0x1F1E6, 0x20E3, 0xFE0F];
+    fn rotated_multiline_clipping_ignores_empty_corners_but_catches_cut_glyphs() {
+        let output = frame(|ui| {
+            for (value, cut) in [("long row\ni", 5.0), ("long row\nj", 22.0)] {
+                let text =
+                    label(ui, value, SCREEN.center()).with_angle(std::f32::consts::FRAC_PI_4);
+                let mut clip = SCREEN;
+                clip.max.y = text.visual_bounding_rect().bottom() - cut;
+                ui.painter().with_clip_rect(clip).add(text);
+            }
+        });
+        let report = audit_egui_output(&output, SCREEN);
+        assert_eq!(report.clipped_or_offscreen_texts, ["long row\nj"]);
+        assert!(report.local_clip_overhangs.is_empty());
+    }
+
+    #[test]
+    fn invisible_glyphs_do_not_affect_contrast_or_clipping() {
+        let output = frame(|ui| {
+            let mut hidden = label(ui, "fallback", SCREEN.max);
+            hidden.fallback_color = Color32::TRANSPARENT;
+            ui.painter().add(hidden);
+            ui.painter().add(
+                label(ui, "override", SCREEN.max).with_override_text_color(Color32::TRANSPARENT),
+            );
+            ui.painter()
+                .add(label(ui, "rounded", SCREEN.max).with_opacity_factor(0.001));
+
+            let mut job = egui::text::LayoutJob::default();
+            for (value, color) in [
+                ("OK", TEXT_PRIMARY),
+                ("hidden suffix", Color32::TRANSPARENT),
+            ] {
+                job.append(
+                    value,
+                    0.0,
+                    egui::TextFormat {
+                        color,
+                        ..Default::default()
+                    },
+                );
+            }
+            let text = TextShape::new(
+                pos2(SCREEN.right() - 30.0, 20.0),
+                ui.painter().layout_job(job),
+                Color32::BLACK,
+            );
+            assert!(text.visual_bounding_rect().right() > SCREEN.right());
+            ui.painter().add(text);
+        });
+        let report = audit_egui_output(&output, SCREEN);
+        assert_eq!(report.text_shapes_checked, 4);
+        assert!(report.clipped_or_offscreen_texts.is_empty(), "{report:?}");
+        assert!(report.local_clip_overhangs.is_empty());
+        assert_eq!(
+            report.min_glass_text_contrast,
+            wcag_contrast_ratio(TEXT_PRIMARY, GLASS_BASE)
+        );
+    }
+
+    #[test]
+    fn detects_restricted_emoji_without_rejecting_units_or_ordinary_arrows() {
+        let codes = [
+            0x2600, 0x27BF, 0x1F300, 0x1FAFF, 0x1F1E6, 0x1F1FF, 0x20E3, 0xFE0F, 0x231A, 0x23F3,
+            0x25FD, 0x2B50, 0x1F004, 0x1F0CF, 0x1F191, 0x1F251,
+        ];
         let labels = codes.map(|code| format!("status {}", char::from_u32(code).unwrap()));
         let output = frame(|ui| {
-            let mut children = vec![label(ui, "20 \u{b0}C / m\u{b2}", pos2(40.0, 40.0)).into()];
+            let mut children =
+                vec![label(ui, "20 \u{b0}C \u{2192} m\u{b2}", pos2(40.0, 40.0)).into()];
             for value in &labels {
                 children.push(label(ui, value, pos2(40.0, 60.0)).into());
             }
