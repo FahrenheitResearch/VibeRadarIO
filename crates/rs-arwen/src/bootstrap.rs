@@ -304,9 +304,9 @@ fn with_repo(mut cmd: Command, runtime: &ArwenEnvironment) -> Result<Command, St
 
 fn package(major: u32) -> &'static str {
     if major >= 13 {
-        "gpuwm[all-cu13]"
+        "gpuwm[all-cu13]>=3.1.5"
     } else {
-        "gpuwm[all-cu12]"
+        "gpuwm[all-cu12]>=3.1.5"
     }
 }
 
@@ -411,7 +411,8 @@ fn doctor_output(runtime: &ArwenEnvironment, geog: &str) -> Result<(ExitStatus, 
         // Skip heavy CLI imports and unrelated route checks. Older releases
         // import this module silently, so fall back within the same deadline.
         let mut cmd = quiet_command(py);
-        cmd.args(["-m", "gpuwm.doctor", "--source", "hrrr"]);
+        // 3.1.5 folds successful bridge and table checks in the short report.
+        cmd.args(["-m", "gpuwm.doctor", "--source", "hrrr", "--explain"]);
         let result = run(with_repo(cmd, runtime)?)?;
         if result
             .1
@@ -421,7 +422,9 @@ fn doctor_output(runtime: &ArwenEnvironment, geog: &str) -> Result<(ExitStatus, 
             return Ok(result);
         }
     }
-    run(gpuwm_command(runtime, "doctor")?)
+    let mut cmd = gpuwm_command(runtime, "doctor")?;
+    cmd.arg("--explain");
+    run(cmd)
 }
 
 fn doctor(runtime: &ArwenEnvironment, status: &mut ArwenBootstrapStatus) -> Result<(), String> {
@@ -462,7 +465,7 @@ pub fn probe_arwen_bootstrap(
         geog_ok: geog.is_some(),
         geog_path: geog.map(|p| p.display().to_string()).unwrap_or_default(),
         recommended_pip_cmd: format!(
-            "pip install \"{}\" && gpuwm setup && gpuwm fetch-geog",
+            "python -m pip install --upgrade \"{}\" && gpuwm setup",
             package(cuda_major)
         ),
         ..Default::default()
@@ -536,7 +539,7 @@ fn install_commands(
             let py = python_for(runtime, "").ok_or("Python was not found")?;
             check_destination(&py, runtime)?;
             let mut pip = quiet_command(&py);
-            pip.args(["-m", "pip", "install", package(major)]);
+            pip.args(["-m", "pip", "install", "--upgrade", package(major)]);
             // Use the same interpreter even if the newly installed console
             // script isn't on PATH. Don't shadow the wheel with a checkout.
             let mut setup = quiet_command(py);
@@ -669,9 +672,9 @@ mod tests {
         ] {
             assert_eq!(cuda_major_from(header), expected);
         }
-        assert_eq!(package(0), "gpuwm[all-cu12]");
-        assert_eq!(package(12), "gpuwm[all-cu12]");
-        assert_eq!(package(14), "gpuwm[all-cu13]");
+        assert_eq!(package(0), "gpuwm[all-cu12]>=3.1.5");
+        assert_eq!(package(12), "gpuwm[all-cu12]>=3.1.5");
+        assert_eq!(package(14), "gpuwm[all-cu13]>=3.1.5");
     }
 
     // Findings from the 2.6.1 source checkout. Unrelated gaps and the
@@ -773,12 +776,13 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
         let steps = install_commands(InstallGpuwmAndSetup, &runtime, 13).unwrap();
         assert_eq!(steps.len(), 2);
         assert!(steps.iter().all(|(_, cmd)| cmd.get_program() == py));
-        assert!(
-            steps[0]
-                .1
-                .get_args()
-                .eq(["-m", "pip", "install", "gpuwm[all-cu13]"])
-        );
+        assert!(steps[0].1.get_args().eq([
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "gpuwm[all-cu13]>=3.1.5"
+        ]));
         assert!(steps[1].1.get_args().eq(["-m", "gpuwm.cli", "setup"]));
         let doctor = gpuwm_command(&runtime, "doctor").unwrap();
         let (_, Some(paths)) = doctor.get_envs().find(|(k, _)| *k == "PYTHONPATH").unwrap() else {
@@ -927,7 +931,7 @@ gpuwm doctor: 3 gap(s), 0 of them blocking (exit 0) -- 1 degraded, 2 opt-in.";
         };
         assert_eq!(
             status.recommended_pip_cmd,
-            format!("pip install \"gpuwm[all-{extra}]\" && gpuwm setup && gpuwm fetch-geog")
+            format!("python -m pip install --upgrade \"gpuwm[all-{extra}]>=3.1.5\" && gpuwm setup")
         );
         if !status.geog_path.is_empty() {
             assert!(geog_indexed(Path::new(&status.geog_path)));

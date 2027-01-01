@@ -517,7 +517,10 @@ L_R_EXIT:
     ld.param.f32 %f2, [p_offset];
     ld.param.f32 %f3, [p_inv_scale];
     mul.f32      %f4, %f0, 0f40000000;      // two_nyq = 2 * nyq
-    neg.f32      %f5, %f0;                  // neg_nyq = -nyq
+    // A jump close to Nyquist is ambiguous. Preserve a sharp couplet
+    // rather than flipping its sign for a marginal continuity gain.
+    mul.f32      %f21, %f0, 0f3F8CCCCD;     // radial threshold = 1.10 * nyq
+    neg.f32      %f5, %f21;
 
     // Row base pointers for radial r
     mul.wide.u32 %rd2, %r3, %r5;            // r * num_gates
@@ -572,12 +575,12 @@ L_D_P0_VALID:
 L_D_P0_UNFOLD:
     // Up to 2 Nyquist folds in either direction
     sub.f32      %f9, %f8, %f6;             // diff = v - ref_v
-    setp.gt.f32  %p5, %f9, %f0;
+    setp.gt.f32  %p5, %f9, %f21;
     sub.f32      %f10, %f8, %f4;
     selp.f32     %f8, %f10, %f8, %p5;
 
     sub.f32      %f9, %f8, %f6;
-    setp.gt.f32  %p5, %f9, %f0;
+    setp.gt.f32  %p5, %f9, %f21;
     sub.f32      %f10, %f8, %f4;
     selp.f32     %f8, %f10, %f8, %p5;
 
@@ -694,9 +697,9 @@ L_D_EXIT:
 // 3. rs_detect_azshear_tds
 // ============================================================================
 // Scans (primary_nr, primary_ng) in VRAM to compute azimuthal shear and detect:
-//   kind = 0: TDS (Tornado Debris Signature: strong shear + REF >= 35 + CC in [0.20, 0.85])
-//   kind = 1: Mesocyclone (strong shear + REF >= 25 when REF present)
-//   kind = 2: HailCore (REF >= 60 dBZ + CC >= 0.70 when CC present)
+//   kind = 0: TDS (rotation, REF >= 38 and CC in [0.25, 0.82])
+//   kind = 1: Mesocyclone (strong shear and REF >= 42)
+//   kind = 2: HailCore (REF >= 62 dBZ + CC >= 0.70 when CC present)
 //
 // Emits 28-byte GpuCandidate structs:
 //   offset 0:  u32 radial
@@ -1076,13 +1079,13 @@ L_S_CLASSIFY:
     bra          L_S_CHECK_HAIL;
 
 L_S_CHECK_MESO:
-    // --- Mesocyclone (kind = 1): cyclonic shear >= 10.0 && dv >= 22.0 && (no ref || ref >= 35.0)
-    setp.ge.f32  %p16, %f5,  0f41200000;    // shear >= 10.0
-    setp.ge.f32  %p17, %f6,  0f41B00000;    // dv >= 22.0
+    // Require a reflectivity core and exclude residual Nyquist wraps.
+    setp.ge.f32  %p16, %f5,  0f41600000;    // shear >= 14.0
+    setp.ge.f32  %p17, %f6,  0f41D00000;    // dv >= 26.0
     and.pred     %p16, %p16, %p17;
-    setp.eq.u64  %p17, %rd6, 0;             // ref sweep absent?
-    setp.ge.f32  %p18, %f16, 0f420C0000;    // ref_dbz >= 35.0
-    or.pred      %p17, %p17, %p18;
+    setp.le.f32  %p17, %f6,  0f42960000;    // dv <= 75.0
+    and.pred     %p16, %p16, %p17;
+    setp.ge.f32  %p17, %f16, 0f42280000;    // ref_dbz >= 42.0
     and.pred     %p16, %p16, %p17;
     @!%p16 bra   L_S_CHECK_HAIL;
 
@@ -1103,8 +1106,8 @@ L_S_CHECK_MESO:
     st.global.f32 [%rd15 + 24], %f5;        // shear_1e3
 
 L_S_CHECK_HAIL:
-    // --- HailCore (kind = 2): ref_dbz >= 60.0 && (cc unavailable || cc >= 0.70)
-    setp.ge.f32  %p19, %f16, 0f42700000;    // ref_dbz >= 60.0
+    // --- HailCore (kind = 2): ref_dbz >= 62.0 && (cc unavailable || cc >= 0.70)
+    setp.ge.f32  %p19, %f16, 0f42780000;    // ref_dbz >= 62.0
     setp.lt.f32  %p20, %f29, 0f00000000;    // cc unavailable
     setp.ge.f32  %p21, %f29, 0f3F333333;    // cc >= 0.70
     or.pred      %p20, %p20, %p21;

@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rs_core::{
     BackendTelemetry, Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams,
     DetectionKind, DetectionMarker, MercatorCamera, MesoField, MesoGrid2D, Product, RenderParams,
-    Volume3DParams, destination_lat_lon, haversine_bearing_km, lut_for_product,
+    Volume3DParams, destination_lat_lon, frame::nms_markers, lut_for_product,
     merc_norm_to_lat_lon,
 };
 
@@ -1067,23 +1067,23 @@ fn cluster_candidates(
     }
 
     let elev_cos = (primary_sweep.elevation_deg as f64).to_radians().cos();
-    let mut raw_markers: Vec<DetectionMarker> = Vec::with_capacity(candidates.len());
+    let (mut tds, mut meso, mut hail) = (Vec::new(), Vec::new(), Vec::new());
 
     for c in candidates {
         let Some(&az_deg) = primary_sweep.azimuths_deg.get(c.radial as usize) else {
             continue;
         };
-        let kind = match c.kind {
-            0 => DetectionKind::Tds,
-            1 => DetectionKind::Mesocyclone,
-            2 => DetectionKind::HailCore,
+        let (kind, group) = match c.kind {
+            0 => (DetectionKind::Tds, &mut tds),
+            1 => (DetectionKind::Mesocyclone, &mut meso),
+            2 if c.ref_dbz >= 62.0 => (DetectionKind::HailCore, &mut hail),
             _ => continue,
         };
         let slant_m = primary_sweep.first_gate_m as f64
             + (c.gate as f64 + 0.5) * primary_sweep.gate_spacing_m as f64;
         let ground_km = (slant_m * elev_cos) * 0.001;
         let (lat, lon) = destination_lat_lon(frame.site_lat, frame.site_lon, ground_km, az_deg as f64);
-        raw_markers.push(DetectionMarker {
+        group.push(DetectionMarker {
             kind,
             lat,
             lon,
@@ -1094,60 +1094,10 @@ fn cluster_candidates(
         });
     }
 
-    // Sort strongest first (within each kind and overall).
-    raw_markers.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-
-    // Reject isolated single-gate Doppler clutter spikes: require at least 2 nearby
-    // candidate gates of the same kind within 5 km before promoting a signature marker.
-    let mut kept: Vec<DetectionMarker> = Vec::new();
-    let mut tds_count = 0usize;
-    let mut meso_count = 0usize;
-    let mut hail_count = 0usize;
-
-    for (idx, m) in raw_markers.iter().enumerate() {
-        let (min_sep_km, max_for_kind, current_count) = match m.kind {
-            DetectionKind::Tds => (16.0, 3usize, tds_count),
-            DetectionKind::Mesocyclone => (22.0, 4usize, meso_count),
-            DetectionKind::HailCore => (22.0, 4usize, hail_count),
-        };
-        if current_count >= max_for_kind {
-            continue;
-        }
-        let suppressed = kept.iter().any(|existing| {
-            existing.kind == m.kind
-                && haversine_bearing_km(existing.lat, existing.lon, m.lat, m.lon).0 < min_sep_km
-        });
-        if suppressed {
-            continue;
-        }
-        let has_neighbor_support = raw_markers.iter().enumerate().any(|(j, other)| {
-            j != idx
-                && other.kind == m.kind
-                && haversine_bearing_km(m.lat, m.lon, other.lat, other.lon).0 < 5.0
-        });
-        if !has_neighbor_support {
-            continue;
-        }
-        kept.push(*m);
-        match m.kind {
-            DetectionKind::Tds => tds_count += 1,
-            DetectionKind::Mesocyclone => meso_count += 1,
-            DetectionKind::HailCore => hail_count += 1,
-        }
-    }
-
-    // Order TDS first, then Mesocyclone, then HailCore, strongest first within each kind.
-    kept.sort_by(|a, b| {
-        let rank = |k: DetectionKind| match k {
-            DetectionKind::Tds => 0u8,
-            DetectionKind::Mesocyclone => 1u8,
-            DetectionKind::HailCore => 2u8,
-        };
-        rank(a.kind)
-            .cmp(&rank(b.kind))
-            .then_with(|| b.strength.total_cmp(&a.strength))
-    });
-
+    // Resolve TDS first even when a nearby velocity couplet scores higher.
+    let mut kept = nms_markers(tds, 3, &[]);
+    kept.extend(nms_markers(meso, 5, &kept));
+    kept.extend(nms_markers(hail, 4, &[]));
     kept
 }
 
@@ -1629,7 +1579,44 @@ mod tests {
     }
 
     #[test]
+    fn clustering_requires_local_support_and_keeps_debris_first() {
+        let sweep = make_uniform_sweep(Product::Velocity, 360, 400, |_, _| 0.0);
+        let frame = make_frame(vec![sweep]);
+        let mut raw = Vec::new();
+        let mut core = |kind, radial, count, strength, ref_dbz| {
+            raw.extend((0..count).map(|i| GpuCandidate {
+                kind,
+                radial,
+                gate: 190 + i,
+                strength,
+                ref_dbz,
+                ..Default::default()
+            }));
+        };
+        core(1, 0, 5, 99.0, 55.0); // Stronger than the nearby TDS.
+        core(0, 5, 3, 30.0, 55.0);
+        core(1, 40, 4, 95.0, 55.0); // Four gates and distant support.
+        core(1, 60, 2, 90.0, 55.0);
+        core(1, 90, 5, 55.0, 55.0);
+        core(1, 110, 5, 50.0, 55.0); // Inside 30 km.
+        core(1, 180, 5, 45.0, 55.0);
+        core(1, 270, 5, 40.0, 55.0); // Beyond the cap.
+        core(2, 180, 4, 61.0, 61.0);
+        core(2, 270, 4, 62.0, 62.0);
+
+        let markers = cluster_candidates(&frame, &frame.sweeps[0], &raw);
+        let scores: Vec<_> = markers.iter().map(|m| (m.kind, m.strength)).collect();
+        assert_eq!(scores, [
+            (DetectionKind::Tds, 30.0),
+            (DetectionKind::Mesocyclone, 55.0),
+            (DetectionKind::Mesocyclone, 45.0),
+            (DetectionKind::HailCore, 62.0),
+        ]);
+    }
+
+    #[test]
     fn test_detect_signatures_tds_meso_hail() {
+        use rs_core::haversine_bearing_km;
         let engine = CudaEngine::try_init().expect("CUDA init");
         let num_radials = 720usize;
         let num_gates = 400usize;

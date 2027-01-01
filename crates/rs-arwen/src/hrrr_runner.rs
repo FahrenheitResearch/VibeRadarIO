@@ -1,10 +1,11 @@
-//! Single-domain, real-data ArWen forecasts. The Python environment that
+//! Real-data ArWen forecasts and moving storm nests. The Python environment that
 //! prepares the domain also owns its physics registry and evidence formats.
 
 use crate::{ArwenEnvironment, ArwenSupervisedRun, render_arwen_tiles_toml, spawn_arwen_run};
 use rs_core::{ArwenInitSource, ArwenLaunchMode, ArwenRunConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +85,10 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
         "plan": HrrrRunPlanSummary::from(cfg),
         "center": [cfg.center_lat, cfg.center_lon],
         "mp": cfg.physics.mp_physics_id(),
+        "suite": cfg.physics.physics_suite_toml(),
+        "hunt": cfg.launch_mode == ArwenLaunchMode::HuntStorm,
+        "hunt_minutes": cfg.hunt_minutes,
+        "hunt_storms": cfg.hunt_storms,
         "scan_minutes": cfg.scan_interval_min,
         "geog": if geog.is_empty() { PathBuf::new() } else { absolute(Path::new(geog)) },
         "tiles": format!("[tiles]{tiles}"),
@@ -114,7 +119,7 @@ ROOT = Path(CFG["root"])
 DATA = ROOT / "data"
 PREPARED = ROOT / "prepared"
 OUT = ROOT / "wrfout"
-CONFIG = ROOT / "experiment.toml"
+CONFIG = ROOT / ("storms.toml" if CFG["hunt"] else "experiment.toml")
 WPS = ROOT / "namelist.wps"
 PLAN = CFG["plan"]
 SOURCE = PLAN["source"]
@@ -204,6 +209,47 @@ def hrrr_inputs(exp):
     route.verify_round_trip(exp, WPS, paths["namelist_input"])
 
 
+def severe_diagnostics(text):
+    # Update the wizard's [shared] table without duplicating an existing key.
+    if "enable_severe_diagnostics" in tomllib.loads(text)["shared"]:
+        return re.sub(r"(?m)^enable_severe_diagnostics\s*=.*$",
+                      "enable_severe_diagnostics = true", text)
+    return text.replace("[shared]\n", "[shared]\nenable_severe_diagnostics = true\n", 1)
+
+
+def hunt_domain(cycle, seconds, interval):
+    if SOURCE not in ("hrrr", "gfs"):
+        raise ValueError("Hunt requires HRRR or GFS")
+    if not 1 <= CFG["hunt_storms"] <= 3 or (CFG["hunt_minutes"] and
+                                            not 10 <= CFG["hunt_minutes"] <= 180):
+        raise ValueError("Choose 1-3 storms and 10-180 minutes or Full Storm")
+    lat, lon = CFG["center"]
+    dx = PLAN["dx_m"] / 1000
+    extent = max(PLAN["nx"], PLAN["ny"]) * dx
+    args = [*CLI, "domain", "--point", f"{lat},{lon}", "--point-extent-km", f"{extent:g}",
+            "--root-dx", f"{dx:g}", "--source", SOURCE, "--cycle", cycle.strftime("%Y-%m-%dT%H"),
+            "--hours", str(math.ceil(seconds / 3600)), "--history-interval", str(interval)]
+    if CFG["suite"]:
+        args += ["--physics-suite", CFG["suite"]]
+    else:
+        args += ["--physics-profile", PLAN["physics_profile"]]
+    if CFG["geog"]:
+        args += ["--geog-root", CFG["geog"]]
+    run("domain", [*args, "--out", CONFIG.name])
+    text = severe_diagnostics(CONFIG.read_text(encoding="utf-8"))
+    if "tiles" not in tomllib.loads(text):
+        text += "\n" + CFG["tiles"]
+    CONFIG.write_bytes(text.encode("utf-8"))
+
+
+def hunt():
+    args = [*CLI, "hunt", CONFIG.name, "--outdir", ROOT / "hunt"]
+    if CFG["hunt_minutes"]:
+        args += ["--minutes", str(CFG["hunt_minutes"])]
+    args += ["--storms", str(CFG["hunt_storms"])]
+    run("hunt", args)
+
+
 def domain(cycle, seconds, interval):
     from gpuwm import domain_wizard as wizard
 
@@ -220,7 +266,10 @@ def domain(cycle, seconds, interval):
         name="arwen_meso", start_time=cycle, hours=seconds / 3600,
         **geometry, fetch_hints=fetch, case_data=None,
         profile=PLAN["physics_profile"], history_interval_s=interval,
-        cumulus_requested=SOURCE == "hrrr")
+        cumulus_requested=SOURCE == "hrrr" and not CFG["suite"])
+    if CFG["suite"]:
+        from gpuwm.named_suite import named_in_text
+        text = severe_diagnostics(named_in_text(text, CFG["suite"]))
     # Keep the wizard's stable clock unless a requested whole-second
     # duration or scan would fall between model steps. Only shorten it.
     dt = wizard.root_time_step_s(CFG["center"][0], dx)
@@ -230,8 +279,10 @@ def domain(cycle, seconds, interval):
         text = re.sub(r"(?m)^time_step_fract_(num|den) = .*\n", "", text)
         text = re.sub(r"(?m)^time_step = .*$", f"time_step = {step}", text)
     text = re.sub(r"(?m)^run_seconds = .*$", f"run_seconds = {seconds}.0", text)
-    text += "\n[output]\nhistory_vars = " + json.dumps(PLAN["history_vars"]) + "\n\n"
-    text += CFG["tiles"]
+    # Keep the native suite history, including MSLP_MIN/MAX and wet hail.
+    if not CFG["suite"]:
+        text += "\n[output]\nhistory_vars = " + json.dumps(PLAN["history_vars"]) + "\n\n"
+    text += "\n" + CFG["tiles"]
     exp = wizard.experiment_from_text(text, source=SOURCE)
     if exp.root.run.mp_physics != CFG["mp"]:
         raise ValueError("ArWen profile disagrees with requested mp_physics")
@@ -240,11 +291,16 @@ def domain(cycle, seconds, interval):
     wps = re.sub(r"interval_seconds\s*=\s*\d+", "interval_seconds = 3600", wps)
     CONFIG.write_bytes(text.encode("utf-8"))
     WPS.write_bytes(wps.encode("utf-8"))
-    if SOURCE == "hrrr":
+    if SOURCE == "hrrr" and not CFG["suite"]:
         hrrr_inputs(exp)
-    (ROOT / "run_plan.json").write_text(json.dumps(
-        dict(PLAN, cycle_utc=cycle.strftime(CYCLE_FORMAT)), indent=2), encoding="utf-8")
     return fetch
+
+
+def write_plan(cycle):
+    (ROOT / "run_plan.json").write_text(json.dumps(
+        dict(PLAN, cycle_utc=cycle.strftime(CYCLE_FORMAT), physics_suite=CFG["suite"],
+             hunt=CFG["hunt"], hunt_minutes=CFG["hunt_minutes"], hunt_storms=CFG["hunt_storms"]),
+        indent=2), encoding="utf-8")
 
 
 def run(stage, command):
@@ -419,13 +475,35 @@ def main():
         seconds = round(PLAN["duration_hours"] * 3600)
         interval = round(CFG["scan_minutes"] * 60)
         emit(stage, f"Resolving {SOURCE} {PLAN['cycle_utc']}")
-        geog = None if domain_only else geography()
-        cycle = resolve_cycle(seconds, probe=geog is not None)
+        # hunt and go can stage regional geography themselves.
+        automatic = CFG["hunt"] or CFG["suite"] is not None
+        geog = None if domain_only or automatic else geography()
+        cycle = resolve_cycle(seconds, probe=not domain_only and (automatic or geog is not None))
+        write_plan(cycle)
         stage = "domain"
         emit(stage, f"{SOURCE} {cycle:{CYCLE_FORMAT}}")
-        fetch = domain(cycle, seconds, interval)
+        if CFG["hunt"]:
+            hunt_domain(cycle, seconds, interval)
+        else:
+            fetch = domain(cycle, seconds, interval)
         if domain_only:
             emit("done", "Domain validated")
+            return 0
+        if CFG["hunt"]:
+            stage = "hunt"
+            emit(stage, "Running the forecast and tracking rotating storms")
+            hunt()
+            emit("done", "Storm hunt complete")
+            return 0
+        if CFG["suite"]:
+            # The profile-only HRRR prep path would discard the suite overrides.
+            stage = "sim"
+            emit(stage, f"Running {CFG['suite']}")
+            if CFG["geog"]:
+                os.environ["GPUWM_GEOG_ROOT"] = CFG["geog"]
+            run(stage, [*CLI, "go", CONFIG, "--outdir", ROOT / "forecast", "--run-stamp", "off",
+                        "--products", "none", "--no-soundings"])
+            emit("done", "Forecast complete")
             return 0
         if geog is None:
             emit("geog_missing", "WPS_GEOG missing — click Download WPS_GEOG in ArWen Studio", "error")
@@ -452,6 +530,84 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 "#;
+
+/// Poll only the run's output subtree. Group by valid time, not by
+/// directory or domain name. A finer nest arriving later upgrades the frame
+/// in the chronological ring, even after the forecast has finished.
+pub(crate) fn scan_forecast_outputs(root: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut pending = vec![root.to_owned()];
+    let mut frames = BTreeMap::new();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = dir.read_dir() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if kind.is_dir() {
+                if !name.starts_with('.') && !matches!(name, "downloads" | "log" | "png") {
+                    pending.push(entry.path());
+                }
+                continue;
+            }
+            let Some(frame) = name.strip_prefix("wrfout_d0").filter(|_| kind.is_file()) else {
+                continue;
+            };
+            let stem = frame.strip_suffix(".nc").unwrap_or(frame);
+            let Some((domain, stamp)) = stem.split_once('_') else {
+                continue;
+            };
+            if domain.len() != 1
+                || !domain.as_bytes()[0].is_ascii_digit()
+                || stamp.is_empty()
+                || stamp.contains('.')
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !seen.contains(&path) && !entry.metadata().is_ok_and(|m| m.len() > 0) {
+                continue;
+            }
+            let storm = storm_id(&path).unwrap_or_default();
+            let at_time = frames
+                .entry(stamp.replace(['T', ':'], "_"))
+                .or_insert_with(BTreeMap::new);
+            let best = at_time
+                .entry(storm.to_owned())
+                .or_insert_with(|| (0, PathBuf::new()));
+            if domain.as_bytes()[0] > best.0 {
+                *best = (domain.as_bytes()[0], path);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    for mut choices in frames.into_values() {
+        // Prefer the storm-following domains over the parent for this time.
+        if choices.len() > 1 {
+            choices.remove("");
+        }
+        for (_, path) in choices.into_values() {
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// Multiple hunts can have the same valid time. Give each storm its own
+/// source in the frame ring while keeping its outer and fine nest together.
+pub fn storm_id(path: &Path) -> Option<&str> {
+    path.ancestors()
+        .filter_map(|p| p.file_name()?.to_str())
+        .find(|name| {
+            name.strip_prefix('S')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        })
+}
 
 fn python_for(env: &ArwenEnvironment) -> Result<PathBuf, String> {
     if let Some(py) = &env.python_exe {
@@ -523,12 +679,17 @@ pub fn spawn_hrrr_or_reanalysis_run(
     }
     if !matches!(
         cfg.launch_mode,
-        ArwenLaunchMode::Hrrr1kmLive | ArwenLaunchMode::ReanalysisHistorical
+        ArwenLaunchMode::Hrrr1kmLive
+            | ArwenLaunchMode::ReanalysisHistorical
+            | ArwenLaunchMode::HuntStorm
     ) || !matches!(
         cfg.init_source,
         ArwenInitSource::Hrrr | ArwenInitSource::Gfs | ArwenInitSource::Era5
     ) {
         return Err("Select live or historical HRRR, GFS or ERA5".into());
+    }
+    if cfg.launch_mode == ArwenLaunchMode::HuntStorm && cfg.init_source == ArwenInitSource::Era5 {
+        return Err("Hunt requires HRRR or GFS".into());
     }
     let python = python_for(env)?;
     let root = std::path::absolute(work_dir).map_err(|e| e.to_string())?;
@@ -719,6 +880,103 @@ mod tests {
             settings["tiles"],
             "[tiles]\nmode = \"auto\"\nstore = \"host\"\nwrite_mode = \"ring\"\n"
         );
+    }
+
+    #[test]
+    fn hunt_driver_uses_named_suite_and_optional_duration() {
+        let work = Work::new("hunt");
+        let cfg = ArwenRunConfig {
+            launch_mode: ArwenLaunchMode::HuntStorm,
+            init_source: ArwenInitSource::Gfs,
+            physics: rs_core::ArwenPhysicsSuite::HrrrNext,
+            reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+            hunt_storms: 3,
+            ..Default::default()
+        };
+        // Exercise the generated driver and both subprocess boundaries offline.
+        let package = work.0.join("gpuwm");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "").unwrap();
+        fs::write(
+            package.join("fetch.py"),
+            "parse_cycle = lambda *args: None\nresolve_latest_cycle = None\n",
+        )
+        .unwrap();
+        fs::write(
+            package.join("hrrr_forecast.py"),
+            "hrrr_cycle_horizon = None\n",
+        )
+        .unwrap();
+        fs::write(
+            package.join("cli.py"),
+            r#"
+import sys, tomllib
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "domain":
+    assert args == ["domain", "--point", "35.3331,-97.2778", "--point-extent-km", "240",
+                    "--root-dx", "1", "--source", "gfs", "--cycle", "2024-05-21T18",
+                    "--hours", "3", "--history-interval", "300", "--physics-suite", "hrrr_next",
+                    "--out", "storms.toml"], args
+    Path("storms.toml").write_text('[shared]\nphysics_suite = "hrrr_next"\n')
+else:
+    assert tomllib.loads(Path("storms.toml").read_text())["shared"]["enable_severe_diagnostics"]
+    assert args[:4] == ["hunt", "storms.toml", "--outdir", str(Path.cwd() / "hunt")]
+    Path("flags").write_text(" ".join(args[4:]))
+print("started")
+"#,
+        )
+        .unwrap();
+        for (hunt_minutes, expected) in [(30, "--minutes 30 --storms 3"), (0, "--storms 3")] {
+            let path = work.write(&ArwenRunConfig {
+                hunt_minutes,
+                ..cfg.clone()
+            });
+            let output = Command::new(python()).arg("-B").arg(path).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read_to_string(work.0.join("flags")).unwrap(), expected);
+        }
+        let lines = fs::read_to_string(work.0.join("events.jsonl")).unwrap();
+        let events: Vec<Value> = lines
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["stage"] == "hunt" && e["event"] == "progress")
+        );
+        assert_eq!(events.last().unwrap()["stage"], "done");
+    }
+
+    #[test]
+    fn hunt_orders_frames_and_upgrades_each_storm_independently() {
+        let work = Work::new("nests");
+        let root = work.0.join("hunt");
+        let write = |name: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"frame").unwrap();
+            path
+        };
+        let mut seen = HashSet::new();
+        let early = write("forecast/run/wrfout/wrfout_d01_2024-05-21_18_00_00");
+        write("forecast/run/wrfout/wrfout_d01_2024-05-21_18_10_00");
+        let outer = write("S1/outer/move/001/wrfout_d02_2024-05-21_18_10_00");
+        let other = write("S2/fine/wrfout_d03_2024-05-21_18_05_00.nc");
+        write("S1/fine/wrfout_d03_2024-05-21_18_10_00.part");
+        assert_eq!(
+            scan_forecast_outputs(&root, &mut seen),
+            [early, other, outer]
+        );
+        let fine = write("S1/fine/wrfout_d03_2024-05-21_18_10_00");
+        let second = write("S2/outer/wrfout_d02_2024-05-21_18_10_00");
+        assert_eq!(scan_forecast_outputs(&root, &mut seen), [fine, second]);
+        assert!(scan_forecast_outputs(&root, &mut seen).is_empty());
     }
 
     #[test]

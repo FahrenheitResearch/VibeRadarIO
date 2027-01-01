@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use rayon::prelude::*;
 use rs_core::{
     CompactFrame, CompactSweep, DetectionKind, DetectionMarker, GateSample, Product,
-    destination_lat_lon, haversine_bearing_km,
+    destination_lat_lon, frame::nms_markers,
 };
 
 use crate::dealias::dealias_sweep_cpu;
@@ -60,49 +60,14 @@ fn sample_min_cc_with_support(cc_sweep: &CompactSweep, az_deg: f32, range_m: f32
     min_cc.map(|cc| (cc, low_count >= 2))
 }
 
-fn nms_markers(
-    mut candidates: Vec<DetectionMarker>,
-    radius_km: f64,
-    max_kept: usize,
-) -> Vec<DetectionMarker> {
-    candidates.sort_by(|a, b| {
-        b.strength
-            .total_cmp(&a.strength)
-            .then_with(|| b.ref_dbz.total_cmp(&a.ref_dbz))
-            .then_with(|| a.lat.total_cmp(&b.lat))
-            .then_with(|| a.lon.total_cmp(&b.lon))
-    });
-
-    let mut kept: Vec<DetectionMarker> = Vec::new();
-    for (idx, cand) in candidates.iter().enumerate() {
-        let too_close = kept.iter().any(|existing| {
-            haversine_bearing_km(existing.lat, existing.lon, cand.lat, cand.lon).0 < radius_km
-        });
-        if too_close {
-            continue;
-        }
-        let has_support = candidates.iter().enumerate().any(|(j, other)| {
-            j != idx && haversine_bearing_km(cand.lat, cand.lon, other.lat, other.lon).0 < 5.0
-        });
-        if !has_support {
-            continue;
-        }
-        kept.push(*cand);
-        if kept.len() >= max_kept {
-            break;
-        }
-    }
-    kept
-}
-
 /// Parallel severe weather signature detector scanning REF, VEL, and CC sweeps at `target_tilt_deg`.
 ///
 /// Detects:
 /// - **TDS** (`DetectionKind::Tds`): REF >= 38 dBZ, 0.25 <= CC <= 0.80, azimuthal shear >= 5.0e-3 s^-1
-/// - **Mesocyclone** (`DetectionKind::Mesocyclone`): cyclonic shear >= 6.0e-3 s^-1, gate-to-gate rot vel >= 22 m/s, REF >= 30 dBZ
-/// - **HailCore** (`DetectionKind::HailCore`): REF >= 60 dBZ
+/// - **Mesocyclone** (`DetectionKind::Mesocyclone`): cyclonic shear >= 14e-3 s^-1, velocity difference 26..=75 m/s, REF >= 42 dBZ
+/// - **HailCore** (`DetectionKind::HailCore`): REF >= 62 dBZ
 ///
-/// Applies 8 km non-maximum suppression per signature type, sorted by severity, capped at 24 markers.
+/// Applies per-kind non-maximum suppression, capped at two TDS, two mesocyclones and three hail cores.
 pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<DetectionMarker> {
     let ref_sweep = frame.sweep_for(Product::Reflectivity, target_tilt_deg);
     let raw_vel_sweep = frame.sweep_for(Product::Velocity, target_tilt_deg);
@@ -195,7 +160,7 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
                                 None => continue,
                             };
 
-                            if ref_dbz < 30.0 {
+                            if ref_dbz < 38.0 {
                                 continue;
                             }
 
@@ -229,8 +194,11 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
                                 });
                             }
 
-                            // Check Mesocyclone: shear >= 10.0e-3 s^-1, rot_vel >= 22 m/s, REF >= 35 dBZ
-                            if best_shear >= 10.0 && best_rot_vel >= 22.0 && ref_dbz >= 35.0 {
+                            // Exclude extreme velocity jumps left by residual folding.
+                            if best_shear >= 14.0
+                                && (26.0..=75.0).contains(&best_rot_vel)
+                                && ref_dbz >= 42.0
+                            {
                                 let strength = best_shear + 0.25 * best_rot_vel;
                                 local_meso.push(DetectionMarker {
                                     kind: DetectionKind::Mesocyclone,
@@ -261,7 +229,7 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
         (Vec::new(), Vec::new())
     };
 
-    // 2. Scan REF in parallel for HailCore candidates (>= 60 dBZ).
+    // 2. Scan REF in parallel for HailCore candidates (>= 62 dBZ).
     let hail_raw: Vec<DetectionMarker> = if let Some(rs) = ref_sweep {
         let nr = rs.num_radials as usize;
         let ng = rs.num_gates as usize;
@@ -289,7 +257,7 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
                         let Some(dbz) = decode_valid(rs, r, g) else {
                             continue;
                         };
-                        if dbz < 60.0 {
+                        if dbz < 62.0 {
                             continue;
                         }
                         // Require neighbor support >= 55 dBZ to reject isolated clutter spikes.
@@ -340,9 +308,8 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
     };
 
     // 3. Per-kind spatial suppression with tight caps (TDS > Meso > HailCore).
-    let mut out = Vec::with_capacity(11);
-    out.extend(nms_markers(tds_raw, 16.0, 3));
-    out.extend(nms_markers(meso_raw, 22.0, 4));
-    out.extend(nms_markers(hail_raw, 22.0, 4));
+    let mut out = nms_markers(tds_raw, 2, &[]);
+    out.extend(nms_markers(meso_raw, 5, &[]));
+    out.extend(nms_markers(hail_raw, 2, &[]));
     out
 }

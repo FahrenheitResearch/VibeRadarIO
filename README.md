@@ -50,10 +50,13 @@ On a system with Python and an NVIDIA GPU, choose **Install ArWen** to install t
 
 | Mode | Inputs and output |
 | --- | --- |
-| **Live HRRR 1 km + NSSL2** | Start from the latest HRRR cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
-| **Historical Reanalysis** | Select HRRR, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
-| **ArWen Radar DA (LETKF)** | Assimilate NEXRAD observations with an HRRR or GFS background. Choose continuous cycling or a historical window end, ensemble size and free forecast legs. Studio reports cycle and member progress. |
-| **Watch wrfout Dir** | Follow an existing output folder without running a forecast. NetCDF-3 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
+| **HRRR 1 km** | Start from the latest HRRR cycle. Choose the radar site, domain, grid spacing, forecast duration and output interval. The default uses a 1 km grid and NSSL two-moment microphysics. |
+| **Hunt Storm (300 m / 100 m moving nests)** | With `gpuwm 3.1.5`, track up to three rotating storms from an HRRR or GFS forecast for a set duration or their full lifetime. |
+| **Reanalysis** | Select HRRR, GFS or ERA5 and enter an archived UTC cycle as `YYYY-MM-DD HH:00Z`. Presets include Moore, Mayfield, Rolling Fork and Greenfield. ERA5 requires CDS credentials. |
+| **Radar DA (LETKF)** | Assimilate NEXRAD observations with an HRRR or GFS background. Choose continuous cycling or a historical window end, ensemble size and free forecast legs. Studio reports cycle and member progress. |
+| **Watch Dir** | Follow an existing output folder without running a forecast. NetCDF-3 `wrfout_d0*` history supplies radar and thermodynamic fields. Use `.arwgrid` or `.vrio` for radar-only playback. |
+
+Choose **HRRR-Next (TEMPO wet hail)** in the Physics suite dropdown to use experimental TEMPO microphysics with MYNN-EDMF, RUC and RRTMG.
 
 ### Real-time SPC-style mesoanalysis and soundings
 

@@ -168,7 +168,10 @@ pub(crate) fn render_experiment(cfg: &ArwenRunConfig) -> String {
         .rev()
         .find(|s| history.is_multiple_of(*s) && 3600u32.is_multiple_of(*s))
         .unwrap_or(1);
-    let mp = cfg.physics.mp_physics_id();
+    let physics = match cfg.physics.physics_suite_toml() {
+        Some(suite) => format!("physics_suite = \"{suite}\"\nenable_severe_diagnostics = true"),
+        None => format!("mp_physics = {}", cfg.physics.mp_physics_id()),
+    };
     // Include a lateral forcing margin around the Lambert domain.
     let pad = 8.0 + f64::from(nx.max(ny)) * f64::from(dx) / 160_000.;
     let west_east = (pad / (lat.abs() + pad).min(85.).to_radians().cos()).min(89.);
@@ -211,7 +214,7 @@ terrain_opt = 1
 moist = true
 moist_cq = true
 nwp_diagnostics = 1
-mp_physics = {mp}
+{physics}
 ra_lw_physics = 4
 ra_sw_physics = 4
 wrf_rrtmg_compatibility = "wrf-rrtmg-4-4-to-rte-rrtmgp-v2"

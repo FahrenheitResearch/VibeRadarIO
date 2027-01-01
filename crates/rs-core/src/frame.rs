@@ -453,6 +453,55 @@ pub struct DetectionMarker {
     pub shear_1e3: f32,
 }
 
+/// Select the strongest supported gates of one kind, optionally excluding
+/// mesocyclones near retained debris signatures. Support includes the center.
+pub fn nms_markers(
+    mut candidates: Vec<DetectionMarker>,
+    min_gates: usize,
+    debris: &[DetectionMarker],
+) -> Vec<DetectionMarker> {
+    let Some(first) = candidates.first() else {
+        return Vec::new();
+    };
+    let (radius_km, max_kept) = match first.kind {
+        DetectionKind::Tds => (20.0, 2),
+        DetectionKind::Mesocyclone => (30.0, 2),
+        DetectionKind::HailCore => (28.0, 3),
+    };
+    candidates.sort_by(|a, b| {
+        b.strength
+            .total_cmp(&a.strength)
+            .then_with(|| b.ref_dbz.total_cmp(&a.ref_dbz))
+            .then_with(|| a.lat.total_cmp(&b.lat))
+            .then_with(|| a.lon.total_cmp(&b.lon))
+    });
+
+    let mut kept: Vec<DetectionMarker> = Vec::new();
+    for cand in &candidates {
+        let distance = |other: &DetectionMarker| {
+            haversine_bearing_km(cand.lat, cand.lon, other.lat, other.lon).0
+        };
+        if kept.iter().any(|m| distance(m) < radius_km)
+            || debris.iter().any(|m| distance(m) < 18.0)
+        {
+            continue;
+        }
+        let support = candidates
+            .iter()
+            .filter(|m| distance(m) <= 4.5)
+            .take(min_gates)
+            .count();
+        if support < min_gates {
+            continue;
+        }
+        kept.push(*cand);
+        if kept.len() >= max_kept {
+            break;
+        }
+    }
+    kept
+}
+
 /// Live telemetry surfaced in the RadarScope top HUD & acceleration drawer.
 #[derive(Clone, Debug, Default)]
 pub struct BackendTelemetry {

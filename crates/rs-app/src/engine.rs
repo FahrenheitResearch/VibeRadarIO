@@ -2049,10 +2049,12 @@ impl ArwenWorker {
             cuda.clear_vram_ring();
             cuda.invalidate_3d();
         }
-        let run = if cfg.launch_mode == RadarDaLetkf {
-            rs_arwen::spawn_radar_da_run(&env, cfg, &dir)?
-        } else {
-            rs_arwen::spawn_hrrr_or_reanalysis_run(&env, cfg, &dir)?
+        let run = match cfg.launch_mode {
+            RadarDaLetkf => rs_arwen::spawn_radar_da_run(&env, cfg, &dir)?,
+            Hrrr1kmLive | HuntStorm | ReanalysisHistorical => {
+                rs_arwen::spawn_hrrr_or_reanalysis_run(&env, cfg, &dir)?
+            }
+            WatchWrfoutDir => unreachable!("directory watch returned above"),
         };
         self.watch(cfg, &dir, Some(run))
     }
@@ -2207,17 +2209,23 @@ fn read_arwen_scan(
         let meso = Arc::new(rs_arwen::compute_meso_grid(&wrf.as_thermo_view()));
         (wrf.to_radar_model_grid(), Some((meso, wrf)))
     };
+    let source = match cfg.launch_mode {
+        ArwenLaunchMode::RadarDaLetkf => "ArWen Radar DA".to_owned(),
+        ArwenLaunchMode::HuntStorm => {
+            format!(
+                "ArWen Hunt {}",
+                rs_arwen::storm_id(path).unwrap_or("Forecast")
+            )
+        }
+        _ => "ArWen WRF".to_owned(),
+    };
     let frame = rs_arwen::simulate_model_grid(
         &grid,
         &cfg.site_id,
         cfg.center_lat,
         cfg.center_lon,
         rs_ingest::find_site(&cfg.site_id).map_or(0.0, |site| site.elev_m),
-        if cfg.launch_mode == ArwenLaunchMode::RadarDaLetkf {
-            "ArWen Radar DA"
-        } else {
-            "ArWen WRF"
-        },
+        &source,
     );
     if frame.sweeps.is_empty() {
         return Err(format!("Invalid model grid in {}", path.display()));

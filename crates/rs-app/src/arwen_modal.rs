@@ -119,7 +119,7 @@ fn choice(label: &str, selected: bool) -> Button<'_> {
 
 fn cuda_package(health: &ArwenBootstrapStatus) -> u32 {
     if health.recommended_pip_cmd.contains("all-cu12")
-        || (!health.recommended_pip_cmd.contains("all-cu13") && health.cuda_major == 12)
+        || (!health.recommended_pip_cmd.contains("all-cu13") && health.cuda_major < 13)
     {
         12
     } else {
@@ -219,6 +219,9 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
         let install = !health.gpuwm_ok || !health.cupy_ok;
         let setup = !health.bridges_ok || !health.tables_ok;
         let cuda = cuda_package(health);
+        if !install && ui.small_button("Upgrade ArWen").on_hover_text(&health.recommended_pip_cmd).clicked() {
+            action = Some(InstallArwenGpuwm);
+        }
         if health.ready_for_real_runs() {
             pill_badge(
                 ui,
@@ -255,7 +258,7 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
                 }
                 if install {
                     let pip = if health.recommended_pip_cmd.is_empty() {
-                        format!("pip install \"gpuwm[all-cu{cuda}]\"")
+                        format!("python -m pip install --upgrade \"gpuwm[all-cu{cuda}]>=3.1.5\" && gpuwm setup")
                     } else {
                         health.recommended_pip_cmd.clone()
                     };
@@ -316,22 +319,24 @@ fn select_mode(ui: &Ui, cfg: &mut ArwenRunConfig, mode: ArwenLaunchMode) {
 fn mode_cards(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     use ArwenLaunchMode::*;
     section_header(ui, "LAUNCH MODE");
-    for row in [
-        [Hrrr1kmLive, ReanalysisHistorical],
-        [RadarDaLetkf, WatchWrfoutDir],
-    ] {
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
-            for mode in row {
-                if ui
-                    .add_sized([width, 32.0], choice(mode.label(), cfg.launch_mode == mode))
-                    .clicked()
-                {
-                    select_mode(ui, cfg, mode);
-                }
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 4.0 * ui.spacing().item_spacing.x) / 5.0;
+        for (mode, label) in [
+            (Hrrr1kmLive, "HRRR 1 km"),
+            (HuntStorm, "Hunt 300m/100m"),
+            (ReanalysisHistorical, "Reanalysis"),
+            (RadarDaLetkf, "Radar DA"),
+            (WatchWrfoutDir, "Watch Dir"),
+        ] {
+            if ui
+                .add_sized([width, 32.0], choice(label, cfg.launch_mode == mode))
+                .on_hover_text(mode.label())
+                .clicked()
+            {
+                select_mode(ui, cfg, mode);
             }
-        });
-    }
+        }
+    });
     cfg.backend = if cfg.launch_mode == WatchWrfoutDir {
         ArwenSimBackend::WatchWrfinOutDir
     } else {
@@ -386,6 +391,7 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
                     cfg.reanalysis_cycle_utc = "latest".into();
                 }
             }
+            HuntStorm => hunt_controls(ui, cfg),
             ReanalysisHistorical => historical_controls(ui, cfg),
             RadarDaLetkf => rda_controls(ui, cfg),
             WatchWrfoutDir => {
@@ -407,7 +413,10 @@ fn mode_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig, status: &ArwenStatus) {
             }
         }
         site_controls(ui, cfg, status);
-        if matches!(cfg.launch_mode, Hrrr1kmLive | ReanalysisHistorical) {
+        if matches!(
+            cfg.launch_mode,
+            Hrrr1kmLive | HuntStorm | ReanalysisHistorical
+        ) {
             forecast_controls(ui, cfg);
         }
         if cfg.launch_mode != WatchWrfoutDir {
@@ -456,6 +465,42 @@ const FORECAST_SOURCES: [ArwenInitSource; 3] = [
     ArwenInitSource::Gfs,
     ArwenInitSource::Era5,
 ];
+
+fn hunt_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
+    use ArwenInitSource::{Gfs, Hrrr};
+    ui.horizontal(|ui| {
+        ui.label("Source");
+        ui.selectable_value(&mut cfg.init_source, Hrrr, "HRRR");
+        ui.selectable_value(&mut cfg.init_source, Gfs, "GFS");
+        ui.separator();
+        ui.label("Cycle");
+        let latest = cfg.reanalysis_cycle_utc == "latest";
+        if ui.selectable_label(latest, "Latest").clicked() {
+            cfg.reanalysis_cycle_utc = "latest".into();
+        }
+        if ui.selectable_label(!latest, "Historical").clicked() && latest {
+            cfg.reanalysis_cycle_utc.clear();
+        }
+        if cfg.reanalysis_cycle_utc != "latest" {
+            cycle_input(ui, "UTC", &mut cfg.reanalysis_cycle_utc);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Hunt Duration");
+        let mut full = cfg.hunt_minutes == 0;
+        if ui.checkbox(&mut full, "Full Storm").changed() {
+            cfg.hunt_minutes = if full { 0 } else { 30 };
+        }
+        if !full {
+            ui.add(Slider::new(&mut cfg.hunt_minutes, 10..=180).suffix(" min"));
+        }
+        ui.separator();
+        ui.label("Storm Count");
+        for count in 1..=3 {
+            ui.selectable_value(&mut cfg.hunt_storms, count, count.to_string());
+        }
+    });
+}
 
 fn historical_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
     if cfg.reanalysis_cycle_utc == "latest" {
@@ -526,12 +571,29 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
         ui.label("Physics suite");
         ComboBox::from_id_salt("wrf_physics")
             .selected_text(cfg.physics.label())
-            .width(226.0)
+            .width(244.0)
             .show_ui(ui, |ui| {
                 for &suite in ArwenPhysicsSuite::ALL {
                     ui.selectable_value(&mut cfg.physics, suite, suite.label());
                 }
             });
+        if cfg.launch_mode == ArwenLaunchMode::HuntStorm {
+            ui.label("Max extent");
+            let dx = f64::from(cfg.dx_m) / 1000.0;
+            let mut extent = f64::from(cfg.domain_nx.max(cfg.domain_ny)) * dx;
+            if ui
+                .add(
+                    DragValue::new(&mut extent)
+                        .range(dx..=60000.0)
+                        .suffix(" km"),
+                )
+                .changed()
+            {
+                cfg.domain_nx = (extent / dx).round() as u32;
+                cfg.domain_ny = cfg.domain_nx;
+            }
+            return;
+        }
         ui.label("Domain");
         ui.add(
             DragValue::new(&mut cfg.domain_nx)
@@ -779,13 +841,13 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     }
     let cycle = &cfg.reanalysis_cycle_utc;
     let historical = cfg.launch_mode == ReanalysisHistorical
-        || (cfg.launch_mode == RadarDaLetkf && cycle != "latest");
+        || (matches!(cfg.launch_mode, RadarDaLetkf | HuntStorm) && cycle != "latest");
     if historical
         && (cycle.len() != 17
             || chrono::NaiveDateTime::parse_from_str(cycle, "%Y-%m-%d %H:%MZ").is_err()
-            || (cfg.launch_mode == ReanalysisHistorical && !cycle.ends_with(":00Z")))
+            || (cfg.launch_mode != RadarDaLetkf && !cycle.ends_with(":00Z")))
     {
-        return Some(if cfg.launch_mode == ReanalysisHistorical {
+        return Some(if cfg.launch_mode != RadarDaLetkf {
             "Enter a UTC cycle as YYYY-MM-DD HH:00Z."
         } else {
             "Enter a UTC window end as YYYY-MM-DD HH:MMZ."
@@ -794,7 +856,16 @@ fn launch_error(cfg: &ArwenRunConfig, health: &ArwenBootstrapStatus) -> Option<&
     if health.probing {
         return Some("Checking the ArWen runtime…");
     }
-    if health.installing || (health.probed && !health.ready_for_real_runs()) {
+    // gpuwm hunt and go fetch regional geography on demand.
+    let regional = cfg.launch_mode == HuntStorm
+        || (matches!(cfg.launch_mode, Hrrr1kmLive | ReanalysisHistorical)
+            && cfg.physics == ArwenPhysicsSuite::HrrrNext);
+    let ready = health.gpuwm_ok
+        && health.cupy_ok
+        && health.bridges_ok
+        && health.tables_ok
+        && (regional || health.geog_ok);
+    if health.installing || (health.probed && !ready) {
         return Some("Finish runtime setup and probe ArWen before launching.");
     }
     None
@@ -818,6 +889,7 @@ fn action_row(
         } else {
             let label = match cfg.launch_mode {
                 ArwenLaunchMode::Hrrr1kmLive => "Launch Live HRRR",
+                ArwenLaunchMode::HuntStorm => "Launch Hunt",
                 ArwenLaunchMode::ReanalysisHistorical => "Launch Reanalysis",
                 ArwenLaunchMode::RadarDaLetkf => "Launch ArWen Radar DA",
                 ArwenLaunchMode::WatchWrfoutDir => "Watch Directory",
@@ -1028,7 +1100,7 @@ mod tests {
     #[test]
     fn copies_the_probe_recommendation_verbatim() {
         let mut app = Studio::new();
-        let command = "python -m pip install gpuwm[all-cu12]";
+        let command = "python -m pip install --upgrade \"gpuwm[all-cu12]>=3.1.5\" && gpuwm setup";
         app.status.bootstrap.recommended_pip_cmd = command.into();
         let (out, _) = app.frame(vec![]);
         let (out, action) = app.frame(Studio::click_events(&out, "Copy pip command"));
@@ -1085,10 +1157,31 @@ mod tests {
     }
 
     #[test]
+    fn hunt_selects_forecast_and_storm_controls() {
+        let mut app = Studio::new();
+        app.click("Hunt 300m/100m");
+        assert_eq!(app.cfg.launch_mode, ArwenLaunchMode::HuntStorm);
+        assert_eq!((app.cfg.hunt_minutes, app.cfg.hunt_storms), (30, 1));
+        app.click("Full Storm");
+        app.click("3");
+        app.click("GFS");
+        assert_eq!((app.cfg.hunt_minutes, app.cfg.hunt_storms), (0, 3));
+        assert_eq!(app.cfg.init_source, ArwenInitSource::Gfs);
+        app.click("Historical");
+        assert_eq!(app.click("Launch Hunt"), None);
+        app.cfg.reanalysis_cycle_utc = "2024-05-21 18:00Z".into();
+        assert_eq!(app.click("Launch Hunt"), Some(StartSim));
+        app.click("Latest");
+        assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
+        app.click("Full Storm");
+        assert_eq!(app.cfg.hunt_minutes, 30);
+    }
+
+    #[test]
     fn archived_cycles_and_radar_da_keep_distinct_inputs() {
         use ArwenLaunchMode::*;
         let mut app = Studio::new();
-        app.click("Historical Reanalysis");
+        app.click("Reanalysis");
         assert_eq!(app.cfg.launch_mode, ReanalysisHistorical);
         assert_eq!(app.click("Launch Reanalysis"), None);
         for (name, cycle, site, source) in OUTBREAKS {
@@ -1102,7 +1195,7 @@ mod tests {
             app.click(&source.as_cli_str().to_ascii_uppercase());
             assert_eq!(app.cfg.init_source, source);
         }
-        app.click("ArWen Radar DA (LETKF)");
+        app.click("Radar DA");
         assert_eq!(app.cfg.launch_mode, RadarDaLetkf);
         assert_eq!(app.cfg.init_source, ArwenInitSource::Hrrr);
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
@@ -1122,10 +1215,10 @@ mod tests {
         assert_eq!(app.click("Launch ArWen Radar DA"), None);
         app.cfg.reanalysis_cycle_utc = "2024-05-21 18:15Z".into();
         assert_eq!(app.click("Launch ArWen Radar DA"), Some(StartSim));
-        app.click("Historical Reanalysis");
+        app.click("Reanalysis");
         assert_eq!(app.cfg.reanalysis_cycle_utc, "2013-05-20 18:00Z");
         assert_eq!(app.cfg.init_source, ArwenInitSource::Era5);
-        app.click("ArWen Radar DA (LETKF)");
+        app.click("Radar DA");
         assert_eq!(app.cfg.init_source, ArwenInitSource::Gfs);
         app.click("Live Continuous");
         assert_eq!(app.cfg.reanalysis_cycle_utc, "latest");
@@ -1137,17 +1230,17 @@ mod tests {
         let mut app = Studio::new();
         app.cfg.arwen_python_or_dir = "gpuwm".into();
         app.status.bootstrap.probed = true;
-        app.click("Watch wrfout Dir");
+        app.click("Watch Dir");
         assert_eq!(app.cfg.launch_mode, ArwenLaunchMode::WatchWrfoutDir);
         assert_eq!(app.cfg.backend, ArwenSimBackend::WatchWrfinOutDir);
         assert!(app.cfg.arwen_python_or_dir.is_empty());
         assert_eq!(app.click("Watch Directory"), None);
         app.cfg.arwen_python_or_dir = "forecasts".into();
         assert_eq!(app.click("Watch Directory"), Some(StartSim));
-        app.click("Live HRRR 1 km + NSSL2");
+        app.click("HRRR 1 km");
         assert_eq!(app.cfg.arwen_python_or_dir, "gpuwm");
         assert_eq!(app.cfg.backend, ArwenSimBackend::ExternalArwenGpuwm);
-        app.click("Watch wrfout Dir");
+        app.click("Watch Dir");
         assert_eq!(app.cfg.arwen_python_or_dir, "forecasts");
     }
 
@@ -1201,6 +1294,7 @@ mod tests {
         assert_eq!(app.click("Cancel"), Some(CancelBootstrap));
         app.status.bootstrap.installing = false;
         app.status.bootstrap.geog_ok = true;
+        assert_eq!(app.click("Upgrade ArWen"), Some(InstallArwenGpuwm));
         assert!(
             app.text()
                 .contains("Ready · HRRR / NSSL2 / Radar DA (LETKF)")

@@ -252,6 +252,7 @@ pub enum ArwenPhysicsSuite {
     Thompson,
     Morrison2Mom,
     Wsm6,
+    HrrrNext,
 }
 
 impl ArwenPhysicsSuite {
@@ -260,6 +261,7 @@ impl ArwenPhysicsSuite {
         Self::Thompson,
         Self::Morrison2Mom,
         Self::Wsm6,
+        Self::HrrrNext,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -268,15 +270,24 @@ impl ArwenPhysicsSuite {
             Self::Thompson => "Thompson (mp=8 · HRRR)",
             Self::Morrison2Mom => "Morrison 2-Moment (mp=10)",
             Self::Wsm6 => "WSM6 (mp=6)",
+            Self::HrrrNext => "HRRR-Next (TEMPO Wet Hail · 3.1.5)",
         }
     }
 
-    pub const fn mp_physics_id(self) -> u8 {
+    pub const fn mp_physics_id(self) -> u16 {
         match self {
             Self::Nssl2Mom => 18,
             Self::Thompson => 8,
             Self::Morrison2Mom => 10,
             Self::Wsm6 => 6,
+            Self::HrrrNext => 900,
+        }
+    }
+
+    pub const fn physics_suite_toml(self) -> Option<&'static str> {
+        match self {
+            Self::HrrrNext => Some("hrrr_next"),
+            _ => None,
         }
     }
 
@@ -287,6 +298,8 @@ impl ArwenPhysicsSuite {
             Self::Thompson => "thompson-mp8-ysu-mm5-noah-rrtmg-legacy-v1",
             Self::Morrison2Mom => "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
             Self::Wsm6 => "wsm6-ysu-mm5-noah-no-radiation-v1",
+            // gpuwm.named_suite.BASE_PROFILE, before the named suite overrides.
+            Self::HrrrNext => "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1",
         }
     }
 }
@@ -338,6 +351,8 @@ pub enum ArwenLaunchMode {
     RadarDaLetkf,
     /// Watch an existing ArWen / WRF `wrfout_d0*` directory live.
     WatchWrfoutDir,
+    /// Find rotating storms and rerun them in two storm-following nests.
+    HuntStorm,
 }
 
 impl ArwenLaunchMode {
@@ -347,6 +362,7 @@ impl ArwenLaunchMode {
             Self::ReanalysisHistorical => "Historical Reanalysis",
             Self::RadarDaLetkf => "ArWen Radar DA (LETKF)",
             Self::WatchWrfoutDir => "Watch wrfout Dir",
+            Self::HuntStorm => "Hunt Storm (300m/100m)",
         }
     }
 }
@@ -377,6 +393,11 @@ pub struct ArwenRunConfig {
     pub reanalysis_cycle_utc: String,
     /// Forecast horizon in hours (`0.5..=48.0`, configurable to however long the user wants).
     pub duration_hours: f32,
+    /// Time to follow each storm. Zero follows its full lifetime.
+    #[serde(default = "default_hunt_minutes")]
+    pub hunt_minutes: u32,
+    #[serde(default = "default_hunt_storms")]
+    pub hunt_storms: u32,
     /// Horizontal grid spacing in meters (`3000`, `1000`, `500`).
     pub dx_m: u32,
     pub domain_nx: u32,
@@ -408,6 +429,14 @@ pub struct ArwenRunConfig {
     pub rda_dealias: bool,
 }
 
+fn default_hunt_minutes() -> u32 {
+    30
+}
+
+fn default_hunt_storms() -> u32 {
+    1
+}
+
 impl Default for ArwenRunConfig {
     fn default() -> Self {
         Self {
@@ -419,6 +448,8 @@ impl Default for ArwenRunConfig {
             center_lon: -97.2778,
             reanalysis_cycle_utc: "latest".to_owned(),
             duration_hours: 3.0,
+            hunt_minutes: default_hunt_minutes(),
+            hunt_storms: default_hunt_storms(),
             dx_m: 1000,
             domain_nx: 240,
             domain_ny: 240,

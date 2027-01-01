@@ -346,6 +346,12 @@ fn outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
         }
     }
     paths.sort();
+    for subdir in ["hunt", "forecast"] {
+        paths.extend(crate::hrrr_runner::scan_forecast_outputs(
+            &dir.join(subdir),
+            seen,
+        ));
+    }
     paths
 }
 
