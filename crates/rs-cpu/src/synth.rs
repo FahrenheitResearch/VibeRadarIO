@@ -4,428 +4,421 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use rayon::prelude::*;
 use rs_core::frame::next_frame_id;
-use rs_core::{CompactFrame, CompactSweep, Product};
+use rs_core::{CompactFrame, CompactSweep, Product, beam_height_m_43};
 
-const TEMPLATE_N: usize = 320;
-const TEMPLATE_HALF_KM: f32 = 80.0;
-const TEMPLATE_STEP_KM: f32 = (2.0 * TEMPLATE_HALF_KM) / (TEMPLATE_N as f32);
-const INV_TEMPLATE_STEP_KM: f32 = 1.0 / TEMPLATE_STEP_KM;
-const STORM_BOUND_RADIUS_KM: f32 = 79.5;
+// Storm coordinates in km. Along is downshear (ENE), across is to the left (NNW).
+const EAST: f32 = 0.9063078;
+const NORTH: f32 = 0.42261827;
 
-const SEED_GRID_N: usize = 512;
-
-/// Compact 8-byte L2-cache-friendly storm template cell holding all 4 products at once.
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-struct StormCell {
-    ref_code: u8,
-    cc_code: u8,
-    zdr_code: u8,
-    /// bit 0: valid velocity, bit 1: TDS core, bit 2: hail core
-    flags: u8,
-    /// Horizontal wind u_east in cm/s (`v_mps * 100.0`).
-    u_cmps: i16,
-    /// Horizontal wind v_north in cm/s (`v_mps * 100.0`).
-    v_cmps: i16,
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
-const FLAG_HAS_VEL: u8 = 1 << 0;
-const FLAG_TDS_CORE: u8 = 1 << 1;
-
-#[inline]
-fn encode_u8(val: f32, scale: f32, offset: f32) -> u8 {
-    if !val.is_finite() {
-        0
-    } else {
-        ((val - offset) / scale).round().clamp(2.0, 255.0) as u8
-    }
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
-#[inline]
-fn gaussian2d(dx: f32, dy: f32, sx: f32, sy: f32) -> f32 {
-    let nx = dx / sx;
-    let ny = dy / sy;
-    (-(nx * nx + ny * ny)).exp()
-}
-
-/// Evaluate the analytic Classic EF5 Supercell at local storm coordinates `(lx, ly)` in km,
-/// where `(0, 0)` is the tornado / mesocyclone center, and `tilt_deg` modulates vertical overhang
-/// and debris lofting.
-fn eval_supercell_point(lx: f32, ly: f32, tilt_deg: f32) -> StormCell {
-    // Subtle realistic vertical wind-shear tilt with elevation (storm leans slightly NNE aloft).
-    let tilt_shift = (tilt_deg - 0.5).max(0.0);
-    let x = lx - 1.1 * tilt_shift;
-    let y = ly - 1.4 * tilt_shift;
-
-    // 1. Multi-octave deterministic convective cellular texture.
-    let tex = 4.2 * (0.24 * x + 0.19 * y).sin() * (0.21 * y - 0.16 * x).cos()
-        + 2.6 * (0.58 * x - 0.49 * y).sin()
-        + 1.6 * (0.95 * x + 0.87 * y).cos();
-
-    // 2. Tornado debris ball at (0, 0) & cyclonic hook appendage.
-    let r_tor = x.hypot(y);
-    let debris_ball = (55.5 - 3.0 * tilt_shift).max(40.0) * (-(r_tor / 3.3).powi(2)).exp();
-
-    let hook_a = 54.0 * gaussian2d(x + 2.8, y - 3.6, 3.0, 4.2);
-    let hook_b = 56.0 * gaussian2d(x + 3.2, y - 8.6, 3.8, 4.5);
-    let hook_c = 58.0 * gaussian2d(x - 0.5, y - 12.2, 5.2, 4.6);
-
-    // 3. Main intense hail core (68-70 dBZ) centered at (+7, +14) km NNE of the tornado.
-    let r_hail = (x - 7.0).hypot(y - 14.0);
-    let hail_core = 69.5 * (-(r_hail / 8.8).powi(2)).exp();
-
-    // 4. Broad Forward-Flank Downdraft (FFD) rain shield rotated along ENE (24 deg above East).
-    let cos_f = 0.913545_f32;
-    let sin_f = 0.406737_f32;
-    let fx = x - 21.0;
-    let fy = y - 19.0;
-    let u_ffd = fx * cos_f + fy * sin_f;
-    let v_ffd = -fx * sin_f + fy * cos_f;
-    let ffd_shield = 52.0 * gaussian2d(u_ffd, v_ffd, 36.0, 16.5);
-    let ffd_anvil = 31.0 * gaussian2d(u_ffd - 14.0, v_ffd - 1.5, 44.0, 23.0);
-
-    // 5. Rear-flank / flanking line convection extending WSW + secondary cell NW.
-    let flank_a = 45.0 * gaussian2d(x + 14.0, y + 3.0, 11.0, 6.5);
-    let flank_b = 38.0 * gaussian2d(x + 28.0, y + 12.0, 13.0, 7.5);
-    let sec_cell = 53.0 * gaussian2d(x + 31.0, y - 27.0, 9.5, 8.0);
-
-    let mut ref_dbz = debris_ball
-        .max(hook_a)
-        .max(hook_b)
-        .max(hook_c)
-        .max(hail_core)
-        .max(ffd_shield)
-        .max(ffd_anvil)
-        .max(flank_a)
-        .max(flank_b)
-        .max(sec_cell);
-
-    // Carve classic Bounded Weak Echo Region (BWER) / inflow notch SE of the hook.
-    if r_tor > 2.6 {
-        let notch_strength = (0.88 - 0.12 * tilt_shift).clamp(0.35, 0.90);
-        let notch = notch_strength
-            * gaussian2d(x - 6.2, y - 2.2, 4.6, 5.2).max(gaussian2d(x - 11.0, y + 2.0, 6.5, 5.5));
-        ref_dbz *= 1.0 - notch;
-    }
-
-    if ref_dbz > 6.0 {
-        ref_dbz += tex * (ref_dbz / 55.0).clamp(0.2, 1.0);
-    }
-
-    if ref_dbz < 2.0 {
-        return StormCell::default();
-    }
-    let ref_dbz = ref_dbz.clamp(-10.0, 76.0);
-
-    let (ref_s, ref_o) = Product::Reflectivity.quantization();
-    let (cc_s, cc_o) = Product::CorrelationCoefficient.quantization();
-    let (zdr_s, zdr_o) = Product::DifferentialReflectivity.quantization();
-
-    // 6. Correlation Coefficient (CC): high in rain, slight hail dip, deep TDS debris ball!
-    let mut cc = 0.978 - 0.004 * (tex * 0.2).abs();
-    // Slight hail depression (stays ~0.87-0.91, safely above 0.80 TDS cutoff).
-    let hail_factor = (-(r_hail / 5.5).powi(2)).exp();
-    cc -= 0.095 * hail_factor;
-    // Textbook Tornado Debris Signature (TDS) right at (0, 0), strongest at low tilts.
-    let tds_depth = (0.53 - 0.11 * tilt_shift).max(0.08);
-    let tds_factor = (-(r_tor / 2.6).powi(2)).exp();
-    cc -= tds_depth * tds_factor;
-    // Mild low-reflectivity edge noisiness.
-    if ref_dbz < 18.0 {
-        cc -= (18.0 - ref_dbz) * 0.004;
-    }
-    let cc = cc.clamp(0.25, 1.02);
-
-    // 7. Differential Reflectivity (ZDR): classic ZDR Arc along SE edge of FFD + low in hail/TDS.
-    let mut zdr = 0.6 + 0.032 * (ref_dbz - 15.0).max(0.0);
-    // Bright ZDR Arc along southern inflow edge of FFD shield.
-    let zdr_arc = 3.8 * gaussian2d(u_ffd - 5.0, v_ffd + 10.5, 18.0, 3.6);
-    zdr += zdr_arc;
-    // Tumbling hailstones -> near-zero ZDR in hail core.
-    zdr = zdr * (1.0 - 0.85 * hail_factor) + 0.15 * hail_factor;
-    // Randomly oriented tornado debris -> negative/zero ZDR.
-    zdr = zdr * (1.0 - 0.95 * tds_factor) - 0.8 * tds_factor;
-    let zdr = zdr.clamp(-3.5, 7.2);
-
-    // 8. 2D Horizontal Wind Field (u_east, v_north) in m/s.
-    // Cyclonic (CCW) Rankine-combined mesocyclone vortex centered at (0, 0).
-    let r_core = 2.2_f32 + 0.35 * tilt_shift;
-    let v_max = (39.0 - 3.5 * tilt_shift).max(20.0);
-    let (u_rot, v_rot, u_in, v_in) = if r_tor > 1e-4 {
-        let vt = if r_tor < r_core {
-            v_max * (r_tor / r_core)
-        } else {
-            v_max * (r_core / r_tor).powf(0.75) * (-((r_tor - r_core) / 18.0).powi(2)).exp()
-        };
-        // Cyclonic (counterclockwise): u = -vt * y/r, v = +vt * x/r
-        let inv_r = 1.0 / r_tor;
-        let ur = -vt * y * inv_r;
-        let vr = vt * x * inv_r;
-        // Convergent low-level inflow into updraft.
-        let v_rad = -5.5 * (r_tor / (r_tor + 2.5)) * (-(r_tor / 20.0).powi(2)).exp();
-        (ur, vr, v_rad * x * inv_r, v_rad * y * inv_r)
-    } else {
-        (0.0, 0.0, 0.0, 0.0)
+// Continuous storm-relative texture shared by precipitation and winds.
+fn noise(x: f32, y: f32) -> f32 {
+    let hash = |i: i32, j: i32| {
+        let mut n = (i as u32).wrapping_mul(0x9e3779b9) ^ (j as u32).wrapping_mul(0x85ebca6b);
+        n = (n ^ (n >> 16)).wrapping_mul(0x7feb352d);
+        n = (n ^ (n >> 15)).wrapping_mul(0x846ca68b);
+        n as f32 * (2.0 / u32::MAX as f32) - 1.0
     };
-
-    // Rear-flank downdraft (RFD) surge wrapping south of the tornado + ENE environmental flow.
-    let rfd_surge = 9.0 * gaussian2d(x + 4.0, y + 6.0, 9.0, 7.0);
-    let u_env = 11.5 + rfd_surge + 1.8 * (0.12 * y).sin();
-    let v_env = 5.5 - 0.3 * rfd_surge + 1.5 * (0.12 * x).cos();
-
-    let u_tot = (u_env + u_rot + u_in).clamp(-58.0, 58.0);
-    let v_tot = (v_env + v_rot + v_in).clamp(-58.0, 58.0);
-
-    let has_vel = ref_dbz >= 6.0 || r_tor <= 12.0;
-    let has_dualpol = ref_dbz >= 7.0;
-    let mut flags = 0u8;
-    if has_vel {
-        flags |= FLAG_HAS_VEL;
-    }
-    if tds_factor > 0.35 {
-        flags |= FLAG_TDS_CORE;
-    }
-
-    StormCell {
-        ref_code: encode_u8(ref_dbz, ref_s, ref_o),
-        cc_code: if has_dualpol {
-            encode_u8(cc, cc_s, cc_o)
-        } else {
-            0
-        },
-        zdr_code: if has_dualpol {
-            encode_u8(zdr, zdr_s, zdr_o)
-        } else {
-            0
-        },
-        flags,
-        u_cmps: (u_tot * 100.0).round().clamp(-30_000.0, 30_000.0) as i16,
-        v_cmps: (v_tot * 100.0).round().clamp(-30_000.0, 30_000.0) as i16,
-    }
+    let i = x.floor() as i32;
+    let j = y.floor() as i32;
+    let u = smooth(x - i as f32);
+    let v = smooth(y - j as f32);
+    lerp(
+        lerp(hash(i, j), hash(i + 1, j), u),
+        lerp(hash(i, j + 1), hash(i + 1, j + 1), u),
+        v,
+    )
 }
 
-fn build_supercell_template(tilt_deg: f32) -> Vec<StormCell> {
-    let mut grid = vec![StormCell::default(); TEMPLATE_N * TEMPLATE_N];
-    grid.par_chunks_exact_mut(TEMPLATE_N)
-        .enumerate()
-        .for_each(|(iy, row)| {
-            let ly = -TEMPLATE_HALF_KM + (iy as f32 + 0.5) * TEMPLATE_STEP_KM;
-            for (ix, slot) in row.iter_mut().enumerate() {
-                let lx = -TEMPLATE_HALF_KM + (ix as f32 + 0.5) * TEMPLATE_STEP_KM;
-                *slot = eval_supercell_point(lx, ly, tilt_deg);
-            }
-        });
-    grid
+// The slow-changing part of each storm. Cache physical fields, including the
+// weak tails below detection, so interpolation never mixes data and sentinels.
+#[derive(Clone, Copy)]
+struct Shield {
+    rain: f32,
+    ice: f32,
+    hail: f32,
+    arc: f32,
+    texture: f32,
 }
 
-struct PolarTrig {
-    azimuths_deg: Vec<f32>,
-    sin_az: Vec<f32>,
-    cos_az: Vec<f32>,
-}
+impl Shield {
+    fn new(x: f32, y: f32, phase: f32, wetness: f32) -> Self {
+        let n = |scale: f32| noise(x / scale + phase, y / scale - phase);
+        let broad = n(12.0);
+        let fine = n(4.5);
+        let tex = 6.5 * broad + 4.5 * fine + 3.0 * n(1.8) + 1.8 * n(0.9);
+        let u = x + 2.8 * broad;
+        let v = y + 1.6 * fine + 2.2 * n(8.0);
+        let echo = |cx: f32, cy: f32, a: f32, b: f32, peak: f32| {
+            peak - a * (u - cx).powi(2) - b * (v - cy).powi(2)
+        };
 
-impl PolarTrig {
-    fn new(nr: usize) -> Self {
-        let mut azimuths_deg = Vec::with_capacity(nr);
-        let mut sin_az = Vec::with_capacity(nr);
-        let mut cos_az = Vec::with_capacity(nr);
-        let step = 360.0 / (nr as f32);
-        for r in 0..nr {
-            let az = (r as f32 + 0.5) * step;
-            let rad = az.to_radians();
-            azimuths_deg.push(az);
-            sin_az.push(rad.sin());
-            cos_az.push(rad.cos());
-        }
+        // Forward flank, with a sharper upwind gradient, and a broken
+        // flanking line feeding in from the rear of the mesocyclone.
+        // Vary from a sparse southern cell to a rain-wrapped northern
+        // complex with embedded convection and a secondary forward lobe.
+        let ffd = echo(
+            24.0,
+            10.0,
+            0.031,
+            0.19 - 0.05 * wetness,
+            48.0 + 4.0 * wetness,
+        ) - 0.11 * (14.0 - u).max(0.0).powi(2);
+        let flank = echo(-14.0, 2.0, 0.27, 0.83, 42.0)
+            .max(echo(-25.0, 5.0 * wetness, 0.42, 0.94, 37.0 - 9.0 * wetness))
+            .max(echo(
+                -32.0,
+                -3.0 + 6.0 * wetness,
+                0.77,
+                1.1,
+                28.0 - 12.0 * wetness,
+            ))
+            .max(echo(
+                -13.0 + 10.0 * wetness,
+                21.0,
+                0.24,
+                0.56,
+                37.0 + 15.0 * wetness,
+            ));
+        let feeder = echo(44.0, 3.0, 0.12, 0.41, 31.0 + 19.0 * wetness);
+        let stratiform = echo(15.0, 12.0, 0.017, 0.09, 24.0 + 6.0 * wetness);
+        let neck = echo(3.0, 11.0, 0.19, 0.95, 50.0 + 4.0 * wetness);
+        let rain = ffd.max(flank).max(feeder).max(stratiform).max(neck) + tex;
+
+        // Broad ice canopy downwind of a narrower, elevated hail shaft.
+        let ice = echo(35.0, 10.0, 0.024, 0.095, 34.0).max(echo(14.0, 9.0, 0.055, 0.13, 36.0))
+            + 0.53 * tex;
+        let hail =
+            69.5 - 0.38 * (x - 12.5 + broad).powi(2) - 0.65 * (y - 9.5 + fine).powi(2) + 0.54 * tex;
+        // Size sorting along the curved southern edge of the rain shield.
+        let dx = x - 29.0;
+        let dy = y + 0.6 - 0.009 * dx * dx - broad;
+        let arc = (-(dx / 18.0).powi(2) - (dy / 3.2).powi(2)).exp();
         Self {
-            azimuths_deg,
-            sin_az,
-            cos_az,
+            rain,
+            ice,
+            hail,
+            arc,
+            texture: tex,
+        }
+    }
+
+    fn mix(self, other: Self, t: f32) -> Self {
+        Self {
+            rain: lerp(self.rain, other.rain, t),
+            ice: lerp(self.ice, other.ice, t),
+            hail: lerp(self.hail, other.hail, t),
+            arc: lerp(self.arc, other.arc, t),
+            texture: lerp(self.texture, other.texture, t),
         }
     }
 }
 
-/// Sample the cached 2D supercell template onto a 4-product polar tilt (`REF`, `VEL`, `CC`, `ZDR`)
-/// using analytic ray-circle interval clipping and linear stepping.
-#[allow(clippy::too_many_arguments)]
-fn sample_supercell_sweeps(
-    template: &[StormCell],
-    trig: &PolarTrig,
-    ng: usize,
-    first_gate_m: f32,
-    gate_spacing_m: f32,
-    elevation_deg: f32,
-    cx_km: f32,
-    cy_km: f32,
-    rot_rad: f32,
-    ref_delta_codes: i16,
-    vel_scale: f32,
-    tds_cc_delta: i16,
-) -> [CompactSweep; 4] {
-    let nr = trig.azimuths_deg.len();
-    let total = nr * ng;
-    let mut ref_gates = vec![0u8; total];
-    let mut vel_gates = vec![0u8; total];
-    let mut cc_gates = vec![0u8; total];
-    let mut zdr_gates = vec![0u8; total];
+const X_MIN: f32 = -48.0;
+const X_MAX: f32 = 88.0;
+const Y_MIN: f32 = -24.0;
+const Y_MAX: f32 = 40.0;
+const STEP_KM: f32 = 0.5;
+const WIDTH: usize = ((X_MAX - X_MIN) / STEP_KM) as usize + 1;
+const HEIGHT: usize = ((Y_MAX - Y_MIN) / STEP_KM) as usize + 1;
 
-    let (ref_s, ref_o) = Product::Reflectivity.quantization();
-    let (vel_s, vel_o) = Product::Velocity.quantization();
-    let (cc_s, cc_o) = Product::CorrelationCoefficient.quantization();
-    let (zdr_s, zdr_o) = Product::DifferentialReflectivity.quantization();
-    let inv_vel_s = 1.0 / vel_s;
+struct Template(Vec<Shield>);
 
-    let cos_elev = elevation_deg.to_radians().cos().max(0.1);
-    let first_km = (first_gate_m * 0.001) * cos_elev;
-    let step_km = (gate_spacing_m * 0.001) * cos_elev;
-    let inv_step_km = 1.0 / step_km;
-    let max_km = first_km + (ng as f32) * step_km;
+impl Template {
+    fn new(phase: f32, wetness: f32) -> Self {
+        Self(
+            (0..WIDTH * HEIGHT)
+                .into_par_iter()
+                .map(|i| {
+                    let x = X_MIN + (i % WIDTH) as f32 * STEP_KM;
+                    let y = Y_MIN + (i / WIDTH) as f32 * STEP_KM;
+                    Shield::new(x, y, phase, wetness)
+                })
+                .collect(),
+        )
+    }
 
-    let c_sq = cx_km * cx_km + cy_km * cy_km;
-    let r_bound_sq = STORM_BOUND_RADIUS_KM * STORM_BOUND_RADIUS_KM;
-    let cos_rot = rot_rad.cos();
-    let sin_rot = rot_rad.sin();
-    let vel_factor = vel_scale * 0.01; // converts cm/s * vel_scale -> m/s
+    #[inline]
+    fn sample(&self, x: f32, y: f32) -> Shield {
+        let u = (x - X_MIN) / STEP_KM;
+        let v = (y - Y_MIN) / STEP_KM;
+        // Subtraction can round the outermost coordinate up to the last grid point.
+        let i = (u as usize).min(WIDTH - 2);
+        let j = (v as usize).min(HEIGHT - 2);
+        let p = j * WIDTH + i;
+        let t = u - i as f32;
+        let a = self.0[p].mix(self.0[p + 1], t);
+        let b = self.0[p + WIDTH].mix(self.0[p + WIDTH + 1], t);
+        a.mix(b, v - j as f32)
+    }
+}
 
-    for r in 0..nr {
-        let sx = trig.sin_az[r];
-        let sy = trig.cos_az[r];
+struct Storm<'a> {
+    template: &'a Template,
+    along: f32,
+    across: f32,
+    size: f32,
+    maturity: f32,
+    spin: f32,
+    pulse: f32,
+    skew: f32,
+}
 
-        // Analytic ray-circle intersection with storm bounding circle.
-        let proj = cx_km * sx + cy_km * sy;
-        let perp_sq = c_sq - proj * proj;
-        if perp_sq >= r_bound_sq {
-            continue;
-        }
-        let half_chord = (r_bound_sq - perp_sq).sqrt();
-        let d_min = (proj - half_chord).max(first_km);
-        let d_max = (proj + half_chord).min(max_km);
-        if d_min >= d_max {
-            continue;
-        }
+// Precompute height-dependent weights once per slant gate, using the same
+// refracted beam as the cursor probe. The cap slopes away from the updraft.
+struct Beam {
+    range: f32,
+    height: f32,
+    low: f32,
+    anvil: f32,
+    cap_loss: f32,
+}
 
-        let g_start = (((d_min - first_km) * inv_step_km).floor().max(0.0) as usize).min(ng);
-        let g_end = (((d_max - first_km) * inv_step_km).ceil().max(0.0) as usize).min(ng);
-        if g_start >= g_end {
-            continue;
-        }
+struct Scan {
+    elevation: f32,
+    azimuths: Vec<f32>,
+    rays: Vec<(f32, f32)>,
+    spacing_m: f32,
+    beams: Vec<Beam>,
+}
 
-        // Starting local storm coordinates at g_start (rotated by -rot_rad).
-        let d0 = first_km + (g_start as f32 + 0.5) * step_km;
-        let rx0 = d0 * sx - cx_km;
-        let ry0 = d0 * sy - cy_km;
-        let mut lx = rx0 * cos_rot + ry0 * sin_rot;
-        let mut ly = -rx0 * sin_rot + ry0 * cos_rot;
-
-        let step_lx = (step_km * sx) * cos_rot + (step_km * sy) * sin_rot;
-        let step_ly = -(step_km * sx) * sin_rot + (step_km * sy) * cos_rot;
-
-        // Beam unit vector rotated into template frame for exact radial Doppler projection.
-        let bsx = (sx * cos_rot + sy * sin_rot) * vel_factor;
-        let bsy = (-sx * sin_rot + sy * cos_rot) * vel_factor;
-
-        let row_base = r * ng;
-        for g in g_start..g_end {
-            let gx = ((lx + TEMPLATE_HALF_KM) * INV_TEMPLATE_STEP_KM) as isize;
-            let gy = ((ly + TEMPLATE_HALF_KM) * INV_TEMPLATE_STEP_KM) as isize;
-            lx += step_lx;
-            ly += step_ly;
-
-            if gx < 0 || gx >= TEMPLATE_N as isize || gy < 0 || gy >= TEMPLATE_N as isize {
-                continue;
-            }
-            let cell = template[(gy as usize) * TEMPLATE_N + (gx as usize)];
-            if cell.ref_code == 0 {
-                continue;
-            }
-
-            let idx = row_base + g;
-            let rc = (cell.ref_code as i16 + ref_delta_codes).clamp(2, 255) as u8;
-            ref_gates[idx] = rc;
-
-            if (cell.flags & FLAG_HAS_VEL) != 0 {
-                let vr = (cell.u_cmps as f32) * bsx + (cell.v_cmps as f32) * bsy;
-                vel_gates[idx] = ((vr - vel_o) * inv_vel_s).round().clamp(2.0, 255.0) as u8;
-            }
-
-            if cell.cc_code >= 2 {
-                let cc_c = if (cell.flags & FLAG_TDS_CORE) != 0 {
-                    (cell.cc_code as i16 + tds_cc_delta).clamp(2, 255) as u8
-                } else {
-                    cell.cc_code
-                };
-                cc_gates[idx] = cc_c;
-            }
-            zdr_gates[idx] = cell.zdr_code;
+impl Scan {
+    fn new(elevation: f32, nr: usize, ng: usize, spacing_m: f32) -> Self {
+        let azimuths: Vec<_> = (0..nr)
+            .map(|r| (r as f32 + 0.5) * (360.0 / nr as f32))
+            .collect();
+        let rays = azimuths
+            .iter()
+            .map(|az| {
+                let (east, north) = az.to_radians().sin_cos();
+                (east * EAST + north * NORTH, north * EAST - east * NORTH)
+            })
+            .collect();
+        let beams = (0..ng)
+            .map(|g| {
+                let slant = (g as f32 + 0.5) * spacing_m;
+                let height = beam_height_m_43(slant as f64, elevation as f64, 0.0).1 as f32 * 0.001;
+                Beam {
+                    range: slant * elevation.to_radians().cos() * 0.001,
+                    height,
+                    low: 1.0 - smooth((height - 1.4) / 4.2),
+                    anvil: smooth((height - 4.0) / 6.0),
+                    cap_loss: 3.1 * (height - 14.0).max(0.0).powi(2),
+                }
+            })
+            .collect();
+        Self {
+            elevation,
+            azimuths,
+            rays,
+            spacing_m,
+            beams,
         }
     }
 
-    let make_sweep = |product: Product, scale: f32, offset: f32, nyq: f32, gates: Vec<u8>| {
+    fn sweep(&self, product: Product) -> CompactSweep {
+        let (scale, offset) = product.quantization();
         CompactSweep {
             product,
-            elevation_deg,
-            nyquist_mps: nyq,
-            num_radials: nr as u32,
-            num_gates: ng as u32,
-            first_gate_m,
-            gate_spacing_m,
+            elevation_deg: self.elevation,
+            // The model produces unfolded radial velocities.
+            nyquist_mps: if product == Product::Velocity {
+                64.0
+            } else {
+                0.0
+            },
+            num_radials: self.rays.len() as u32,
+            num_gates: self.beams.len() as u32,
+            first_gate_m: 0.0,
+            gate_spacing_m: self.spacing_m,
             scale,
             offset,
-            azimuths_deg: trig.azimuths_deg.clone(),
-            gates,
+            azimuths_deg: self.azimuths.clone(),
+            gates: vec![0; self.rays.len() * self.beams.len()],
         }
-    };
+    }
 
-    [
-        make_sweep(Product::Reflectivity, ref_s, ref_o, 0.0, ref_gates),
-        make_sweep(Product::Velocity, vel_s, vel_o, 32.0, vel_gates),
-        make_sweep(Product::CorrelationCoefficient, cc_s, cc_o, 0.0, cc_gates),
-        make_sweep(Product::DifferentialReflectivity, zdr_s, zdr_o, 0.0, zdr_gates),
-    ]
+    fn sample(&self, storms: &[Storm]) -> [CompactSweep; 4] {
+        let mut sweeps = PRODUCTS.map(|p| self.sweep(p));
+        let ng = self.beams.len();
+        let horizontal = self.elevation.to_radians().cos();
+        let step = self.spacing_m * 0.001 * horizontal;
+        for storm in storms {
+            let inv_size = storm.size.recip();
+            let x0 = storm.along + X_MIN * storm.size;
+            let x1 = storm.along + X_MAX * storm.size + 10.0; // allow for shear aloft
+            let y0 =
+                storm.across + (Y_MIN + (storm.skew * X_MIN).min(storm.skew * X_MAX)) * storm.size;
+            let y1 =
+                storm.across + (Y_MAX + (storm.skew * X_MIN).max(storm.skew * X_MAX)) * storm.size;
+            for (r, &(dx, dy)) in self.rays.iter().enumerate() {
+                // Intersect the ray with the template's empty margins. No
+                // radial mask: all echoes decay inside the sampled domain.
+                let (xa, xb) = (x0 / dx, x1 / dx);
+                let (ya, yb) = (y0 / dy, y1 / dy);
+                let start = (xa.min(xb).max(ya.min(yb)) / step) as usize;
+                let end = ((xa.max(xb).min(ya.max(yb)) / step).ceil() as usize).min(ng);
+                if start >= end {
+                    continue;
+                }
+                let along = dx * horizontal;
+                let across = dy * horizontal;
+                for (g, beam) in self.beams[start..end].iter().enumerate() {
+                    let x = (beam.range * dx - storm.along - 0.55 * beam.height) * inv_size;
+                    let y = (beam.range * dy - storm.across) * inv_size - storm.skew * x;
+                    if !(X_MIN..X_MAX).contains(&x) || !(Y_MIN..Y_MAX).contains(&y) {
+                        continue;
+                    }
+                    let Some(codes) = storm.evaluate(x, y, beam, along, across) else {
+                        continue;
+                    };
+                    let idx = r * ng + start + g;
+                    if codes[0] > sweeps[0].gates[idx] {
+                        for (sweep, code) in sweeps.iter_mut().zip(codes) {
+                            sweep.gates[idx] = code;
+                        }
+                    }
+                }
+            }
+        }
+        Self::remove_isolated_returns(&mut sweeps);
+        sweeps
+    }
+
+    // A single weak return can cross the dual-pol threshold between
+    // radials. Require support from at least one of its eight neighbors.
+    fn remove_isolated_returns(sweeps: &mut [CompactSweep; 4]) {
+        let [_, vel, cc, zdr] = sweeps;
+        let ng = vel.num_gates as usize;
+        let n = vel.gates.len();
+        for row in (0..n).step_by(ng) {
+            let before = (row + n - ng) % n;
+            let after = (row + ng) % n;
+            for g in 1..ng - 1 {
+                let i = row + g;
+                if vel.gates[i] != 0
+                    && vel.gates[i - 1] == 0
+                    && vel.gates[i + 1] == 0
+                    && vel.gates[before + g - 1..=before + g + 1] == [0; 3]
+                    && vel.gates[after + g - 1..=after + g + 1] == [0; 3]
+                {
+                    vel.gates[i] = 0;
+                    cc.gates[i] = 0;
+                    zdr.gates[i] = 0;
+                }
+            }
+        }
+    }
 }
 
-/// Instant, high-resolution, multi-tilt realistic Classic EF5 Supercell frame.
-///
-/// Features a classic hook echo, 69 dBZ hail core, intense cyclonic velocity couplet,
-/// textbook Tornado Debris Signature (TDS) debris ball, and ZDR arc across 4 tilts
-/// (`0.5°`, `1.5°`, `2.4°`, `3.4°`). Ideal for immediate offline rendering and signature tests.
-pub fn synthesize_demo_supercell(site_id: &str, site_lat: f64, site_lon: f64) -> Arc<CompactFrame> {
-    let nr = 720usize;
-    let ng = 600usize;
-    let first_gate_m = 1_000.0f32;
-    let gate_spacing_m = 250.0f32;
-    let trig = PolarTrig::new(nr);
-    let tilts = [0.5f32, 1.5, 2.4, 3.4];
+const PRODUCTS: [Product; 4] = [
+    Product::Reflectivity,
+    Product::Velocity,
+    Product::CorrelationCoefficient,
+    Product::DifferentialReflectivity,
+];
 
-    // Prime viewing position ~30 km SW of radar site (classic Moore/Norman approach into KTLX).
-    let cx_km = -24.0f32;
-    let cy_km = -18.0f32;
+fn encode(product: Product, value: f32) -> u8 {
+    let (scale, offset) = product.quantization();
+    ((value - offset) * scale.recip() + 0.5).clamp(2.0, 255.0) as u8
+}
 
-    let sweep_groups: Vec<[CompactSweep; 4]> = tilts
-        .par_iter()
-        .map(|&tilt| {
-            let template = build_supercell_template(tilt);
-            sample_supercell_sweeps(
-                &template,
-                &trig,
-                ng,
-                first_gate_m,
-                gate_spacing_m,
-                tilt,
-                cx_km,
-                cy_km,
-                0.0,
-                0,
-                1.0,
-                0,
-            )
-        })
-        .collect();
+impl Storm<'_> {
+    #[inline]
+    fn evaluate(&self, x: f32, y: f32, beam: &Beam, dx: f32, dy: f32) -> Option<[u8; 4]> {
+        let shield = self.template.sample(x, y);
+        let z = beam.height;
+        let low = beam.low;
+        let upper = beam.anvil;
+        let life_loss = 82.0 * (1.0 - self.maturity);
+        let mut dbz = (shield.rain - 0.26 * z * z + 0.22 * self.pulse * shield.texture)
+            .max(shield.ice - 29.0 * (1.0 - upper));
+        let hail = shield.hail + 3.5 * self.pulse - 0.26 * (z - 3.0).powi(2);
+        dbz = dbz.max(hail);
 
-    let mut sweeps = Vec::with_capacity(tilts.len() * 4);
-    for group in sweep_groups {
-        sweeps.extend(group);
+        let r2 = x * x + y * y;
+        let mut debris = 0.0;
+        if r2 < 400.0 {
+            // The rear flank curls around the updraft and tightens as the
+            // vortex spins up. Leave an open inflow notch on the SE side.
+            let radius = 5.7 - 1.6 * self.spin;
+            let ring = ((x + 0.18 * y).powi(2) + (y - radius).powi(2)).sqrt() - radius
+                + 0.08 * shield.texture;
+            let hook = 41.0 + 6.0 * self.spin + 0.7 * shield.texture
+                - (4.0 - 0.22 * y).max(1.2) * ring * ring
+                - 3.0 * (x + 0.5 - 0.22 * y).max(0.0).powi(2);
+            let ball = 52.0 + 7.0 * self.spin - 3.2 * r2;
+            dbz = dbz.max(hook.max(ball) - 0.85 * z * z);
+            // Weak echo vault capped by a reflectivity overhang aloft.
+            let vault = smooth(1.0 - ((x - 3.8).powi(2) + (y - 3.2).powi(2)) / 36.0);
+            dbz *= 1.0 - 0.92 * low * vault * smooth((r2 - 4.0) / 9.0);
+            let bridge =
+                56.0 - 0.57 * ((x - 5.0).powi(2) + (y - 5.0).powi(2)) - 1.6 * (z - 6.5).powi(2);
+            dbz = dbz.max(bridge);
+            // Lofted debris spreads as its concentration falls with height.
+            debris =
+                smooth((8.0 + 1.6 * z - r2 * self.size * self.size) / 6.7) * low * self.maturity;
+        }
+        dbz -= life_loss + beam.cap_loss;
+        if dbz < -4.0 {
+            return None;
+        }
+
+        let mut codes = [encode(Product::Reflectivity, dbz), 0, 0, 0];
+        if dbz < 6.0 {
+            return Some(codes);
+        }
+
+        // Rankine vortex (solid-body core, inverse-radius exterior), low-level
+        // convergence and rear-flank surge, projected onto the moving beam.
+        let core = 2.9 - 0.8 * self.spin + 0.18 * z;
+        let vmax = (30.0 + 14.0 * self.spin) * (1.0 - 0.048 * z) * self.maturity;
+        let omega = vmax * core / r2.max(core * core);
+        let inflow = 0.55 * low / (1.0 + 0.004 * r2);
+        let surge = 8.0 * low * smooth(1.0 - ((x + 6.0).powi(2) + (y + 4.0).powi(2)) / 150.0);
+        let u = 12.0 + 1.55 * z + surge - y * omega - x * inflow + 0.25 * shield.texture;
+        let v = -2.0 + 0.45 * z - 0.4 * surge + x * omega - y * inflow - 0.16 * shield.texture;
+        codes[1] = encode(Product::Velocity, u * dx + v * dy);
+
+        // Mixed hail lowers CC slightly. Only lofted debris produces a deep
+        // depression. Align both polarimetric masks with measurable returns.
+        let hail_fraction = smooth((hail - life_loss - 43.0) / 26.0);
+        let rain = smooth((dbz - 8.0) / 38.0);
+        let cc = 0.988 - 0.012 * rain - 0.090 * hail_fraction - (0.36 + 0.15 * self.spin) * debris;
+        let arc = shield.arc * low * smooth((dbz + 2.0) / 18.0);
+        let drops = (0.45 + 1.35 * rain + 3.05 * arc).min(4.45);
+        let zdr = lerp(lerp(drops, 0.18, hail_fraction), -0.65, debris);
+        codes[2] = encode(Product::CorrelationCoefficient, cc);
+        codes[3] = encode(Product::DifferentialReflectivity, zdr * (1.0 - 0.8 * upper));
+        Some(codes)
     }
+}
+
+/// High-resolution, four-tilt single storm SW of the radar for the offline demo.
+pub fn synthesize_demo_supercell(site_id: &str, site_lat: f64, site_lon: f64) -> Arc<CompactFrame> {
+    let template = Template::new(0.0, 0.0);
+    let storm = Storm {
+        template: &template,
+        along: -24.0 * EAST - 18.0 * NORTH,
+        across: 24.0 * NORTH - 18.0 * EAST,
+        size: 1.0,
+        maturity: 1.0,
+        spin: 0.9,
+        pulse: 0.5,
+        skew: 0.0,
+    };
+    let sweeps = [0.5, 1.5, 2.4, 3.4]
+        .into_par_iter()
+        .flat_map_iter(|tilt| Scan::new(tilt, 720, 600, 250.0).sample(std::slice::from_ref(&storm)))
+        .collect();
 
     Arc::new(CompactFrame {
         id: next_frame_id(),
@@ -440,135 +433,44 @@ pub fn synthesize_demo_supercell(site_id: &str, site_lat: f64, site_lon: f64) ->
     })
 }
 
-/// Pre-rasterized Cartesian cache for ultra-fast seeded advection of a real NEXRAD sweep.
-struct SeededProductGrid {
-    product: Product,
-    elevation_deg: f32,
-    nyquist_mps: f32,
-    scale: f32,
-    offset: f32,
-    first_gate_m: f32,
-    gate_spacing_m: f32,
-    half_extent_km: f32,
-    grid: Vec<u8>,
-}
-
-fn rasterize_seed_sweep(sweep: &CompactSweep, target_ng: usize) -> SeededProductGrid {
-    let max_range_km = (sweep.max_range_m() * 0.001).max(50.0);
-    let half_extent_km = max_range_km;
-    let step_km = (2.0 * half_extent_km) / (SEED_GRID_N as f32);
-    let cos_elev = (sweep.elevation_deg as f64).to_radians().cos().max(0.1) as f32;
-    let inv_cos_elev = 1.0 / cos_elev;
-    let first_gate_m = sweep.first_gate_m;
-    let orig_spacing = sweep.gate_spacing_m.max(1.0);
-    let orig_ng = sweep.num_gates as usize;
-    let orig_nr = sweep.num_radials as usize;
-
-    let mut grid = vec![0u8; SEED_GRID_N * SEED_GRID_N];
-    if orig_nr > 0 && orig_ng > 0 {
-        grid.par_chunks_exact_mut(SEED_GRID_N)
-            .enumerate()
-            .for_each(|(iy, row)| {
-                let y_km = -half_extent_km + (iy as f32 + 0.5) * step_km;
-                for (ix, slot) in row.iter_mut().enumerate() {
-                    let x_km = -half_extent_km + (ix as f32 + 0.5) * step_km;
-                    let ground_r_m = x_km.hypot(y_km) * 1000.0;
-                    let slant_m = ground_r_m * inv_cos_elev;
-                    if slant_m < first_gate_m {
-                        continue;
-                    }
-                    let g = ((slant_m - first_gate_m) / orig_spacing) as usize;
-                    if g >= orig_ng {
-                        continue;
-                    }
-                    let az = x_km.atan2(y_km).to_degrees().rem_euclid(360.0);
-                    if let Some(r) = sweep.nearest_radial(az) {
-                        *slot = sweep.gates[r * orig_ng + g];
-                    }
-                }
-            });
-    }
-
-    let out_spacing = ((sweep.max_range_m() - first_gate_m).max(1000.0)) / (target_ng.max(1) as f32);
-    SeededProductGrid {
-        product: sweep.product,
-        elevation_deg: sweep.elevation_deg,
-        nyquist_mps: sweep.nyquist_mps,
-        scale: sweep.scale,
-        offset: sweep.offset,
-        first_gate_m,
-        gate_spacing_m: out_spacing,
-        half_extent_km,
-        grid,
-    }
-}
-
-fn advect_seeded_sweep(
-    cached: &SeededProductGrid,
-    trig: &PolarTrig,
-    ng: usize,
-    shift_x_km: f32,
-    shift_y_km: f32,
-    ref_delta_codes: i16,
-) -> CompactSweep {
-    let nr = trig.azimuths_deg.len();
-    let mut gates = vec![0u8; nr * ng];
-    let cos_elev = cached.elevation_deg.to_radians().cos().max(0.1);
-    let first_km = (cached.first_gate_m * 0.001) * cos_elev;
-    let step_km = (cached.gate_spacing_m * 0.001) * cos_elev;
-    let half = cached.half_extent_km;
-    let inv_cell = (SEED_GRID_N as f32) / (2.0 * half);
-    let is_ref = cached.product == Product::Reflectivity;
-
-    for r in 0..nr {
-        let sx = trig.sin_az[r];
-        let sy = trig.cos_az[r];
-        let d0 = first_km + 0.5 * step_km;
-        let mut src_x = d0 * sx - shift_x_km;
-        let mut src_y = d0 * sy - shift_y_km;
-        let dx = step_km * sx;
-        let dy = step_km * sy;
-        let base = r * ng;
-
-        for g in 0..ng {
-            let ix = ((src_x + half) * inv_cell) as isize;
-            let iy = ((src_y + half) * inv_cell) as isize;
-            src_x += dx;
-            src_y += dy;
-
-            if ix >= 0 && ix < SEED_GRID_N as isize && iy >= 0 && iy < SEED_GRID_N as isize {
-                let c = cached.grid[(iy as usize) * SEED_GRID_N + (ix as usize)];
-                if c >= 2 && is_ref && ref_delta_codes != 0 {
-                    gates[base + g] = (c as i16 + ref_delta_codes).clamp(2, 255) as u8;
-                } else {
-                    gates[base + g] = c;
-                }
+fn outbreak(templates: &[Template; 3], time: f32) -> Vec<Storm<'_>> {
+    // Successive dryline initiations overlap for 30 km. A new cell grows
+    // upstream while its predecessor decays well inside the radar domain.
+    // Three 108 km tracks per lane in 2,000 x 15 seconds = 10.8 m/s.
+    let mut storms = Vec::with_capacity(6);
+    // Cross-track offset (km), spatial scale, initial distance (km), and shear.
+    for (i, (across, size, offset, skew)) in [
+        (-80.0, 0.82, 28.0, 0.18),
+        (-18.0, 1.0, 64.0, -0.02),
+        (46.0, 0.91, 100.0, -0.23),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let drift = TAU * time + 2.0 * i as f32;
+        let distance = (324.0 * time + offset + 9.0 * drift.sin()).rem_euclid(108.0);
+        for age in [distance, distance + 108.0] {
+            if age >= 138.0 {
+                continue;
             }
+            let phase = TAU * (age / 42.0 + i as f32 * 0.28) + 1.5 * drift.cos();
+            storms.push(Storm {
+                template: &templates[i],
+                along: age - 99.0,
+                across: across + 1.5 * (phase * 0.4).sin(),
+                size: size * (1.0 + 0.06 * drift.cos()),
+                maturity: smooth(age.min(138.0 - age) / 30.0),
+                spin: 0.5 + 0.5 * phase.sin(),
+                pulse: (1.3 * phase + 0.8).sin(),
+                skew: skew + 0.05 * (0.6 * phase).cos(),
+            });
         }
     }
-
-    CompactSweep {
-        product: cached.product,
-        elevation_deg: cached.elevation_deg,
-        nyquist_mps: cached.nyquist_mps,
-        num_radials: nr as u32,
-        num_gates: ng as u32,
-        first_gate_m: cached.first_gate_m,
-        gate_spacing_m: cached.gate_spacing_m,
-        scale: cached.scale,
-        offset: cached.offset,
-        azimuths_deg: trig.azimuths_deg.clone(),
-        gates,
-    }
+    storms
 }
 
-/// Ultra-fast Rayon storm loop synthesizer generating `num_frames` (e.g. 1,000–4,000) compact
-/// radar volumes in parallel (< 1.5s for 2,000 frames).
-///
-/// - When `seed_frame` is `Some`, smoothly advects and evolves the real radar sweeps ENE across
-///   `num_frames` timestamps.
-/// - When `seed_frame` is `None`, synthesizes a Classic EF5 Supercell (hook echo, 68+ dBZ hail
-///   core, cyclonic velocity couplet, TDS debris ball, ZDR arc) propagating ENE across the radar.
+/// Periodic ENE-moving outbreak. The seed anchors the site and clock only.
+/// All moments and elevations come from the same evolving physical fields.
 pub fn synthesize_stress_loop(
     seed_frame: Option<&CompactFrame>,
     num_frames: usize,
@@ -580,134 +482,178 @@ pub fn synthesize_stress_loop(
         return Vec::new();
     }
 
-    // Balance resolution & RAM so 2,000 frames fit in ~1.0 GB RAM and build in < 0.6 s.
-    let (nr, ng, first_gate_m, gate_spacing_m) = if num_frames > 64 {
-        (360usize, 360usize, 2_000.0f32, 500.0f32)
-    } else {
-        (540usize, 480usize, 1_500.0f32, 350.0f32)
+    let (site_id, site_lat, site_lon, site_elev_m, start, vcp) = match seed_frame {
+        Some(seed) => (
+            seed.site_id.as_str(),
+            seed.site_lat,
+            seed.site_lon,
+            seed.site_elev_m,
+            seed.timestamp_utc,
+            seed.vcp,
+        ),
+        None => (
+            site_id,
+            site_lat,
+            site_lon,
+            370.0,
+            Utc::now() - Duration::seconds(15 * (num_frames - 1) as i64),
+            Some(212),
+        ),
     };
-    let trig = PolarTrig::new(nr);
 
-    if let Some(seed) = seed_frame {
-        // Select lowest tilt (~0.5 deg) for up to 4 primary products from the seed volume.
-        let preferred = [
-            Product::Reflectivity,
-            Product::Velocity,
-            Product::CorrelationCoefficient,
-            Product::DifferentialReflectivity,
-        ];
-        let mut selected: Vec<&CompactSweep> = Vec::with_capacity(4);
-        for &p in &preferred {
-            if let Some(s) = seed.sweep_for(p, 0.5) {
-                selected.push(s);
-            }
-        }
-        if selected.is_empty()
-            && let Some(first) = seed.sweeps.first()
-        {
-            selected.push(first);
-        }
-
-        let cached_grids: Vec<SeededProductGrid> = selected
-            .iter()
-            .map(|s| rasterize_seed_sweep(s, ng))
-            .collect();
-
-        let base_time = seed.timestamp_utc;
-        let elev_m = seed.site_elev_m;
-        let vcp = seed.vcp;
-        let base_label = if seed.source_label.is_empty() {
-            "Seeded NEXRAD Loop".to_string()
-        } else {
-            format!("{} (Evolved)", seed.source_label)
-        };
-        let denom = (num_frames.saturating_sub(1)).max(1) as f32;
-
-        return (0..num_frames)
-            .into_par_iter()
-            .map(|i| {
-                let frac = if num_frames == 1 {
-                    0.5
-                } else {
-                    i as f32 / denom
-                };
-                // Smooth ENE propagation centered around the seed's native position.
-                let travel_km = (frac - 0.5) * 90.0;
-                let shift_x = travel_km * 0.9063; // sin(65 deg)
-                let shift_y = travel_km * 0.4226; // cos(65 deg)
-                let pulse = (frac * TAU * 3.0).sin();
-                let ref_delta = (pulse * 3.0).round() as i16;
-
-                let sweeps: Vec<CompactSweep> = cached_grids
-                    .iter()
-                    .map(|g| advect_seeded_sweep(g, &trig, ng, shift_x, shift_y, ref_delta))
-                    .collect();
-
-                Arc::new(CompactFrame {
-                    id: next_frame_id(),
-                    site_id: site_id.to_string(),
-                    site_lat,
-                    site_lon,
-                    site_elev_m: elev_m,
-                    timestamp_utc: base_time + Duration::seconds((i as i64) * 15),
-                    source_label: base_label.clone(),
-                    vcp,
-                    sweeps,
-                })
-            })
-            .collect();
-    }
-
-    // Analytic Classic Supercell stress loop using L2-cached 2D storm template.
-    let template = build_supercell_template(0.5);
-    let end_time = Utc::now();
-    let step_secs = 15i64;
-    let start_time = end_time - Duration::seconds(step_secs * (num_frames.saturating_sub(1) as i64));
-    let denom = (num_frames.saturating_sub(1)).max(1) as f32;
-
+    // Spend most gates on the low-level couplet. The two steepest scans
+    // reach the 16 km anvil at shorter ranges, so need fewer slant gates.
+    let scans = [
+        Scan::new(0.5, 360, 176, 1000.0),
+        Scan::new(1.5, 216, 144, 1250.0),
+        Scan::new(3.1, 168, 120, 1500.0),
+        Scan::new(5.1, 168, 120, 1500.0),
+        Scan::new(9.9, 144, 80, 1400.0),
+        Scan::new(16.7, 144, 56, 1250.0),
+    ];
+    let templates = [
+        Template::new(17.0, -1.0),
+        Template::new(0.0, 0.0),
+        Template::new(33.0, 1.0),
+    ];
     (0..num_frames)
         .into_par_iter()
         .map(|i| {
-            let frac = if num_frames == 1 {
-                0.32
-            } else {
-                i as f32 / denom
-            };
-            // Classic ENE supercell track sweeping across the radar domain (-68,-42 -> +68,+42 km).
-            let cx_km = -68.0 + 136.0 * frac;
-            let cy_km = -42.0 + 84.0 * frac + 3.5 * (frac * TAU * 2.0).sin();
-            let rot_rad = 0.08 * (frac * TAU * 2.5).sin();
-            let cycle = (frac * TAU * 4.0).sin();
-            let ref_delta = (cycle * 3.0).round() as i16;
-            let vel_scale = 0.92 + 0.14 * (frac * TAU * 3.0).cos();
-            let tds_delta = (cycle * 6.0).round() as i16;
-
-            let sweeps = sample_supercell_sweeps(
-                &template,
-                &trig,
-                ng,
-                first_gate_m,
-                gate_spacing_m,
-                0.5,
-                cx_km,
-                cy_km,
-                rot_rad,
-                ref_delta,
-                vel_scale,
-                tds_delta,
-            );
-
+            let storms = outbreak(&templates, i as f32 / num_frames as f32);
+            let mut sweeps = Vec::with_capacity(scans.len() * PRODUCTS.len());
+            for scan in &scans {
+                sweeps.extend(scan.sample(&storms));
+            }
             Arc::new(CompactFrame {
                 id: next_frame_id(),
                 site_id: site_id.to_string(),
                 site_lat,
                 site_lon,
-                site_elev_m: 370.0,
-                timestamp_utc: start_time + Duration::seconds((i as i64) * step_secs),
-                source_label: "Synthetic EF5 Supercell Loop".to_string(),
-                vcp: Some(212),
-                sweeps: sweeps.into(),
+                site_elev_m,
+                timestamp_utc: start + Duration::seconds(15 * i as i64),
+                source_label: "Synthetic Dryline Supercells".to_string(),
+                vcp,
+                sweeps,
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_supplies_metadata_only() {
+        let mut seed = synthesize_demo_supercell("KTLX", 35.3331, -97.2778);
+        let source = Arc::get_mut(&mut seed).unwrap();
+        source.site_elev_m = 420.0;
+        for sweep in &mut source.sweeps {
+            for (i, gate) in sweep.gates.iter_mut().enumerate() {
+                *gate = if i % 2 == 0 { 2 } else { 255 };
+            }
+        }
+        let seeded = synthesize_stress_loop(Some(&seed), 1, "OTHER", 0.0, 0.0);
+        let plain = synthesize_stress_loop(None, 1, "KTLX", 35.3331, -97.2778);
+        let f = &seeded[0];
+        assert_eq!(f.site_id, seed.site_id);
+        assert_eq!((f.site_lat, f.site_lon), (seed.site_lat, seed.site_lon));
+        assert_eq!(f.site_elev_m, seed.site_elev_m);
+        assert_eq!(f.timestamp_utc, seed.timestamp_utc);
+        assert_eq!(f.sweeps.len(), plain[0].sweeps.len());
+        for (a, b) in f.sweeps.iter().zip(&plain[0].sweeps) {
+            assert_eq!(a.gates, b.gates);
+        }
+    }
+
+    // Compare with the entire neighborhood so steep, coherent gradients
+    // at the debris ball and the arc don't register as isolated spikes.
+    fn check_neighbors(s: &CompactSweep, limit: f32) {
+        let ng = s.num_gates as usize;
+        let n = s.gates.len();
+        for (i, &gate) in s.gates.iter().enumerate() {
+            if gate == 0 || i % ng == 0 || i % ng == ng - 1 {
+                continue;
+            }
+            let prev = (i + n - ng) % n;
+            let next = (i + ng) % n;
+            let neighbors = [
+                prev - 1,
+                prev,
+                prev + 1,
+                i - 1,
+                i + 1,
+                next - 1,
+                next,
+                next + 1,
+            ]
+            .map(|j| s.gates[j]);
+            let min = *neighbors.iter().min().unwrap();
+            let max = *neighbors.iter().max().unwrap();
+            assert!(max >= 2, "isolated {:?} return at {i}", s.product);
+            if min >= 2 {
+                let spike = gate.abs_diff(gate.clamp(min, max)) as f32 * s.scale;
+                assert!(spike <= limit, "{:?} spike {spike} at {i}", s.product);
+            }
+        }
+    }
+
+    #[test]
+    fn storm_volume_has_clean_dual_pol_and_empty_range_edges() {
+        let frames = synthesize_stress_loop(None, 24, "KTLX", 35.3331, -97.2778);
+        let mut shield = Vec::new();
+        let mut top_m: f64 = 0.0;
+        for frame in &frames {
+            assert!(frame.byte_size() * 2000 < 1_500_000_000);
+            for product in PRODUCTS {
+                assert!(
+                    frame
+                        .available_tilts(product)
+                        .starts_with(&[0.5, 1.5, 3.1, 5.1])
+                );
+            }
+            for [refl, _, cc, zdr] in frame.sweeps.as_chunks::<4>().0 {
+                let ng = refl.num_gates as usize;
+                let mut high_gate = 0;
+                let rain = refl.encode_value(15.0)..=refl.encode_value(45.0);
+                for (i, &code) in refl.gates.iter().enumerate() {
+                    if code == 0 {
+                        continue;
+                    }
+                    assert!(i % ng < ng - 2, "echo at range boundary");
+                    if code >= refl.encode_value(18.0) {
+                        high_gate = high_gate.max(i % ng);
+                    }
+                    if rain.contains(&code) && cc.gates[i] >= 2 {
+                        shield.push(cc.gates[i]);
+                    }
+                }
+                let slant = (high_gate as f64 + 0.5) * refl.gate_spacing_m as f64;
+                top_m = top_m.max(beam_height_m_43(slant, refl.elevation_deg as f64, 0.0).1);
+                check_neighbors(cc, 0.05);
+                check_neighbors(zdr, 0.8);
+                if refl.elevation_deg == 0.5 {
+                    assert!(
+                        cc.gates
+                            .iter()
+                            .any(|c| (cc.encode_value(0.45)..=cc.encode_value(0.65)).contains(c))
+                    );
+                    assert!(
+                        (zdr.encode_value(2.5)..=zdr.encode_value(4.5))
+                            .contains(zdr.gates.iter().max().unwrap())
+                    );
+                }
+            }
+        }
+        let mid = shield.len() / 2;
+        let median = *shield.select_nth_unstable(mid).1;
+        let cc = &frames[0].sweeps[2];
+        eprintln!(
+            "Shield CC median {:.3}, peak 18 dBZ echo top {:.2} km",
+            median as f32 * cc.scale + cc.offset,
+            top_m / 1000.0
+        );
+        assert!(median > cc.encode_value(0.94));
+        assert!((15_500.0..17_000.0).contains(&top_m));
+    }
 }
