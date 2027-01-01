@@ -7,6 +7,7 @@ use egui::{
     Align, Align2, Color32, Context, FontId, Frame, Id, Key, Modal, Modifiers, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
+use rs_arwen::TacticalRasterLayer;
 use rs_core::{MesoField, MesoPreset};
 use rs_ingest::{SiteNetwork, all_radar_sites, sounding_obs::RAOB_STATIONS};
 
@@ -36,16 +37,18 @@ pub enum PaletteCategory {
     All,
     Radars,
     Sota,
+    Tactical,
     Presets,
     Raob,
     Actions,
 }
 
 impl PaletteCategory {
-    const TABS: [(Self, &'static str); 6] = [
+    const TABS: [(Self, &'static str); 7] = [
         (Self::All, "All"),
         (Self::Radars, "Radars"),
         (Self::Sota, "SOTA"),
+        (Self::Tactical, "Tactical / Meso"),
         (Self::Presets, "Presets"),
         (Self::Raob, "RAOB"),
         (Self::Actions, "Actions"),
@@ -58,14 +61,7 @@ impl PaletteCategory {
     }
 
     fn includes(self, entry: &PaletteEntry) -> bool {
-        match self {
-            Self::All => true,
-            Self::Radars => matches!(entry.selection, PaletteSelection::SelectSite(_)),
-            Self::Sota => matches!(entry.selection, PaletteSelection::SelectMesoField(_)),
-            Self::Presets => matches!(entry.selection, PaletteSelection::ApplyMesoPreset(_)),
-            Self::Raob => matches!(entry.selection, PaletteSelection::FetchRaobStation(_)),
-            Self::Actions => matches!(entry.selection, PaletteSelection::Action(_)),
-        }
+        self == Self::All || self == entry.group()
     }
 }
 
@@ -75,11 +71,11 @@ pub enum PaletteSelection {
     SelectMesoField(MesoField),
     ApplyMesoPreset(MesoPreset),
     FetchRaobStation(String),
-    Action(PaletteQuickAction),
+    Action(PaletteAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaletteQuickAction {
+pub enum PaletteAction {
     LaunchFlashDa,
     OpenArwenStudio,
     RefreshBarnesSurface,
@@ -91,6 +87,12 @@ pub enum PaletteQuickAction {
     LoadMooreOutbreak,
     PurgeDiskCache,
     ToggleCursorProbe,
+    ExportSnapshotPng,
+    ExportNowcastLoopApng,
+    ToggleDaHud,
+    TriggerRapidDaCycle,
+    ToggleDualPolBadges,
+    SelectTacticalLayer(Option<TacticalRasterLayer>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,13 +104,28 @@ pub struct PaletteEntry {
 }
 
 impl PaletteEntry {
-    pub fn category(&self) -> &'static str {
+    fn group(&self) -> PaletteCategory {
         match self.selection {
-            PaletteSelection::Action(_) => "ACTION",
-            PaletteSelection::SelectSite(_) => "RADAR",
-            PaletteSelection::SelectMesoField(_) => "SOTA",
-            PaletteSelection::ApplyMesoPreset(_) => "PRESET",
-            PaletteSelection::FetchRaobStation(_) => "RAOB",
+            PaletteSelection::Action(PaletteAction::SelectTacticalLayer(_)) => {
+                PaletteCategory::Tactical
+            }
+            PaletteSelection::Action(_) => PaletteCategory::Actions,
+            PaletteSelection::SelectSite(_) => PaletteCategory::Radars,
+            PaletteSelection::SelectMesoField(_) => PaletteCategory::Sota,
+            PaletteSelection::ApplyMesoPreset(_) => PaletteCategory::Presets,
+            PaletteSelection::FetchRaobStation(_) => PaletteCategory::Raob,
+        }
+    }
+
+    pub fn category(&self) -> &'static str {
+        match self.group() {
+            PaletteCategory::All => unreachable!(),
+            PaletteCategory::Tactical => "TACTICAL",
+            PaletteCategory::Actions => "ACTION",
+            PaletteCategory::Radars => "RADAR",
+            PaletteCategory::Sota => "SOTA",
+            PaletteCategory::Presets => "PRESET",
+            PaletteCategory::Raob => "RAOB",
         }
     }
 }
@@ -268,7 +285,7 @@ fn catalog() -> &'static [IndexedEntry] {
 }
 
 fn build_catalog() -> Vec<IndexedEntry> {
-    use PaletteQuickAction::*;
+    use PaletteAction::*;
     #[rustfmt::skip]
     let actions = [
         (LaunchFlashDa, "Launch FlashDA", Some("F"), "nowcast 4denvar"),
@@ -282,6 +299,11 @@ fn build_catalog() -> Vec<IndexedEntry> {
         (LoadMooreOutbreak, "Load Moore outbreak", None, "archive tornado 2013"),
         (ToggleCursorProbe, "Toggle cursor probe", None, "inspect value"),
         (PurgeDiskCache, "Purge disk cache", None, "clear storage"),
+        (ExportSnapshotPng, "Export High-DPI Snapshot PNG", Some("Ctrl+P"), "png screenshot save capture export"),
+        (ExportNowcastLoopApng, "Export 5-Min Nowcast APNG Loop", None, "apng video animation loop export"),
+        (ToggleDaHud, "Toggle FlashDA & 4DEnVar Telemetry Card", Some("D"), "da telemetry rms sparkline"),
+        (TriggerRapidDaCycle, "Trigger Rapid-Refresh FlashDA Cycle", None, "da cycle assimilate rapid refresh"),
+        (ToggleDualPolBadges, "Toggle Dual-Pol ZDR/TDS Map Badges", None, "zdr tds debris tornado column dualpol"),
     ];
     let mut rows = Vec::new();
     for (action, label, hint, aliases) in actions {
@@ -322,6 +344,32 @@ fn build_catalog() -> Vec<IndexedEntry> {
             &format!("field mesoanalysis {field:?}"),
         ));
     }
+    use TacticalRasterLayer::*;
+    for (layer, aliases) in [
+        (FlashDaDeltaDbz, "da delta dbz reflectivity"),
+        (FlashDaDeltaUpdraft, "da delta w vertical velocity"),
+        (FlashDaSpreadDbz, "flashda da ensemble spread dbz"),
+        (ProbRefl45, "ensemble probability reflectivity 45dbz"),
+        (ProbUh75, "ensemble probability updraft helicity"),
+        (VortTilting, "vort tilt rotation"),
+        (VortStretching, "vort stretch rotation"),
+        (TornadogenesisIndex, "tornado potential index rotation"),
+    ] {
+        rows.push(IndexedEntry::new(
+            PaletteSelection::Action(SelectTacticalLayer(Some(layer))),
+            layer.code(),
+            layer.label(),
+            None,
+            &format!("meso mesoanalysis raster overlay {layer:?} {aliases}"),
+        ));
+    }
+    rows.push(IndexedEntry::new(
+        PaletteSelection::Action(SelectTacticalLayer(None)),
+        "Clear Tactical Raster Overlay",
+        "",
+        None,
+        "meso mesoanalysis off hide remove",
+    ));
     for &preset in MesoPreset::ALL {
         let aliases = match preset {
             MesoPreset::BoundaryInitiation => "dryline boundary initiation frontogenesis",
@@ -393,7 +441,7 @@ const SKY: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 const TEXT: Color32 = Color32::from_rgb(235, 243, 254);
 const MUTED: Color32 = Color32::from_rgb(155, 174, 198);
 const ROW: f32 = 40.0;
-const HINT: &str = "Jump to radar site, SOTA field, RAOB station, or command...";
+const HINT: &str = "Find a radar, SOTA field, tactical layer, station, or command...";
 
 fn badge(ui: &Ui, rect: Rect, label: &str, color: Color32) {
     let painter = ui.painter();
@@ -414,21 +462,35 @@ fn badge(ui: &Ui, rect: Rect, label: &str, color: Color32) {
 }
 
 fn category_pills(ui: &mut Ui, active: &mut PaletteCategory, edit: Id) -> f32 {
-    let columns = if ui.available_width() >= 390.0 {
-        6
-    } else if ui.available_width() >= 195.0 {
-        3
-    } else {
-        2
-    };
+    // Reserve extra space for the longer Tactical / Meso label.
+    let extra = 44.0;
+    let columns =
+        (((ui.available_width() - extra) / 65.0) as usize).clamp(1, PaletteCategory::TABS.len());
     let gap = 5.0;
-    let height = 30.0 * (PaletteCategory::TABS.len() / columns) as f32 - gap;
+    let height = 30.0 * PaletteCategory::TABS.len().div_ceil(columns) as f32 - gap;
     let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let step = (strip.width() + gap) / columns as f32;
+    let mut x = strip.left();
     let buttons = std::array::from_fn::<_, { PaletteCategory::TABS.len() }, _>(|i| {
         let (tab, label) = PaletteCategory::TABS[i];
-        let origin = strip.min + vec2((i % columns) as f32 * step, (i / columns) as f32 * 30.0);
+        let start = i / columns * columns;
+        if i == start {
+            x = strip.left();
+        }
+        let row = &PaletteCategory::TABS[start..(start + columns).min(PaletteCategory::TABS.len())];
+        let reserved = if row.iter().any(|&(tab, _)| tab == PaletteCategory::Tactical) {
+            extra
+        } else {
+            0.0
+        };
+        let step = (strip.width() + gap - reserved) / row.len() as f32
+            + if tab == PaletteCategory::Tactical {
+                extra
+            } else {
+                0.0
+            };
+        let origin = pos2(x, strip.top() + (i / columns) as f32 * 30.0);
         let rect = Rect::from_min_size(origin, vec2(step - gap, 25.0));
+        x += step;
         let response = ui
             .interact(rect, ui.id().with(("category", i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -553,6 +615,9 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool, query: &str, recent
     }
 
     let color = match row.selection {
+        PaletteSelection::Action(PaletteAction::SelectTacticalLayer(_)) => {
+            Color32::from_rgb(114, 227, 196)
+        }
         PaletteSelection::Action(_) => Color32::from_rgb(196, 176, 255),
         PaletteSelection::SelectSite(_) => SKY,
         PaletteSelection::SelectMesoField(_) => Color32::from_rgb(114, 227, 196),
@@ -563,13 +628,14 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool, query: &str, recent
     badge(ui, pill, row.category(), color);
     let mut right = rect.right() - 12.0;
     if let Some(key) = row.shortcut {
+        let width = (key.len() as f32 * 7.0 + 10.0).max(22.0);
         badge(
             ui,
-            Rect::from_center_size(pos2(right - 11.0, y), vec2(22.0, 21.0)),
+            Rect::from_center_size(pos2(right - width * 0.5, y), vec2(width, 21.0)),
             key,
             MUTED,
         );
-        right -= 32.0;
+        right -= width + 10.0;
     }
     if recent && rect.width() >= 320.0 {
         ui.painter().text(
@@ -675,7 +741,7 @@ fn results(ctx: &Context, id: Id, state: &CommandPaletteState) -> Arc<Results> {
         let mut rows = search_palette(&query, usize::MAX);
         if state.category == PaletteCategory::All {
             // Best match determines group order. Preserve relevance within each group.
-            let mut groups = Vec::with_capacity(5);
+            let mut groups = Vec::with_capacity(PaletteCategory::TABS.len() - 1);
             for row in &rows {
                 if !groups.contains(&row.category()) {
                     groups.push(row.category());
@@ -953,7 +1019,8 @@ pub fn draw_command_palette(
     if state.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         state.open = false;
     }
-    let opacity = ctx.animate_bool_with_time(id.with("visible"), state.open, 0.10);
+    let progress = ctx.animate_bool_with_time(Id::new("palette_open_anim"), state.open, 0.14);
+    let opacity = egui::emath::easing::quadratic_out(progress);
     if !state.open {
         ctx.memory_mut(|m| m.surrender_focus(edit));
         state.focus_requested = false;
@@ -976,7 +1043,11 @@ pub fn draw_command_palette(
             color: Color32::from_black_alpha(155),
         });
     let scrim = Color32::from_rgba_unmultiplied(3, 6, 11, 145);
-    let area = Modal::default_area(id).fade_in(false);
+    let area = Modal::default_area(id)
+        // Give the scroll area its full height on the initial sizing pass.
+        .default_height(ctx.content_rect().height())
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 8.0 * (1.0 - opacity)))
+        .fade_in(false);
     if !state.open {
         // Fade the surface without maintaining a modal input grab.
         area.interactable(false).enabled(false).show(ctx, |ui| {
@@ -1009,7 +1080,7 @@ pub fn draw_command_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use PaletteQuickAction::*;
+    use PaletteAction::*;
     use PaletteSelection::*;
     use egui::{Event, Pos2, RawInput, Shape};
 
@@ -1052,11 +1123,76 @@ mod tests {
     }
 
     #[test]
+    fn export_telemetry_and_tactical_queries_rank_first() {
+        for (query, action) in [
+            ("apng", ExportNowcastLoopApng),
+            (
+                "tpi",
+                SelectTacticalLayer(Some(TacticalRasterLayer::TornadogenesisIndex)),
+            ),
+            ("zdr", ToggleDualPolBadges),
+            ("snapshot", ExportSnapshotPng),
+            ("Ctrl+P", ExportSnapshotPng),
+            ("flashda cycle", TriggerRapidDaCycle),
+            ("telemetry", ToggleDaHud),
+            ("D", ToggleDaHud),
+            ("clear tactical", SelectTacticalLayer(None)),
+        ] {
+            assert_eq!(top(query), Action(action), "{query}");
+        }
+    }
+
+    #[test]
+    fn tactical_filter_includes_every_layer_and_clear_only() {
+        use TacticalRasterLayer::*;
+        let layers = [
+            FlashDaDeltaDbz,
+            FlashDaDeltaUpdraft,
+            FlashDaSpreadDbz,
+            ProbRefl45,
+            ProbUh75,
+            VortTilting,
+            VortStretching,
+            TornadogenesisIndex,
+        ];
+        let state = CommandPaletteState {
+            category: PaletteCategory::Tactical,
+            ..Default::default()
+        };
+        let filtered = results(&Context::default(), Id::new("tactical"), &state);
+        assert_eq!(filtered.rows.len(), layers.len() + 1);
+        assert!(
+            filtered
+                .rows
+                .iter()
+                .all(|row| !PaletteCategory::Actions.includes(row))
+        );
+        assert!(
+            filtered
+                .rows
+                .iter()
+                .any(|row| row.selection == Action(SelectTacticalLayer(None)))
+        );
+        for layer in layers {
+            let expected = Action(SelectTacticalLayer(Some(layer)));
+            assert!(filtered.rows.iter().any(|row| row.selection == expected));
+            for query in [layer.code(), layer.label(), &format!("{layer:?}")] {
+                assert_eq!(top(query), expected, "{query}");
+            }
+        }
+        assert_eq!(
+            top("updraft helicity probability"),
+            Action(SelectTacticalLayer(Some(ProbUh75)))
+        );
+    }
+
+    #[test]
     fn catalog_includes_every_source_and_keeps_provider_ids() {
         let all = search_palette("", usize::MAX);
         assert_eq!(
             all.len(),
-            11 + all_radar_sites().len()
+            16 + 9
+                + all_radar_sites().len()
                 + MesoField::ALL.len()
                 + MesoPreset::ALL.len()
                 + RAOB_STATIONS.len()
@@ -1086,11 +1222,11 @@ mod tests {
 
     #[test]
     fn empty_query_starts_with_every_quick_action() {
-        let rows = search_palette("  ", 12);
+        let rows = search_palette("  ", 17);
         assert_eq!(rows[0].selection, Action(LaunchFlashDa));
-        assert!(rows[..11].iter().all(|row| row.category() == "ACTION"));
-        assert_eq!(rows[11].category(), "RADAR");
-        for row in &rows[..11] {
+        assert!(rows[..16].iter().all(|row| row.category() == "ACTION"));
+        assert_eq!(rows[16].category(), "RADAR");
+        for row in &rows[..16] {
             assert_eq!(
                 rows.iter().filter(|r| r.selection == row.selection).count(),
                 1
@@ -1189,9 +1325,13 @@ mod tests {
 
     impl Harness {
         fn frame(&mut self, events: Vec<Event>) -> Option<PaletteSelection> {
+            self.frame_after(0.2, events)
+        }
+
+        fn frame_after(&mut self, seconds: f64, events: Vec<Event>) -> Option<PaletteSelection> {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
-                time: Some(self.ctx.input(|i| i.time) + 0.2),
+                time: Some(self.ctx.input(|i| i.time) + seconds),
                 events,
                 ..Default::default()
             };
@@ -1248,7 +1388,9 @@ mod tests {
     fn tab_cycles_with_wraparound_and_keeps_search_focused() {
         let mut app = Harness::open();
         app.frame(vec![key(Key::ArrowUp)]);
-        for category in ["RADAR", "SOTA", "PRESET", "RAOB", "ACTION", "ACTION"] {
+        for category in [
+            "RADAR", "SOTA", "TACTICAL", "PRESET", "RAOB", "ACTION", "ACTION",
+        ] {
             assert_eq!(app.frame(vec![key(Key::Tab)]), None);
             assert_eq!(app.state.selected_idx, 0);
             assert!(app.ctx.text_edit_focused());
@@ -1378,6 +1520,28 @@ mod tests {
             app.frame(vec![key(Key::Enter)]),
             Some(SelectMesoField(MesoField::Ecape))
         );
+    }
+
+    #[test]
+    fn opening_glide_accepts_input_before_it_finishes() {
+        let mut app = Harness::default();
+        app.frame(vec![]);
+        app.state.open = true;
+        app.state.focus_requested = true;
+        app.frame_after(0.016, vec![]);
+        app.frame_after(0.016, vec![]);
+        let rect = app
+            .ctx
+            .memory(|m| m.area_rect(Id::new("command_palette")))
+            .unwrap();
+        let offset = rect.center().y - 350.0;
+        assert!(offset > 0.0 && offset <= 8.0, "{rect:?}");
+        assert_eq!(
+            app.frame_after(0.016, vec![Event::Text("apng".into()), key(Key::Enter)]),
+            Some(Action(ExportNowcastLoopApng))
+        );
+        assert!(!app.state.open);
+        assert!(!app.ctx.egui_wants_keyboard_input());
     }
 
     #[test]

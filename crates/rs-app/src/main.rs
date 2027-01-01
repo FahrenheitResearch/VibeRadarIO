@@ -35,11 +35,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use rs_arwen::TacticalRasterLayer;
+use rs_arwen::{RapidCycleConfig, TacticalRasterLayer};
 
 use crate::arwen_modal::ArwenStudioAction;
 use crate::chrome::ChromeContext;
-use crate::command_palette::{CommandPaletteState, PaletteQuickAction, PaletteSelection};
+use crate::command_palette::{CommandPaletteState, PaletteAction, PaletteSelection};
 use crate::engine::RadarEngine;
 use crate::onboarding::HintShortcutAction;
 use crate::sharppyrs_ui::SharpUiAction;
@@ -47,6 +47,8 @@ use crate::state::{PaneLayout, UiAction, UiCommand, UiState, ViewMode};
 use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
 
 const RENDER_HISTORY_LEN: usize = 60;
+// The session key used by arwen_modal::rapid_cycle_config.
+const RAPID_SETTINGS: &str = "arwen_rapid_cycle";
 
 fn publish_overlay<T: Clone + Send + Sync + 'static>(
     ctx: &egui::Context,
@@ -143,7 +145,7 @@ impl RecastScopeApp {
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("render_latency_history_ms"), history));
     }
 
-    fn da_snapshot(&self) -> da_hud::DaHudSnapshot {
+    fn da_snapshot(&self, rapid_cfg: RapidCycleConfig) -> da_hud::DaHudSnapshot {
         let metrics = &self.state.rapid_cycle_metrics;
         da_hud::DaHudSnapshot {
             telemetry: self.engine.arwen_status.da.clone(),
@@ -151,6 +153,10 @@ impl RecastScopeApp {
             an_dbz_history: metrics.an_dbz_rms_history.clone(),
             surface_stations_blended: metrics.surface_stations_blended,
             effective_loc_km: metrics.effective_loc_km,
+            next_cycle_secs: self.engine.rapid_cycle_next_secs(),
+            auto_cycle_enabled: rapid_cfg.enabled,
+            adaptive_loc_enabled: rapid_cfg.adaptive_core_localization,
+            barnes_blend_enabled: rapid_cfg.blend_surface_barnes,
             // The card uses display labels for these two layer buttons.
             active_layer_code: self.state.active_tactical_layer.map(|layer| match layer {
                 TacticalRasterLayer::FlashDaDeltaDbz => "dBZ INC".into(),
@@ -160,7 +166,17 @@ impl RecastScopeApp {
         }
     }
 
-    fn dispatch_da_action(&mut self, action: da_hud::DaHudAction) {
+    fn dispatch_da_action(&mut self, ctx: &egui::Context, action: da_hud::DaHudAction) {
+        if action.toggle_auto_cycle {
+            let da = &mut self.state.arwen_config.flash_da;
+            let mut rapid_cfg = arwen_modal::rapid_cycle_config(ctx, da);
+            // The studio gates its session setting on FlashDA. Update both so
+            // the next frame keeps the mode requested on the card.
+            rapid_cfg.enabled = !rapid_cfg.enabled;
+            da.enabled = rapid_cfg.enabled;
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(RAPID_SETTINGS), rapid_cfg));
+            self.engine.set_rapid_cycle_config(rapid_cfg);
+        }
         let layer = if action.toggle_delta_dbz_overlay {
             Some(TacticalRasterLayer::FlashDaDeltaDbz)
         } else if action.toggle_prob_overlay {
@@ -411,7 +427,7 @@ impl RecastScopeApp {
     }
 
     fn dispatch_palette(&mut self, selection: PaletteSelection) {
-        use PaletteQuickAction::*;
+        use PaletteAction::*;
         match selection {
             PaletteSelection::SelectSite(site) => self.commands.push(UiCommand::SelectSite(site)),
             PaletteSelection::SelectMesoField(field) => {
@@ -455,6 +471,14 @@ impl RecastScopeApp {
                 ToggleCursorProbe => {
                     self.state.cursor_probe_enabled = !self.state.cursor_probe_enabled
                 }
+                ExportSnapshotPng => self.commands.push(UiCommand::ExportSnapshotPng),
+                ExportNowcastLoopApng => self.commands.push(UiCommand::ExportNowcastLoopApng),
+                ToggleDaHud => self.state.da_hud_open = !self.state.da_hud_open,
+                TriggerRapidDaCycle => self.commands.push(UiCommand::TriggerRapidDaCycle),
+                ToggleDualPolBadges => {
+                    self.state.show_dualpol_badges = !self.state.show_dualpol_badges
+                }
+                SelectTacticalLayer(layer) => self.state.active_tactical_layer = layer,
             },
         }
     }
@@ -511,6 +535,9 @@ impl eframe::App for RecastScopeApp {
         self.commands.clear();
 
         crash_guard::set_ui_breadcrumb("poll_events");
+        // Incoming scans can trigger a cycle even when the card is closed.
+        let rapid_cfg = arwen_modal::rapid_cycle_config(&ctx, &self.state.arwen_config.flash_da);
+        self.engine.set_rapid_cycle_config(rapid_cfg);
         self.engine.poll_events(&mut self.state);
         for notice in crash_guard::drain_runtime_notices() {
             self.toasts.push_warn(notice);
@@ -844,7 +871,7 @@ impl eframe::App for RecastScopeApp {
 
         if self.state.da_hud_open {
             let action = crash_guard::guard_ui_pass("da_hud", || {
-                let snapshot = self.da_snapshot();
+                let snapshot = self.da_snapshot(rapid_cfg);
                 let anchor = slots.right_inspector.map_or_else(
                     || slots.top_right_dock.right_bottom() + egui::vec2(0.0, 10.0),
                     |inspector| inspector.left_top() - egui::vec2(10.0, 0.0),
@@ -852,8 +879,8 @@ impl eframe::App for RecastScopeApp {
                 da_hud::draw_da_telemetry_card(&ctx, &mut self.state.da_hud_open, &snapshot, anchor)
             });
             if let Some(action) = action {
-                self.dispatch_da_action(action);
-                if action.toggle_delta_dbz_overlay || action.toggle_prob_overlay || action.close {
+                if action != da_hud::DaHudAction::default() {
+                    self.dispatch_da_action(&ctx, action);
                     ctx.request_repaint();
                 }
             } else {
@@ -988,7 +1015,10 @@ impl eframe::App for RecastScopeApp {
         match crash_guard::guard_ui_pass("command_palette", || {
             command_palette::draw_command_palette(&ctx, &mut self.state.command_palette)
         }) {
-            Some(Some(selection)) => self.dispatch_palette(selection),
+            Some(Some(selection)) => {
+                self.dispatch_palette(selection);
+                ctx.request_repaint();
+            }
             Some(None) => {}
             None => self.state.command_palette = CommandPaletteState::default(),
         }
@@ -1223,11 +1253,15 @@ mod tests {
         metrics.an_dbz_rms_history.push(4.0);
         metrics.surface_stations_blended = 7;
         metrics.effective_loc_km = 18.0;
-        app.dispatch_da_action(da_hud::DaHudAction {
-            toggle_delta_dbz_overlay: true,
-            ..Default::default()
-        });
-        let snapshot = app.da_snapshot();
+        let rapid_cfg = arwen_modal::rapid_cycle_config(&ctx, &app.state.arwen_config.flash_da);
+        app.dispatch_da_action(
+            &ctx,
+            da_hud::DaHudAction {
+                toggle_delta_dbz_overlay: true,
+                ..Default::default()
+            },
+        );
+        let snapshot = app.da_snapshot(rapid_cfg);
         assert_eq!(snapshot.telemetry.cycle_index, 1);
         assert_eq!(snapshot.bg_dbz_history, [12.0]);
         assert_eq!(snapshot.an_dbz_history, [4.0]);
@@ -1238,66 +1272,138 @@ mod tests {
             toggle_prob_overlay: true,
             ..Default::default()
         };
-        app.dispatch_da_action(probability);
+        app.dispatch_da_action(&ctx, probability);
         assert_eq!(
-            app.da_snapshot().active_layer_code.as_deref(),
+            app.da_snapshot(rapid_cfg).active_layer_code.as_deref(),
             Some("P(45)")
         );
-        app.dispatch_da_action(probability);
+        app.dispatch_da_action(&ctx, probability);
         assert_eq!(app.state.active_tactical_layer, None);
-        app.dispatch_da_action(da_hud::DaHudAction {
-            trigger_cycle_now: true,
-            close: true,
-            ..Default::default()
-        });
+        app.dispatch_da_action(
+            &ctx,
+            da_hud::DaHudAction {
+                trigger_cycle_now: true,
+                close: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(app.commands, [UiCommand::TriggerRapidDaCycle]);
         assert!(!app.state.da_hud_open);
+    }
+
+    #[test]
+    fn rapid_cycle_settings_sync_with_the_card_open_or_closed() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let preferences = RapidCycleConfig {
+            enabled: false,
+            adaptive_core_localization: false,
+            blend_surface_barnes: true,
+            min_cycle_interval_secs: 600,
+            ..Default::default()
+        };
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(RAPID_SETTINGS), preferences));
+        app.state.arwen_config.flash_da.enabled = true;
+        tick(&ctx, &mut app, vec![]);
+        assert!(!app.state.da_hud_open);
+        assert_eq!(app.engine.rapid_cycle_next_secs(), None);
+
+        app.state.da_hud_open = true;
+        let toggle = da_hud::DaHudAction {
+            toggle_auto_cycle: true,
+            ..Default::default()
+        };
+        for enabled in [true, false, true] {
+            app.dispatch_da_action(&ctx, toggle);
+            assert_eq!(app.engine.rapid_cycle_next_secs(), enabled.then_some(0));
+            tick(&ctx, &mut app, vec![]);
+            let da = &app.state.arwen_config.flash_da;
+            assert_eq!(da.enabled, enabled);
+            let cfg = arwen_modal::rapid_cycle_config(&ctx, da);
+            assert_eq!(
+                cfg,
+                RapidCycleConfig {
+                    enabled,
+                    ..preferences
+                }
+            );
+            let snapshot = app.da_snapshot(cfg);
+            assert_eq!(snapshot.next_cycle_secs, enabled.then_some(0));
+            assert_eq!(snapshot.auto_cycle_enabled, enabled);
+            assert!(!snapshot.adaptive_loc_enabled);
+            assert!(snapshot.barnes_blend_enabled);
+        }
     }
 
     fn render_at(
         ctx: &egui::Context,
         app: &mut RecastScopeApp,
-        screen: Rect,
-        events: Vec<Event>,
+        input: egui::RawInput,
     ) -> egui::FullOutput {
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        };
         let mut frame = eframe::Frame::_new_kittest();
         ctx.run_ui(input, |ui| app.ui(ui, &mut frame))
     }
 
     fn tick(ctx: &egui::Context, app: &mut RecastScopeApp, events: Vec<Event>) {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0));
-        let _ = render_at(ctx, app, screen, events);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = render_at(ctx, app, input);
     }
 
     #[test]
     fn full_app_passes_visual_qa_and_zero_hud_overlaps() {
-        for size in [
-            vec2(1280.0, 720.0),
-            vec2(1920.0, 1080.0),
-            vec2(2560.0, 1440.0),
+        let uhd = vec2(3840.0, 2160.0);
+        for (size, scale) in [
+            (vec2(1280.0, 720.0), 1.0),
+            (vec2(1920.0, 1080.0), 1.0),
+            (vec2(2560.0, 1440.0), 1.0),
+            // Exercise both a 4K logical canvas and a scaled 4K display.
+            (uhd, 1.5),
+            (uhd, 2.0),
+            (uhd / 1.5, 1.5),
+            (uhd / 2.0, 2.0),
         ] {
             let ctx = egui::Context::default();
             let mut app = test_app(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                // Let the HUD entrance animations settle between passes.
+                predicted_dt: 0.25,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
             // Hold geographic bounds constant as the 16:9 viewport grows.
             // Otherwise different map labels enter at the screen edges.
             app.state.camera.zoom += (f64::from(size.x) / 1280.0).log2();
-            for da_open in [false, true] {
-                if da_open {
-                    engine::seed_test_scan(&mut app.engine);
-                    app.state.da_hud_open = true;
+            for (da_open, stress) in [(false, false), (true, false), (true, true)] {
+                // At 720p the inspector scrolls through partially visible rows.
+                if stress && size.y < 1080.0 {
+                    continue;
                 }
+                if da_open && !app.state.da_hud_open {
+                    engine::seed_test_scan(&mut app.engine);
+                }
+                app.state.da_hud_open = da_open;
+                app.state.meso_bar_open = stress;
+                app.state.show_right_drawer = stress;
+                let layer = stress.then_some(TacticalRasterLayer::FlashDaDeltaDbz);
+                app.state.active_tactical_layer = layer;
                 // Floating areas measure themselves invisibly on their first pass.
-                let _ = render_at(&ctx, &mut app, screen, vec![]);
-                let output = render_at(&ctx, &mut app, screen, vec![]);
+                let _ = render_at(&ctx, &mut app, input.clone());
+                let output = render_at(&ctx, &mut app, input.clone());
                 let report = visual_qa::audit_egui_output(&output, screen);
-                let case = format!("{size:?}, DA open = {da_open}");
+                let case = format!("{size:?} at {scale}x, DA open = {da_open}, stress = {stress}");
+                assert_eq!(output.pixels_per_point, scale, "{case}");
                 assert_eq!(app.state.da_hud_open, da_open, "{case}");
+                assert_eq!(app.state.active_tactical_layer, layer, "{case}");
                 assert!(!app.state.onboarding.hint_dismissed, "{case}");
                 assert!(report.text_shapes_checked > 0, "{case}");
                 assert_eq!(report.non_finite_geometry_count, 0, "{case}");
@@ -1314,6 +1420,33 @@ mod tests {
                     .expect("app should publish HUD slots before drawing the viewport");
                 let overlaps = layout_engine::assert_zero_hud_overlaps(&slots);
                 assert!(overlaps.is_ok(), "{case}: {overlaps:?}");
+                assert_eq!(slots.right_inspector.is_some(), stress, "{case}");
+                assert_eq!(slots.meso_dock.is_some(), stress, "{case}");
+                // The floating DA card is positioned outside the slot solver.
+                if da_open {
+                    let area = |name: &str| {
+                        let rect = ctx
+                            .memory(|m| m.area_rect(egui::Id::new(name)))
+                            .unwrap_or_else(|| panic!("{case}: missing {name}"));
+                        assert!(
+                            rect.is_positive() && screen.contains_rect(rect),
+                            "{case}: {name} {rect:?}"
+                        );
+                        rect
+                    };
+                    let card = area("flash_da_telemetry_card");
+                    for slot in [
+                        stress.then(|| area("meso_analysis_dock")),
+                        stress.then(|| area("hud_inspector")),
+                        Some(slots.top_right_dock),
+                        Some(slots.bottom_timeline),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        assert!(!card.intersects(slot), "{case}: {card:?} overlaps {slot:?}");
+                    }
+                }
             }
         }
     }
@@ -1456,7 +1589,7 @@ mod tests {
         let mut app = test_app(&ctx);
         app.dispatch_palette(PaletteSelection::SelectSite("KTLX".into()));
         app.dispatch_palette(PaletteSelection::FetchRaobStation("OUN".into()));
-        app.dispatch_palette(PaletteSelection::Action(PaletteQuickAction::OpenSharpPyRs));
+        app.dispatch_palette(PaletteSelection::Action(PaletteAction::OpenSharpPyRs));
         assert_eq!(
             app.commands,
             [
@@ -1472,6 +1605,41 @@ mod tests {
             rs_core::MesoPreset::RadarOnly,
         ));
         assert!(!app.state.meso.enabled);
+    }
+
+    #[test]
+    fn palette_routes_exports_and_rapid_cycle_and_controls_overlays() {
+        use PaletteAction::*;
+        let mut app = test_app(&egui::Context::default());
+        let badges = app.state.show_dualpol_badges;
+        let layer = Some(TacticalRasterLayer::FlashDaDeltaDbz);
+        for action in [
+            ExportSnapshotPng,
+            ExportNowcastLoopApng,
+            TriggerRapidDaCycle,
+            ToggleDaHud,
+            ToggleDualPolBadges,
+            SelectTacticalLayer(layer),
+        ] {
+            app.dispatch_palette(PaletteSelection::Action(action));
+        }
+        assert!(app.state.da_hud_open);
+        assert_ne!(app.state.show_dualpol_badges, badges);
+        assert_eq!(app.state.active_tactical_layer, layer);
+        for action in [ToggleDaHud, ToggleDualPolBadges, SelectTacticalLayer(None)] {
+            app.dispatch_palette(PaletteSelection::Action(action));
+        }
+        assert!(!app.state.da_hud_open);
+        assert_eq!(app.state.show_dualpol_badges, badges);
+        assert_eq!(app.state.active_tactical_layer, None);
+        assert_eq!(
+            app.commands,
+            [
+                UiCommand::ExportSnapshotPng,
+                UiCommand::ExportNowcastLoopApng,
+                UiCommand::TriggerRapidDaCycle,
+            ]
+        );
     }
 
     #[test]

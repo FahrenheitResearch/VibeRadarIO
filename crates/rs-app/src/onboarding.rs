@@ -2,14 +2,15 @@
 
 use std::sync::Arc;
 
+use egui::emath::GuiRounding;
 use egui::{
     Area, Button, Color32, Context, CursorIcon, FontId, Galley, Id, Label, Margin, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, epaint::RectShape, pos2, vec2,
 };
 
 use crate::theme::{
-    ACCENT_PRIMARY as SKY, BG_CANVAS, GLASS_SPECULAR, RADIUS_CARD, RADIUS_CHIP, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT_PRIMARY as SKY, BG_CANVAS, GLASS_PILL, GLASS_RIM, GLASS_SPECULAR, RADIUS_CARD,
+    RADIUS_CHIP, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui_kit::{glass_frame, paint_glass_panel};
 
@@ -190,9 +191,11 @@ pub enum EmptyStateAction {
 }
 
 fn card_actions(ui: &mut Ui, primary: &str, secondary: Option<&str>) -> Option<EmptyStateAction> {
+    let px = ui.painter().pixels_per_point().recip();
+    ui.spacing_mut().button_padding = vec2(11.0, 6.0);
     let button = |label: &str, ink| {
-        Button::new(RichText::new(label).size(12.5).color(ink))
-            .min_size(vec2(0.0, 28.0))
+        Button::new(RichText::new(label).size(13.0).color(ink))
+            .min_size(vec2(0.0, 32.0))
             .corner_radius(RADIUS_CHIP)
             .wrap()
     };
@@ -202,15 +205,19 @@ fn card_actions(ui: &mut Ui, primary: &str, secondary: Option<&str>) -> Option<E
         .add(button(primary, BG_CANVAS).fill(SKY).stroke(Stroke::NONE))
         .on_hover_cursor(CursorIcon::PointingHand);
     let hot = primary.hovered() || primary.has_focus();
-    let color = SKY.gamma_multiply(if hot { 0.6 } else { 0.3 });
+    let color = SKY.gamma_multiply(if hot { 0.48 } else { 0.22 });
     ui.painter().set(
         glow,
-        RectShape::filled(primary.rect.expand(1.0), RADIUS_CHIP + 1.0, color).with_blur_width(10.0),
+        RectShape::filled(primary.rect.expand(px), RADIUS_CHIP + px, color).with_blur_width(8.0),
     );
     let secondary_clicked = secondary.is_some_and(|label| {
-        ui.add(button(label, TEXT_SECONDARY))
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
+        ui.add(
+            button(label, TEXT_SECONDARY)
+                .fill(GLASS_PILL)
+                .stroke(Stroke::new(px, GLASS_SPECULAR)),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
     });
     if primary.clicked() {
         Some(EmptyStateAction::Primary)
@@ -229,23 +236,34 @@ pub fn draw_empty_state_card(
     primary_cta: &str,
     secondary_cta: Option<&str>,
 ) -> Option<EmptyStateAction> {
-    glass_frame(RADIUS_CARD, false)
-        .inner_margin(Margin::symmetric(16, 14))
+    let ppp = ui.painter().pixels_per_point();
+    let px = ppp.recip();
+    let card = glass_frame(RADIUS_CARD, true)
+        .stroke(Stroke::new(px, GLASS_RIM))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width().min(380.0));
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                 ui.add(
                     Label::new(RichText::new(title).size(17.0).strong().color(TEXT_PRIMARY)).wrap(),
                 );
                 ui.add(Label::new(RichText::new(subtitle).size(13.0).color(TEXT_SECONDARY)).wrap());
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| card_actions(ui, primary_cta, secondary_cta))
                     .inner
             })
             .inner
-        })
-        .inner
+        });
+    let rect = card.response.rect.round_to_pixels(ppp);
+    if rect.width() > 2.0 * RADIUS_CARD {
+        ui.painter().hline(
+            rect.left() + RADIUS_CARD..=rect.right() - RADIUS_CARD,
+            rect.top() + 0.5 * px,
+            Stroke::new(px, GLASS_SPECULAR),
+        );
+    }
+    card.inner
 }
 
 #[cfg(test)]
@@ -410,6 +428,39 @@ mod tests {
         }
         assert_eq!(text(&frame(&ctx, 96.0, vec![], &mut draw).0).count(), 0);
         assert_eq!(text(&frame(&ctx, 960.0, vec![], &mut draw).0).count(), 11);
+    }
+
+    #[test]
+    fn card_highlight_stays_one_physical_pixel_across_display_scales() {
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = Context::default();
+            crate::theme::apply_radarscope_theme(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let (out, _) = frame(&ctx, 414.0, vec![], |ui| {
+                ui.add_space(3.25);
+                draw_empty_state_card(
+                    ui,
+                    "Compare",
+                    "Select a run.",
+                    "Launch FlashDA Nowcast",
+                    Some("Open ArWen Studio"),
+                )
+            });
+            let (points, stroke) = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::LineSegment { points, stroke } if stroke.color == GLASS_SPECULAR => {
+                        Some((points, stroke))
+                    }
+                    _ => None,
+                })
+                .expect("top reflection");
+            assert_eq!(points[0].y, points[1].y);
+            assert!((stroke.width * ppp - 1.0).abs() < 0.001);
+            assert!(((points[0].y * ppp).fract() - 0.5).abs() < 0.001);
+            assert!(text(&out).all(|(_, rect)| rect.left() >= 0.0 && rect.right() <= 414.0));
+        }
     }
 
     #[test]

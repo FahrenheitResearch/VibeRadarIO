@@ -1,6 +1,6 @@
 //! Floating mesoanalysis presets, overlay controls and domain maxima.
 
-use egui::{Align, Color32, FontId, Layout, Ui, emath::GuiRounding, pos2, vec2};
+use egui::{Align, Color32, FontId, Id, Layout, Ui, emath::GuiRounding, pos2, vec2};
 use rs_core::{MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset};
 
 use crate::theme::{
@@ -12,6 +12,9 @@ use crate::ui_kit;
 #[derive(Debug, Default)]
 pub struct MesoPanelAction {
     pub changed: bool,
+    /// Absolute SCIT request for callers that handle actions after drawing.
+    /// Independent of the meso overlay power and boundary switches.
+    pub show_storm_cones: Option<bool>,
     pub open_arwen_studio: bool,
     pub clear_sounding: bool,
     /// Enqueue `UiAction::RefreshBarnesSurface` even when no model grid is loaded.
@@ -115,15 +118,64 @@ pub fn draw_meso_toolbar(
     has_sounding: bool,
     barnes_status: Option<&str>,
 ) -> MesoPanelAction {
+    // Retain the last request for the action-based caller. The bound entry
+    // point also reflects changes from shortcuts and the tactical drawer.
+    let id = Id::new("meso_storm_cones");
+    let mut tracking = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+    let action = draw_meso_toolbar_with_tracking(
+        ui,
+        settings,
+        grid,
+        has_sounding,
+        barnes_status,
+        &mut tracking,
+    );
+    if let Some(requested) = action.show_storm_cones {
+        ui.data_mut(|d| d.insert_temp(id, requested));
+    }
+    action
+}
+
+fn dock_entrance(ctx: &egui::Context) -> f32 {
+    let layer = egui::LayerId::new(egui::Order::Foreground, Id::new(DOCK_ID));
+    let slide = Id::new("meso_dock_slide");
+    // The caller skips the entire toolbar while closed. Reset on the first
+    // visible pass, including when reopening a previously measured Area.
+    if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+        ctx.animate_bool_with_time(slide, false, 0.0);
+        ctx.request_repaint();
+    }
+    if ctx.global_style().animation_time == 0.0 {
+        return 1.0;
+    }
+    egui::emath::easing::quadratic_out(ctx.animate_bool_with_time(slide, true, 0.15))
+}
+
+/// Bind SCIT directly to the same switch as the tactical storm cones.
+pub fn draw_meso_toolbar_with_tracking(
+    ui: &mut Ui,
+    settings: &mut MesoOverlaySettings,
+    grid: Option<&MesoGrid2D>,
+    has_sounding: bool,
+    barnes_status: Option<&str>,
+    show_storm_cones: &mut bool,
+) -> MesoPanelAction {
     let mut action = MesoPanelAction::default();
     let before = *settings;
+    let tracking_before = *show_storm_cones;
     let width = (ui.ctx().content_rect().right() - DOCK_POS.x - 6.0).clamp(160.0, DOCK_WIDTH);
+    let entrance = dock_entrance(ui.ctx());
+    let scale = ui.painter().pixels_per_point();
+    let pos = (DOCK_POS - vec2(16.0 * (1.0 - entrance), 0.0)).round_to_pixels(scale);
 
-    egui::Area::new(egui::Id::new(DOCK_ID))
+    // Move the Area itself so the hit targets travel with their labels.
+    egui::Area::new(Id::new(DOCK_ID))
         .order(egui::Order::Foreground)
-        .fixed_pos(DOCK_POS)
+        .fixed_pos(pos)
+        .fade_in(false)
         .default_width(width)
         .show(ui.ctx(), |ui| {
+            ui.multiply_opacity(entrance);
             let frame =
                 ui_kit::glass_frame(12.0, true).inner_margin(egui::Margin::symmetric(10, 7));
             let card = frame.show(ui, |ui| {
@@ -140,16 +192,24 @@ pub fn draw_meso_toolbar(
                 field_row(ui, settings);
                 section_divider(ui);
                 action_row(ui, settings, has_sounding, &mut action);
-                footer(ui, grid, barnes_status, &mut action);
+                footer(
+                    ui,
+                    settings,
+                    show_storm_cones,
+                    grid,
+                    barnes_status,
+                    &mut action,
+                );
             });
             let rect = card.response.rect;
             ui.painter().hline(
                 rect.left() + 12.0..=rect.right() - 12.0,
-                rect.top() + 0.5,
-                egui::Stroke::new(1.0, GLASS_SPECULAR),
+                rect.top().round_to_pixels(scale) + 0.5 / scale,
+                egui::Stroke::new(scale.recip(), GLASS_SPECULAR),
             );
         });
     action.changed = *settings != before;
+    action.show_storm_cones = (*show_storm_cones != tracking_before).then_some(*show_storm_cones);
     action
 }
 
@@ -345,6 +405,8 @@ fn action_row(
 
 fn footer(
     ui: &mut Ui,
+    settings: &mut MesoOverlaySettings,
+    show_storm_cones: &mut bool,
     grid: Option<&MesoGrid2D>,
     barnes_status: Option<&str>,
     action: &mut MesoPanelAction,
@@ -354,9 +416,9 @@ fn footer(
             .on_hover_text(status);
     }
     if let Some(grid) = grid {
-        ui.spacing_mut().interact_size.y = 17.0;
-        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-        ui.horizontal_wrapped(|ui| draw_maxima(ui, grid));
+        ui.spacing_mut().interact_size.y = 18.0;
+        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        ui.horizontal_wrapped(|ui| draw_maxima(ui, settings, show_storm_cones, grid));
     } else {
         action.open_arwen_studio = ui_kit::pill_button(ui, LAUNCH, false, ACCENT_AMBER).clicked();
     }
@@ -482,104 +544,226 @@ fn opacity_slider(ui: &mut Ui, opacity: &mut f32, width: f32) {
 }
 
 // Display breaks in native field units, independent of warning criteria.
-const BADGES: [(MesoField, &str, [f32; 3]); 5] = [
-    (MesoField::Ecape, "ECAPE", [500.0, 1500.0, 3000.0]),
-    (MesoField::Srh05, "SRH500", [50.0, 100.0, 200.0]),
-    (MesoField::StpEff, "STP-E", [0.5, 1.0, 3.0]),
-    (MesoField::Vppgf, "VPPGF", [2.0, 6.0, 10.0]),
-    (MesoField::Dewpoint2m, "Td", [50.0, 60.0, 70.0]),
+const PEAKS: [(MesoField, &str, [f32; 3], &str); 4] = [
+    (
+        MesoField::StpEff,
+        "STP-Eff",
+        [0.5, 1.0, 3.0],
+        "The dimensionless Significant Tornado Parameter combines mixed-layer CAPE, inhibition and cloud-base height with effective SRH and bulk shear. Elevated inflow or shear below 12.5 m/s gives zero.",
+    ),
+    (
+        MesoField::Ecape,
+        "ECAPE",
+        [500.0, 1500.0, 3000.0],
+        "Buoyant energy of a surface parcel after entrainment of environmental air. The calculation uses storm-relative inflow in the lowest kilometre.",
+    ),
+    (
+        MesoField::Srh05,
+        "0–500m SRH",
+        [50.0, 100.0, 200.0],
+        "The vertical integral of storm-relative wind dotted with horizontal vorticity from the surface to 500 m above ground, using Bunkers right-moving storm motion.",
+    ),
+    (
+        MesoField::Vppgf,
+        "VPPGF",
+        [2.0, 6.0, 10.0],
+        "Vertical acceleration from the dynamic perturbation pressure gradient, averaged over 0.5–3 km above ground. Positive values indicate upward acceleration.",
+    ),
 ];
 
-fn draw_maxima(ui: &mut Ui, grid: &MesoGrid2D) {
+fn peak_color(value: f32, [green, amber, red]: [f32; 3]) -> Color32 {
+    if !value.is_finite() {
+        TEXT_MUTED
+    } else if value >= red {
+        ACCENT_CRIMSON
+    } else if value >= amber {
+        ACCENT_AMBER
+    } else if value >= green {
+        ACCENT_EMERALD
+    } else {
+        ACCENT_CYAN
+    }
+}
+
+fn peak_reading(value: f32, decimals: usize) -> String {
+    if !value.is_finite() {
+        "—".into()
+    } else if value.abs() >= 100_000.0 {
+        format!("{value:.0e}")
+    } else {
+        format!("{value:.decimals$}")
+    }
+}
+
+fn paint_peak(
+    ui: &Ui,
+    response: &egui::Response,
+    caption: &str,
+    reading: &str,
+    value_color: Color32,
+    active: bool,
+    accent: Color32,
+) {
+    let painter = ui.painter();
+    let scale = painter.pixels_per_point();
+    let px = scale.recip();
+    let rect = response.rect.round_to_pixels(scale);
+    let focus = response.hovered() || response.has_focus();
+    let rim = if active {
+        accent
+    } else if focus {
+        accent.gamma_multiply(0.65)
+    } else {
+        GLASS_RIM
+    };
+    let face = GLASS_PILL.lerp_to_gamma(
+        accent,
+        if active {
+            0.14
+        } else if focus {
+            0.08
+        } else {
+            0.0
+        },
+    );
+    painter.rect(
+        rect,
+        5.0,
+        face,
+        egui::Stroke::new(px, rim),
+        egui::StrokeKind::Inside,
+    );
+    painter.hline(
+        rect.left() + 6.0..=rect.right() - 6.0,
+        rect.top() + px * 0.5,
+        egui::Stroke::new(px, GLASS_SPECULAR),
+    );
+
+    let label = egui::TextFormat::simple(FontId::proportional(11.0), TEXT_SECONDARY);
+    let value = egui::TextFormat::simple(FontId::monospace(11.0), value_color);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(caption, 0.0, label);
+    job.append(reading, 0.0, value);
+    let width = painter.layout_job(job.clone()).size().x;
+    job.sections[1].leading_space = (rect.width() - width - 14.0).max(0.0);
+    let galley = painter.layout_job(job);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            active,
+            galley.text(),
+        )
+    });
+    let pos = (rect.center() - galley.size() * 0.5).round_to_pixels(scale);
+    painter.galley(pos, galley, TEXT_PRIMARY);
+}
+
+fn draw_maxima(
+    ui: &mut Ui,
+    settings: &mut MesoOverlaySettings,
+    tracking: &mut bool,
+    grid: &MesoGrid2D,
+) {
     // A snapshot can contain millions of cells. Scan once per grid, outside the UI data lock.
     let surface_only = is_barnes(grid);
     let cache_id = ui.id().with(("domain_maxima", surface_only));
-    let cached = ui.data(|data| data.get_temp::<(u64, [f32; BADGES.len()])>(cache_id));
-    let maxima = match cached {
-        Some((id, values)) if id == grid.id => values,
+    let cached = ui.data(|data| data.get_temp::<(u64, [f32; PEAKS.len()], f32)>(cache_id));
+    let (_, maxima, dewpoint) = match cached {
+        Some(cached) if cached.0 == grid.id => cached,
         _ => {
-            let values = BADGES.map(|(field, ..)| {
-                // A surface-only Barnes grid zero-fills unavailable model fields.
-                if surface_only && field != MesoField::Dewpoint2m {
-                    f32::NAN
-                } else {
-                    grid.max_value(field)
-                }
-            });
-            ui.data_mut(|data| data.insert_temp(cache_id, (grid.id, values)));
-            values
+            // A surface-only Barnes grid zero-fills unavailable model fields.
+            let values = if surface_only {
+                [f32::NAN; PEAKS.len()]
+            } else {
+                PEAKS.map(|(field, ..)| grid.max_value(field))
+            };
+            let snapshot = (grid.id, values, grid.max_value(MesoField::Dewpoint2m));
+            ui.data_mut(|data| data.insert_temp(cache_id, snapshot));
+            snapshot
         }
     };
-    // The timestamp and five readings form two rows of three on desktop.
+
+    // Three columns on desktop. Wrap whole buttons, never individual glyphs.
     let gap = ui.spacing().item_spacing.x;
-    let columns = ((ui.available_width() + gap) / (110.0 + gap))
+    let columns = ((ui.available_width() + gap) / (130.0 + gap))
         .floor()
         .clamp(1.0, 3.0);
     let width = ((ui.available_width() + gap) / columns).floor() - gap;
     let size = vec2(width, ui.spacing().interact_size.y);
-    let time = grid.timestamp_utc.format("%H:%MZ").to_string();
-    ui.add_sized(
-        size,
-        egui::Label::new(mono_readout(time, ACCENT_CYAN).size(11.0)),
-    )
-    .on_hover_text(format!(
-        "{} | {} UTC",
+    let (stamp, time) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let scale = ui.painter().pixels_per_point();
+    let center = stamp.center().round_to_pixels(scale);
+    ui.painter().text(
+        pos2(stamp.left() + 4.0, center.y),
+        egui::Align2::LEFT_CENTER,
+        grid.timestamp_utc.format("%H:%MZ"),
+        FontId::monospace(11.0),
+        ACCENT_CYAN,
+    );
+    ui.painter().text(
+        pos2(stamp.right() - 4.0, center.y),
+        egui::Align2::RIGHT_CENTER,
+        format!("Max Td {}", peak_reading(dewpoint, 0)),
+        FontId::monospace(11.0),
+        peak_color(dewpoint, [50.0, 60.0, 70.0]),
+    );
+    time.on_hover_text(format!(
+        "{} | {} UTC\nMaximum 2 m dewpoint (°F)",
         grid.source_label,
         grid.timestamp_utc.format("%Y-%m-%d %H:%M")
     ));
-    for ((field, label, [green, amber, red]), value) in BADGES.into_iter().zip(maxima) {
-        let value_color = if !value.is_finite() {
-            TEXT_MUTED
-        } else if value >= red {
-            ACCENT_CRIMSON
-        } else if value >= amber {
-            ACCENT_AMBER
-        } else if value >= green {
-            ACCENT_EMERALD
-        } else {
-            ACCENT_CYAN
-        };
-        let reading = if !value.is_finite() {
-            "—".to_owned()
-        } else if matches!(field, MesoField::StpEff | MesoField::Vppgf) {
-            format!("{value:.1}")
-        } else {
-            format!("{value:.0}")
-        };
-        let format = |color| egui::TextFormat::simple(FontId::monospace(11.0), color);
-        let caption = format!("Max {label} ");
-        let line = format!("{caption}{reading}");
-        let text_width = ui
-            .painter()
-            .layout_no_wrap(line, FontId::monospace(11.0), TEXT_PRIMARY)
-            .size()
-            .x;
-        let mut job = egui::text::LayoutJob::default();
-        job.append(&caption, 0.0, format(TEXT_SECONDARY));
-        job.append(
-            &reading,
-            (width - text_width - 12.0).max(0.0),
-            format(value_color),
+
+    // Resolve all clicks before painting so only the new fill is lit on this pass.
+    let buttons = PEAKS.map(|(field, ..)| {
+        let (_, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if response.clicked() {
+            settings.fill_field = Some(field);
+            settings.enabled = true;
+        }
+        response
+    });
+    for (((field, label, breaks, detail), value), response) in
+        PEAKS.into_iter().zip(maxima).zip(buttons)
+    {
+        let decimals = usize::from(matches!(field, MesoField::StpEff | MesoField::Vppgf));
+        paint_peak(
+            ui,
+            &response,
+            &format!("Max {label} "),
+            &peak_reading(value, decimals),
+            peak_color(value, breaks),
+            settings.enabled && settings.fill_field == Some(field),
+            ACCENT_CYAN,
         );
-        let galley = ui.painter().layout_job(job);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
+        response.on_hover_ui(|ui| {
+            ui.set_max_width((ui.ctx().content_rect().width() - 32.0).clamp(1.0, 300.0));
+            let title = format!("{} {}", field.label(), field.unit());
+            ui.label(
+                egui::RichText::new(title.trim_end())
+                    .strong()
+                    .color(ACCENT_CYAN),
+            );
+            ui.label(detail);
+            if !value.is_finite() {
+                ui.label("Unavailable in this grid.");
+            }
         });
-        ui.painter().rect(
-            rect,
-            5.0,
-            value_color.gamma_multiply(0.09),
-            egui::Stroke::new(
-                ui.painter().pixels_per_point().recip(),
-                value_color.gamma_multiply(0.32),
-            ),
-            egui::StrokeKind::Inside,
-        );
-        let pos = rect.center() - galley.size() * 0.5;
-        ui.painter().galley(pos, galley, value_color);
-        response.on_hover_text(format!("{} {}", field.label(), field.unit()).trim_end());
     }
+    let (_, scit) = ui.allocate_exact_size(size, egui::Sense::click());
+    if scit.clicked() {
+        *tracking = !*tracking;
+    }
+    paint_peak(
+        ui,
+        &scit,
+        "SCIT ",
+        if *tracking { "On" } else { "Off" },
+        if *tracking { ACCENT_AMBER } else { TEXT_MUTED },
+        *tracking,
+        ACCENT_AMBER,
+    );
+    scit.on_hover_text("Storm Cell Identification and Tracking\nTracks radar reflectivity cores of at least 45 dBZ and 8 km² across up to six volume scans. Toggle storm tracks and forecast cones.");
 }
 
 #[cfg(test)]
@@ -642,12 +826,16 @@ mod tests {
         has_sounding: bool,
         barnes_status: Option<String>,
         width: f32,
+        height: f32,
+        scale: f32,
+        tracking: Option<bool>,
     }
 
     impl Dock {
         fn new(width: f32) -> Self {
             let ctx = egui::Context::default();
             crate::theme::apply_radarscope_theme(&ctx);
+            ctx.global_style_mut(|style| style.animation_time = 0.0);
             let mut dock = Self {
                 ctx,
                 settings: MesoOverlaySettings::default(),
@@ -655,6 +843,9 @@ mod tests {
                 has_sounding: false,
                 barnes_status: None,
                 width,
+                height: 600.0,
+                scale: 1.0,
+                tracking: Some(true),
             };
             // A new egui Area measures its contents in an invisible first pass.
             dock.frame(vec![]);
@@ -668,21 +859,40 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) -> (FullOutput, MesoPanelAction) {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 600.0))),
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(self.width, self.height),
+                )),
                 events,
                 ..Default::default()
             };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(self.scale);
             let mut action = MesoPanelAction::default();
             let output = self.ctx.run_ui(input, |ui| {
                 let map = ui.available_rect_before_wrap();
-                action = draw_meso_toolbar(
-                    ui,
-                    &mut self.settings,
-                    self.grid.as_ref(),
-                    self.has_sounding,
-                    self.barnes_status.as_deref(),
-                );
+                action = if let Some(tracking) = &mut self.tracking {
+                    draw_meso_toolbar_with_tracking(
+                        ui,
+                        &mut self.settings,
+                        self.grid.as_ref(),
+                        self.has_sounding,
+                        self.barnes_status.as_deref(),
+                        tracking,
+                    )
+                } else {
+                    draw_meso_toolbar(
+                        ui,
+                        &mut self.settings,
+                        self.grid.as_ref(),
+                        self.has_sounding,
+                        self.barnes_status.as_deref(),
+                    )
+                };
                 assert_eq!(ui.available_rect_before_wrap(), map);
             });
             (output, action)
@@ -718,6 +928,172 @@ mod tests {
             }
         }
         panic!("missing {label}");
+    }
+
+    #[test]
+    fn peak_buttons_select_only_the_fill_and_scit_toggles_independently() {
+        let mut dock = Dock::new(1280.0);
+        dock.settings.plot_only = true;
+        dock.settings.sounding_click_mode = true;
+        let before = dock.settings;
+        for (label, field) in [
+            ("Max STP-Eff 3.3", MesoField::StpEff),
+            ("Max ECAPE 1750", MesoField::Ecape),
+            ("Max 0–500m SRH 230", MesoField::Srh05),
+            ("Max VPPGF 5.0", MesoField::Vppgf),
+        ] {
+            assert!(dock.click(label).changed);
+            assert_eq!(
+                dock.settings,
+                MesoOverlaySettings {
+                    enabled: true,
+                    fill_field: Some(field),
+                    ..before
+                }
+            );
+            assert!(!dock.click(label).changed);
+            assert_eq!(dock.tracking, Some(true));
+        }
+        let selected = dock.settings;
+        for (label, expected) in [("SCIT On", false), ("SCIT Off", true)] {
+            assert!(!dock.click(label).changed);
+            assert_eq!(dock.tracking, Some(expected));
+            assert_eq!(dock.settings, selected);
+        }
+    }
+
+    #[test]
+    fn scit_emits_one_request_per_click_without_changing_overlay_power() {
+        let mut dock = Dock::new(1280.0);
+        dock.tracking = None;
+        let before = dock.settings;
+        for (label, expected) in [("SCIT On", false), ("SCIT Off", true)] {
+            let action = dock.click(label);
+            assert_eq!(action.show_storm_cones, Some(expected));
+            assert!(!action.changed);
+            assert_eq!(dock.frame(vec![]).1.show_storm_cones, None);
+            assert_eq!(dock.settings, before);
+        }
+    }
+
+    #[test]
+    fn peak_tooltips_explain_the_physics_without_selecting() {
+        let mut dock = Dock::new(1280.0);
+        dock.ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let before = dock.settings;
+        for (label, detail) in [
+            ("Max STP-Eff 3.3", "12.5 m/s"),
+            ("Max ECAPE 1750", "entrainment"),
+            ("Max 0–500m SRH 230", "Bunkers"),
+            ("Max VPPGF 5.0", "0.5–3 km"),
+            ("SCIT On", "45 dBZ"),
+        ] {
+            let output = dock.frame(vec![]).0;
+            let pos = text(&output, label).visual_bounding_rect().center();
+            dock.frame(vec![Event::PointerMoved(pos)]);
+            // Allow the previous tooltip to close and the next Area to measure.
+            dock.frame(vec![]);
+            let output = dock.frame(vec![]).0;
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::Text(t) if t.galley.text().contains(detail))
+                }),
+                "missing {detail} for {label}"
+            );
+            assert_eq!(dock.settings, before);
+            assert_eq!(dock.tracking, Some(true));
+        }
+    }
+
+    #[test]
+    fn native_4k_hidpi_dock_has_single_line_text_and_pixel_aligned_peaks() {
+        let mut dock = Dock::new(1920.0);
+        dock.has_sounding = true;
+        dock.settings.enabled = true;
+        dock.settings.fill_field = Some(MesoField::Srh05);
+        #[cfg(windows)]
+        dock.ctx.fonts(|fonts| {
+            for (family, face) in [
+                (egui::FontFamily::Proportional, "SegUIVar.ttf"),
+                (egui::FontFamily::Monospace, "CascadiaMono.ttf"),
+            ] {
+                if std::path::Path::new(r"C:\Windows\Fonts")
+                    .join(face)
+                    .exists()
+                {
+                    assert_eq!(fonts.definitions().families[&family][0], face);
+                }
+            }
+        });
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            dock.scale = scale;
+            dock.width = 3840.0 / scale;
+            dock.height = 2160.0 / scale;
+            let output = dock.frame(vec![]).0;
+            assert_eq!(output.pixels_per_point, scale);
+            let mut seen = Vec::new();
+            for shape in &output.shapes {
+                let Shape::Text(t) = &shape.shape else {
+                    continue;
+                };
+                let bounds = t.visual_bounding_rect();
+                let label = t.galley.text();
+                assert!(
+                    shape.clip_rect.contains_rect(bounds) && dock.rect().contains_rect(bounds),
+                    "{scale}x clipped {label} {bounds:?} in {:?}",
+                    shape.clip_rect
+                );
+                assert!(
+                    t.galley.rows.len() == 1 && !t.galley.elided,
+                    "{scale}x wrapped {label}"
+                );
+                assert!(
+                    seen.iter().all(|b| !bounds.intersects(*b)),
+                    "{scale}x overlap {label}"
+                );
+                seen.push(bounds);
+            }
+            for (label, color) in [
+                ("Max STP-Eff 3.3", GLASS_RIM),
+                ("Max ECAPE 1750", GLASS_RIM),
+                ("Max 0–500m SRH 230", ACCENT_CYAN),
+                ("Max VPPGF 5.0", GLASS_RIM),
+                ("SCIT On", ACCENT_AMBER),
+            ] {
+                let ink = text(&output, label).visual_bounding_rect();
+                assert!(output.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Rect(r) if r.rect.shrink(1.0 / scale).contains_rect(ink)
+                        && r.rect == r.rect.round_to_pixels(scale)
+                        && r.stroke == egui::Stroke::new(1.0 / scale, color))
+                }), "{scale}x {label} {ink:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dock_reopens_with_clickable_peaks_during_the_slide() {
+        let mut dock = Dock::new(1280.0);
+        dock.ctx
+            .global_style_mut(|style| style.animation_time = 0.15);
+        for label in ["Max ECAPE 1750", "Max STP-Eff 3.3"] {
+            let _ = dock.ctx.run_ui(RawInput::default(), |_| {});
+            dock.frame(vec![]);
+            let start = dock.rect().left();
+            assert!(start < DOCK_POS.x);
+            let output = dock.frame(vec![]).0;
+            let alpha = text(&output, label).fallback_color.a();
+            assert!(alpha > 0 && alpha < 255);
+            assert!(dock.click(label).changed);
+            assert!(dock.rect().left() > start && dock.rect().left() < DOCK_POS.x);
+            for _ in 0..6 {
+                dock.frame(vec![]);
+            }
+            assert_eq!(dock.rect().min, DOCK_POS);
+            assert_eq!(text(&dock.frame(vec![]).0, label).fallback_color.a(), 255);
+        }
     }
 
     #[test]
@@ -819,7 +1195,7 @@ mod tests {
                     _ => Some(grid()),
                 };
                 for scale in [1.0, 1.25, 1.5, 2.0] {
-                    dock.ctx.set_pixels_per_point(scale);
+                    dock.scale = scale;
                     dock.frame(vec![]);
                     for width in (250..=520).step_by(5) {
                         dock.width = width as f32;
@@ -847,8 +1223,6 @@ mod tests {
     #[test]
     fn floating_card_keeps_rows_compact_and_the_entire_map_available() {
         let mut bar = Dock::new(1280.0);
-        // Inspect the final divider alpha without the Area's entrance fade.
-        bar.ctx.global_style_mut(|style| style.animation_time = 0.0);
         bar.has_sounding = true;
         let output = bar.frame(vec![]).0;
         let rect = bar.rect();
@@ -888,8 +1262,8 @@ mod tests {
             }
         }
         for row in [
-            ["00:00Z", "Max ECAPE 1750", "Max SRH500 230"],
-            ["Max STP-E 3.3", "Max VPPGF 5.0", "Max Td 42"],
+            ["00:00Z", "Max STP-Eff 3.3", "Max ECAPE 1750"],
+            ["Max 0–500m SRH 230", "Max VPPGF 5.0", "SCIT On"],
         ] {
             let y = text(&output, row[0]).pos.y;
             for label in row {
@@ -907,8 +1281,8 @@ mod tests {
         text(&output, "00:00Z");
         for (label, color) in [
             ("Max ECAPE 1750", ACCENT_AMBER),
-            ("Max SRH500 230", ACCENT_CRIMSON),
-            ("Max STP-E 3.3", ACCENT_CRIMSON),
+            ("Max 0–500m SRH 230", ACCENT_CRIMSON),
+            ("Max STP-Eff 3.3", ACCENT_CRIMSON),
             ("Max VPPGF 5.0", ACCENT_EMERALD),
             ("Max Td 42", ACCENT_CYAN),
         ] {
@@ -928,7 +1302,7 @@ mod tests {
         text(&wrapped, "Max Td 72");
         bar.grid.as_mut().unwrap().source_label = "Barnes ASOS/METAR".into();
         let output = bar.frame(vec![]).0;
-        for field in ["ECAPE", "SRH500", "STP-E", "VPPGF"] {
+        for field in ["ECAPE", "0–500m SRH", "STP-Eff", "VPPGF"] {
             text(&output, &format!("Max {field} —"));
         }
         text(&output, "Max Td 72");

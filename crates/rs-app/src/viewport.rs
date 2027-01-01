@@ -22,6 +22,7 @@ use crate::colorbar::draw_colorbar_strip;
 use crate::cursor_probe::{draw_cursor_probe, sample_cursor_probe};
 use crate::dualpol_hud::{Tds3DBadge, ZdrColBadge, draw_dualpol_map_badges};
 use crate::layout_engine::HudSlotRects;
+use crate::onboarding::EmptyStateAction;
 use crate::overlays::{
     draw_cities, draw_crosshair, draw_cursor_inspector, draw_detections, draw_mping_reports,
     draw_nws_warnings, draw_radar_sites, draw_range_rings, draw_rhi_baseline, draw_rotation_tracks,
@@ -45,6 +46,7 @@ const PANE_DIVIDER_PX: f32 = 2.0;
 const ZOOM_BUTTON: f32 = 32.0;
 const SCALE_WIDTH: f32 = 154.0;
 const SWIPE_GRIP_SIZE: Vec2 = vec2(124.0, 34.0);
+const SWIPE_DRAG_WIDTH: f32 = 28.0;
 const COMMAND_CLEARANCE: f32 = 62.0;
 const TIMELINE_CLEARANCE: f32 = 88.0;
 const HEADER_HEIGHT: f32 = 30.0;
@@ -450,7 +452,7 @@ pub fn draw_multi_pane_viewport(
         if swipe {
             let strip = Rect::from_center_size(
                 pos2(split_x, pane_rect.center().y),
-                vec2(28.0, pane_rect.height()),
+                vec2(SWIPE_DRAG_WIDTH, pane_rect.height()),
             );
             let grip = swipe_grip_rect(pane_rect, split_x);
             let handle = ui
@@ -991,15 +993,10 @@ pub fn draw_multi_pane_viewport(
         }
     }
 
+    let grip = swipe.then(|| swipe_grip_rect(total_rect, split_x));
     if let Some(layer) = state.active_tactical_layer
-        && let Some((pill, close)) = draw_tactical_layer_pill(
-            ui,
-            total_rect,
-            header_top,
-            hud_slots,
-            swipe.then(|| swipe_grip_rect(total_rect, split_x)),
-            layer,
-        )
+        && let Some((pill, close)) =
+            draw_tactical_layer_pill(ui, total_rect, header_top, hud_slots, grip, layer)
     {
         header_top = pill.bottom() + 8.0;
         if close {
@@ -1008,12 +1005,13 @@ pub fn draw_multi_pane_viewport(
         }
     }
 
-    let (rail, hud_bottom, scale_bar, zoom_pill) = if let Some(slots) = hud_slots {
+    let (rail, hud_bottom, scale_bar, zoom_pill, toasts) = if let Some(slots) = hud_slots {
         (
             Some(slots.product_rail),
             slots.bottom_timeline.top(),
             Some(slots.scale_bar_rect()),
             Some(slots.zoom_pill_rect()),
+            slots.toast_region(),
         )
     } else {
         // Without solver data, use last frame's chrome measurements.
@@ -1062,8 +1060,11 @@ pub fn draw_multi_pane_viewport(
             (nav.width() > zoom.width() + 8.0)
                 .then(|| Rect::from_min_max(nav.min, zoom.left_bottom() - vec2(8.0, 0.0)))
         });
-        (rail, hud_bottom, scale, zoom)
+        (rail, hud_bottom, scale, zoom, toasts)
     };
+    let empty_sim = state.comparing() && input.sim_count == 0 && input.sim_frame.is_none();
+    let needs_space = state.active_tactical_layer.is_some() || empty_sim;
+    let mut occupied = Vec::new();
     for &(idx, _) in &sizes {
         let map_idx = if swipe { 0 } else { idx };
         let Some(&pane_rect) = pane_rects.get(map_idx) else {
@@ -1088,16 +1089,12 @@ pub fn draw_multi_pane_viewport(
         }
         if state.comparing() {
             draw_compare_header(ui, hud, idx, input, state);
-            if compare_frames.get(idx).is_some_and(Option::is_none) {
-                let area = if !swipe {
-                    pane_rect
-                } else if idx == 0 {
-                    left
-                } else {
-                    right
-                };
-                let grip = swipe.then(|| swipe_grip_rect(pane_rect, split_x));
-                draw_missing_prompt(ui, area, idx, grip, state, commands);
+            if idx == 0 && input.obs_frame.is_none() {
+                let area = if swipe { left } else { pane_rect };
+                let prompt = draw_missing_obs_prompt(ui, area, grip, commands);
+                if needs_space {
+                    occupied.push(prompt);
+                }
             }
         } else {
             let data = input.pane(idx, state);
@@ -1112,7 +1109,50 @@ pub fn draw_multi_pane_viewport(
                 hud.max.y = nav.top();
             }
         }
-        draw_legends(ui, hud, idx, state, input, plot_only);
+        let legends = draw_legends(ui, hud, idx, state, input, plot_only);
+        if needs_space {
+            occupied.push(legends);
+        }
+    }
+
+    if needs_space {
+        occupied.extend([rail, scale_bar, zoom_pill, grip].into_iter().flatten());
+        occupied.push(toasts);
+        if let Some(slots) = hud_slots {
+            occupied.extend(slots.meso_dock);
+            occupied.extend(slots.right_inspector);
+            occupied.extend(slots.verify_strip);
+        }
+        // The headers and radar legends are fixed in Swipe. These overlays follow
+        // the visible pane instead, leaving the divider's drag strip accessible.
+        let content = |idx: usize| {
+            let pane = if swipe {
+                if idx == 0 {
+                    left.with_max_x(split_x - SWIPE_DRAG_WIDTH * 0.5)
+                } else {
+                    right.with_min_x(split_x + SWIPE_DRAG_WIDTH * 0.5)
+                }
+            } else {
+                pane_rects[idx]
+            };
+            let header_height = if state.comparing() {
+                HEADER_HEIGHT
+            } else {
+                34.0
+            };
+            let top = (pane.top() + 10.0).max(header_top) + header_height;
+            pane.with_min_y(top)
+                .with_max_y(pane.bottom().min(hud_bottom))
+        };
+        if let Some(layer) = state.active_tactical_layer
+            && let Some(legend_rect) = tactical_legend_rect(content(state.active_pane), &occupied)
+        {
+            crate::colorbar::draw_tactical_layer_colorbar(ui, legend_rect, layer);
+            occupied.push(legend_rect);
+        }
+        if empty_sim {
+            draw_empty_sim_card(ui, content(1), &occupied, state, commands);
+        }
     }
 
     if let Some(scale) = scale_bar {
@@ -1779,22 +1819,113 @@ fn draw_compare_header(
         });
 }
 
-fn draw_missing_prompt(
+/// Keep both horizontal and vertical alternatives around each obstruction.
+/// A narrow curtain can fit a card above the grip even when it cannot fit beside it.
+fn overlay_spaces(area: Rect, occupied: &[Rect], min_size: Vec2) -> Vec<Rect> {
+    let fits = |r: &Rect| r.width() >= min_size.x && r.height() >= min_size.y;
+    let mut spaces = vec![area.shrink(8.0)];
+    spaces.retain(fits);
+    for obstacle in occupied {
+        let block = obstacle.expand(8.0);
+        for i in (0..spaces.len()).rev() {
+            if spaces[i].intersects(block) {
+                let r = spaces.swap_remove(i);
+                spaces.extend(
+                    [
+                        r.with_max_x(block.left()),
+                        r.with_min_x(block.right()),
+                        r.with_max_y(block.top()),
+                        r.with_min_y(block.bottom()),
+                    ]
+                    .into_iter()
+                    .filter(fits),
+                );
+            }
+        }
+    }
+    spaces
+}
+
+fn tactical_legend_rect(area: Rect, occupied: &[Rect]) -> Option<Rect> {
+    // Prefer a full-width strip near the other legends, then compact it if needed.
+    overlay_spaces(area, occupied, vec2(110.0, 26.0))
+        .into_iter()
+        .map(|r| {
+            let size = r.size().min(vec2(290.0, 34.0));
+            Rect::from_min_size(r.left_bottom() - vec2(0.0, size.y), size)
+        })
+        .max_by(|a, b| {
+            a.area()
+                .total_cmp(&b.area())
+                .then_with(|| a.bottom().total_cmp(&b.bottom()))
+        })
+}
+
+fn draw_empty_sim_card(
     ui: &mut egui::Ui,
     area: Rect,
-    side: usize,
-    grip: Option<Rect>,
+    occupied: &[Rect],
     state: &mut UiState,
     commands: &mut Vec<UiCommand>,
 ) {
-    if area.width() < 170.0 || area.height() < 140.0 {
+    // The shared card caps its text at 380 points, with 17 points of frame per side.
+    let preferred = vec2(414.0, 240.0);
+    let score = |r: &Rect| r.width().min(preferred.x) * r.height().min(preferred.y);
+    let Some(slot) = overlay_spaces(area, occupied, vec2(140.0, 90.0))
+        .into_iter()
+        .max_by(|a, b| {
+            score(a)
+                .total_cmp(&score(b))
+                .then_with(|| a.height().total_cmp(&b.height()))
+        })
+    else {
         return;
-    }
-    let (reason, action) = if side == 0 {
-        ("No matching OBS radar", "Fetch Matching NEXRAD")
-    } else {
-        ("No ArWen frames yet", "Open ArWen Studio")
     };
+    let card = |ui: &mut egui::Ui| {
+        crate::onboarding::draw_empty_state_card(
+            ui,
+            "No ArWen / FlashDA Simulation Loaded",
+            "Launch a 7-second FlashDA 5-min nowcast or start an ArWen GPU WRF run to compare live radar against model output.",
+            "Launch FlashDA Nowcast",
+            Some("Open ArWen Studio"),
+        )
+    };
+    // Measure the wrapped title, body and buttons at their actual width. Keep
+    // both actions reachable by scrolling when even the largest slot is short.
+    let width = slot.width().min(preferred.x);
+    let mut measure = ui.new_child(
+        UiBuilder::new()
+            .id_salt("measure_empty_sim")
+            .max_rect(Rect::from_min_size(slot.min, vec2(width, slot.height())))
+            .invisible(),
+    );
+    let _ = card(&mut measure);
+    let height = measure.min_rect().height();
+    let rect = Rect::from_center_size(slot.center(), vec2(width, height.min(slot.height())));
+    let mut child = ui.new_child(UiBuilder::new().id_salt("empty_sim").max_rect(rect));
+    child.shrink_clip_rect(slot.expand(4.0));
+    let action = if height > slot.height() {
+        egui::ScrollArea::vertical().show(&mut child, card).inner
+    } else {
+        card(&mut child)
+    };
+    match action {
+        Some(EmptyStateAction::Primary) => commands.push(UiCommand::LaunchFlashDaNowcast),
+        Some(EmptyStateAction::Secondary) => state.arwen_modal_open = true,
+        None => {}
+    }
+}
+
+fn draw_missing_obs_prompt(
+    ui: &mut egui::Ui,
+    area: Rect,
+    grip: Option<Rect>,
+    commands: &mut Vec<UiCommand>,
+) -> Rect {
+    if area.width() < 170.0 || area.height() < 140.0 {
+        return Rect::NOTHING;
+    }
+    let (reason, action) = ("No matching OBS radar", "Fetch Matching NEXRAD");
     let mut rect = Rect::from_center_size(area.center(), vec2(166.0, 48.0));
     // On short curtains there may only be room for a button below the grip.
     if let Some(grip) = grip.filter(|g| g.expand(4.0).intersects(rect)) {
@@ -1818,21 +1949,18 @@ fn draw_missing_prompt(
                 RichText::new(label)
                     .monospace()
                     .size(12.0)
-                    .color(compare_accent(side)),
+                    .color(compare_accent(0)),
             )
             .small()
             .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0, compare_accent(side).gamma_multiply_u8(90)))
+            .stroke(Stroke::new(1.0, compare_accent(0).gamma_multiply_u8(90)))
             .corner_radius(10),
         )
         .on_hover_text(reason);
     if prompt.clicked() {
-        if side == 0 {
-            commands.push(UiCommand::FetchMatchingObsForSim);
-        } else {
-            state.arwen_modal_open = true;
-        }
+        commands.push(UiCommand::FetchMatchingObsForSim);
     }
+    prompt.rect
 }
 
 fn draw_legends(
@@ -1842,9 +1970,9 @@ fn draw_legends(
     state: &UiState,
     input: &PaneRenderInput<'_>,
     plot_only: bool,
-) {
+) -> Rect {
     if !state.overlays.show_colorbar || area.width() < 170.0 || area.height() < 90.0 {
-        return;
+        return Rect::NOTHING;
     }
     let sim = state.comparing() && idx == 1;
     let swipe_right = sim && state.compare_mode == CompareMode::Swipe;
@@ -1855,7 +1983,7 @@ fn draw_legends(
     let both = !plot_only && field.is_some();
     let stack = both && (area.width() < 340.0 || swipe_right);
     if stack && area.height() < HEADER_HEIGHT + 90.0 {
-        return;
+        return Rect::NOTHING;
     }
     let w = if both && !stack {
         ((area.width() - 30.0) / 2.0).min(290.0)
@@ -1863,6 +1991,7 @@ fn draw_legends(
         (area.width() - 20.0).min(290.0)
     };
     let h = 34.0;
+    let mut occupied = Rect::NOTHING;
     let mut strip = |field: Option<rs_core::MesoField>| {
         let right = swipe_right || (both && field.is_some());
         let x = if right {
@@ -1879,6 +2008,7 @@ fn draw_legends(
                 0.0
             };
         let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
+        occupied = occupied.union(rect);
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt((
             "legend",
             idx,
@@ -1902,6 +2032,7 @@ fn draw_legends(
     if field.is_some() {
         strip(field);
     }
+    occupied
 }
 
 /// Project the radar texture's rendered `ViewportBounds` into the current camera's screen `Rect`
@@ -2317,15 +2448,11 @@ mod tests {
     fn missing_data_action_clears_the_grip_on_narrow_curtains() {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
-        let mut state = UiState {
-            compare_mode: CompareMode::Swipe,
-            ..Default::default()
-        };
         for height in [140.0, 240.0] {
             let area = Rect::from_min_size(Pos2::ZERO, vec2(180.0, height));
             let grip = Rect::from_center_size(area.right_center(), SWIPE_GRIP_SIZE);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                draw_missing_prompt(ui, area, 0, Some(grip), &mut state, &mut Vec::new());
+                draw_missing_obs_prompt(ui, area, Some(grip), &mut Vec::new());
             });
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Rect(r) if r.fill == BG_PANEL
@@ -2646,6 +2773,121 @@ mod tests {
     }
 
     #[test]
+    fn tactical_legend_clears_radar_and_grip_on_a_short_swipe_pane() {
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 340.0));
+        let grip = swipe_grip_rect(pane, 480.0);
+        let sim = Rect::from_min_max(pos2(494.0, 132.0), pos2(720.0, 252.0));
+        let radar = Rect::from_min_size(pos2(420.0, 208.0), vec2(290.0, 34.0));
+        let legend = tactical_legend_rect(sim, &[radar, grip]).unwrap();
+        assert!(sim.contains_rect(legend));
+        assert!(!legend.intersects(radar));
+        assert!(!legend.intersects(grip));
+        assert!(legend.width() >= 110.0 && legend.height() >= 26.0);
+        assert!(tactical_legend_rect(sim.with_min_x(610.0), &[radar, grip]).is_none());
+    }
+
+    #[test]
+    fn empty_sim_card_dispatches_both_actions_in_compare_and_narrow_swipe() {
+        use crate::layout_engine::{HudLayoutInput, solve_hud_layout};
+        use egui::{Event, Shape};
+
+        let folder = rs_ingest::default_cache_dir().join("tiles");
+        let tiles = TileManager::new(folder.clone());
+        let vectors = VectorTileManager::new(folder);
+        let input = empty_map(&tiles, &vectors, (35.33, -97.28));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 960.0));
+        for mode in [CompareMode::SideBySide, CompareMode::Swipe] {
+            let ctx = egui::Context::default();
+            let slots = solve_hud_layout(HudLayoutInput {
+                screen,
+                sim_island_active: false,
+                meso_dock_open: false,
+                right_inspector_open: false,
+                compare_verify_active: false,
+                rhi_dock_height: 0.0,
+                toasts_count: 4,
+            });
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("hud_slot_rects"), slots));
+            let mut cache = TileTextureCache::new();
+            let mut state = UiState {
+                compare_mode: mode,
+                compare_swipe_pos: 0.8,
+                ..Default::default()
+            };
+            state.overlays.show_basemap = false;
+            let mut render = |state: &mut UiState, events| {
+                let mut commands = Vec::new();
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut commands);
+                });
+                (out.shapes, commands)
+            };
+            let (shapes, commands) = render(&mut state, vec![]);
+            assert!(commands.is_empty());
+            let label = |text: &str| {
+                shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == text => {
+                            let rect = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(s.clip_rect.contains_rect(rect));
+                            Some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {text} in {mode:?}"))
+            };
+            let title = label("No ArWen / FlashDA Simulation Loaded");
+            let primary = label("Launch FlashDA Nowcast");
+            let secondary = label("Open ArWen Studio");
+            let card = shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Vec(parts) = &s.shape else {
+                        return None;
+                    };
+                    match parts.last()? {
+                        Shape::Rect(frame) if frame.rect.contains_rect(title) => Some(frame.rect),
+                        _ => None,
+                    }
+                })
+                .expect("painted simulation card");
+            assert!(card.contains_rect(primary) && card.contains_rect(secondary));
+            assert!(!card.intersects(slots.toast_region()));
+            assert!(!card.intersects(slots.bottom_timeline));
+            if mode == CompareMode::Swipe {
+                assert!(card.left() >= 800.0);
+                assert!(!card.intersects(swipe_grip_rect(screen, 800.0)));
+            } else {
+                assert!(card.left() >= screen.center().x);
+            }
+            let click = |pos| {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                vec![Event::PointerMoved(pos), button(true), button(false)]
+            };
+            let (_, commands) = render(&mut state, click(primary.center()));
+            assert!(matches!(
+                commands.as_slice(),
+                [UiCommand::LaunchFlashDaNowcast]
+            ));
+            assert!(!state.arwen_modal_open);
+            let (_, commands) = render(&mut state, click(secondary.center()));
+            assert!(commands.is_empty());
+            assert!(state.arwen_modal_open);
+        }
+    }
+
+    #[test]
     fn swipe_keeps_focused_badges_and_model_raster_separate_and_honors_hud_slots() {
         use crate::layout_engine::{HudLayoutInput, solve_hud_layout};
         use egui::{Event, Shape, TextureId};
@@ -2758,6 +3000,36 @@ mod tests {
         assert!(slots.zoom_pill_rect().contains_rect(label("FIT").1));
         assert!(slots.scale_bar_rect().contains_rect(label(" mi").1));
         assert!(label("FlashDA ΔdBZ").1.top() > slots.verify_strip.unwrap().bottom());
+        let strip = |code: &str| {
+            shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    if t.galley.text() != code {
+                        return None;
+                    }
+                    shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.rect.height() == 34.0 && r.rect.contains(t.pos) => {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing {code} strip"))
+        };
+        let tactical = strip("DDBZ");
+        assert!(tactical.right() < pane.center().x);
+        for reserved in [
+            strip(state.pane_product(0).short_code()),
+            slots.product_rail,
+            slots.scale_bar_rect(),
+            slots.zoom_pill_rect(),
+            swipe_grip_rect(pane, pane.center().x),
+        ] {
+            assert!(!reserved.intersects(tactical));
+        }
         let pos = label("×").1.center();
         let press = |pressed| Event::PointerButton {
             pos,
@@ -2776,7 +3048,7 @@ mod tests {
             match s.shape {
                 Shape::Mesh(m) => assert_ne!(m.texture_id, texture),
                 Shape::Text(t) => assert!(
-                    !["ZDR COL", "TDS ", "FlashDA ΔdBZ"]
+                    !["ZDR COL", "TDS ", "FlashDA ΔdBZ", "DDBZ"]
                         .iter()
                         .any(|prefix| t.galley.text().starts_with(prefix))
                 ),

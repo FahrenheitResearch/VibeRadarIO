@@ -2,7 +2,7 @@
 
 use egui::{
     Align, Align2, Area, Color32, Context, FontId, Id, Layout, Order, Painter, Pos2, Rect,
-    ScrollArea, Sense, Stroke, Ui, vec2,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, vec2,
 };
 use rs_core::FlashDaTelemetry;
 
@@ -21,6 +21,11 @@ pub struct DaHudSnapshot {
     pub surface_stations_blended: usize,
     pub effective_loc_km: f32,
     pub active_layer_code: Option<String>,
+    /// Remaining time from the host scheduler. Zero is due, None is manual.
+    pub next_cycle_secs: Option<u32>,
+    pub auto_cycle_enabled: bool,
+    pub adaptive_loc_enabled: bool,
+    pub barnes_blend_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +33,7 @@ pub struct DaHudAction {
     pub toggle_delta_dbz_overlay: bool,
     pub toggle_prob_overlay: bool,
     pub trigger_cycle_now: bool,
+    pub toggle_auto_cycle: bool,
     pub close: bool,
 }
 
@@ -54,9 +60,15 @@ pub fn draw_da_telemetry_card(
     } else {
         screen.right_top()
     };
-    Area::new(Id::new(CARD_ID))
-        .order(Order::Foreground)
-        .fixed_pos(anchor - vec2(width, 0.0))
+    let area = Area::new(Id::new(CARD_ID)).order(Order::Foreground);
+    // The host skips closed frames. Seed the animation on each new appearance,
+    // since egui otherwise starts a new animation at its target.
+    if !ctx.memory(|m| m.areas().visible_last_frame(&area.layer())) {
+        ctx.animate_bool_with_time(Id::new("da_hud_open_anim"), false, 0.0);
+    }
+    let progress = ctx.animate_bool_with_time(Id::new("da_hud_open_anim"), true, 0.14);
+    let offset = 8.0 * (1.0 - progress).powi(3);
+    area.fixed_pos(anchor + vec2(-width, offset))
         .constrain_to(screen)
         .default_width(width)
         .fade_in(false)
@@ -73,6 +85,7 @@ pub fn draw_da_telemetry_card(
                         .show(ui, |ui| {
                             let da = &snap.telemetry;
                             badges(ui, da);
+                            action.toggle_auto_cycle = refresh_bar(ui, snap);
                             reduction(
                                 ui,
                                 "Reflectivity RMS",
@@ -106,6 +119,106 @@ fn row(ui: &mut Ui, height: f32) -> Rect {
         .0
 }
 
+fn countdown_label(seconds: Option<u32>) -> String {
+    match seconds {
+        Some(0) => "READY".into(),
+        Some(s) => format!("NEXT DA {:02}:{:02}", s / 60, s % 60),
+        None => "MANUAL".into(),
+    }
+}
+
+fn refresh_bar(ui: &mut Ui, snap: &DaHudSnapshot) -> bool {
+    let clock_color = match snap.next_cycle_secs {
+        Some(0) => ACCENT_EMERALD,
+        Some(_) => {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+            ACCENT_CYAN
+        }
+        None => TEXT_MUTED,
+    };
+    let width = ui.available_width();
+    let chip = |label: &str, enabled| {
+        let color = if enabled { ACCENT_EMERALD } else { TEXT_MUTED };
+        let galley = ui.painter().layout(
+            label.into(),
+            FontId::proportional(10.5),
+            color,
+            width - 10.0,
+        );
+        (galley, color)
+    };
+    let clock = |label| {
+        ui.painter()
+            .layout(label, FontId::monospace(10.5), clock_color, width - 10.0)
+    };
+    let countdown = clock(countdown_label(snap.next_cycle_secs));
+    // Reserve the same space for READY and MANUAL so a tick cannot reflow
+    // the controls below the clock, even when the countdown wraps.
+    let clock_size = if matches!(snap.next_cycle_secs, Some(1..)) {
+        countdown.size()
+    } else {
+        countdown.size().max(clock("NEXT DA 00:00".into()).size())
+    };
+    let chips = [
+        chip("AUTO 5M", snap.auto_cycle_enabled),
+        (countdown, clock_color),
+        chip("CORE LOC", snap.adaptive_loc_enabled),
+        chip("BARNES SFC", snap.barnes_blend_enabled),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let mut clicked = false;
+        for (index, (galley, color)) in chips.into_iter().enumerate() {
+            let (text, height, sense) = match index {
+                0 => (galley.size(), 24.0, Sense::click()),
+                1 => (clock_size, 19.0, Sense::hover()),
+                _ => (galley.size(), 19.0, Sense::hover()),
+            };
+            let size = vec2((text.x + 10.0).min(width), (text.y + 6.0).max(height));
+            let (rect, response) = ui.allocate_exact_size(size, sense);
+            let p = ui.painter();
+            let radius = rect.height() * 0.5;
+            let mut rim = color.gamma_multiply(0.48);
+            if index == 0 {
+                response.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::Button,
+                        ui.is_enabled(),
+                        snap.auto_cycle_enabled,
+                        galley.text(),
+                    )
+                });
+                if snap.auto_cycle_enabled {
+                    p.rect_stroke(
+                        rect,
+                        radius,
+                        Stroke::new(3.0, color.gamma_multiply(0.18)),
+                        StrokeKind::Outside,
+                    );
+                    rim = color;
+                }
+                if response.hovered() || response.has_focus() {
+                    rim = TEXT_PRIMARY;
+                }
+                clicked = response
+                    .on_hover_text("Toggle automatic assimilation every 5 minutes")
+                    .clicked();
+            }
+            p.rect(
+                rect,
+                radius,
+                GLASS_BASE.blend(color.gamma_multiply(0.12)),
+                Stroke::new(1.0 / p.pixels_per_point(), rim),
+                StrokeKind::Inside,
+            );
+            p.galley(rect.center() - galley.size() * 0.5, galley, color);
+        }
+        clicked
+    })
+    .inner
+}
+
 fn status(da: &FlashDaTelemetry) -> (&'static str, Color32) {
     if da.active {
         ("Assimilating", ACCENT_AMBER)
@@ -135,12 +248,16 @@ fn header(ui: &mut Ui, da: &FlashDaTelemetry) -> bool {
                     status(da).1,
                     ui.input(|i| i.time),
                 );
+                let label = match title.width() - 19.0 {
+                    w if w >= 140.0 => "FLASHDA + 4DENVAR",
+                    w if w >= 55.0 => "FLASHDA",
+                    w if w >= 20.0 => "DA",
+                    _ => return close,
+                };
                 ui.allocate_ui_with_layout(
                     title.size() - vec2(19.0, 0.0),
                     Layout::left_to_right(Align::Center),
-                    |ui| {
-                        section_eyebrow(ui, "FLASHDA + 4DENVAR");
-                    },
+                    |ui| section_eyebrow(ui, label),
                 );
             }
             close
@@ -150,21 +267,44 @@ fn header(ui: &mut Ui, da: &FlashDaTelemetry) -> bool {
 }
 
 fn badges(ui: &mut Ui, da: &FlashDaTelemetry) {
-    let stacked = ui.available_width() < 165.0;
-    let badges = row(ui, if stacked { 40.0 } else { 18.0 });
-    let painter = ui.painter().with_clip_rect(badges);
-    let start = badges.left_top() + vec2(0.0, 9.0);
-    let cycle = badge_pill(
-        &painter,
-        start,
-        &format!("CYCLE #{}", da.cycle_index),
-        ACCENT_CYAN,
-    );
+    let cycle_label = format!("CYCLE #{}", da.cycle_index);
     let (backend, color) = if da.used_cuda {
         ("CUDA PTX", ACCENT_EMERALD)
     } else {
         ("RAYON", TEXT_SECONDARY)
     };
+    let badge_width = |label: &str| {
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::monospace(11.0), Color32::PLACEHOLDER)
+            .size()
+            .x
+            + 16.0
+    };
+    let cycle_width = badge_width(&cycle_label);
+    let backend_width = badge_width(backend);
+    if ui.available_width() < cycle_width.max(backend_width) {
+        let response = ui
+            .vertical_centered(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.label(
+                    RichText::new(cycle_label)
+                        .monospace()
+                        .size(11.0)
+                        .color(ACCENT_CYAN),
+                );
+                ui.label(RichText::new(backend).monospace().size(11.0).color(color));
+            })
+            .response;
+        if !da.stage_label.is_empty() {
+            response.on_hover_text(&da.stage_label);
+        }
+        return;
+    }
+    let stacked = ui.available_width() < cycle_width + backend_width + 6.0;
+    let badges = row(ui, if stacked { 40.0 } else { 18.0 });
+    let painter = ui.painter().with_clip_rect(badges);
+    let start = badges.left_top() + vec2(0.0, 9.0);
+    let cycle = badge_pill(&painter, start, &cycle_label, ACCENT_CYAN);
     let next = if stacked {
         start + vec2(0.0, 22.0)
     } else {
@@ -235,11 +375,12 @@ fn reduction(ui: &mut Ui, label: &str, bg: f32, an: f32, unit: &str, accent: Col
         )
     };
     let rect = row(ui, height + 13.0);
-    let painter = ui.painter().with_clip_rect(rect);
+    // Leave room for glyph overhang at fractional scale factors.
+    let painter = ui.painter();
     painter.galley(rect.left_top(), key, TEXT_SECONDARY);
     painter.galley(rect.left_top() + offset, number, ink);
     let track = rect.split_top_bottom_at_y(rect.bottom() - 8.0).1;
-    paint_meter_bar(&painter, track, fraction, accent, "", "");
+    paint_meter_bar(painter, track, fraction, accent, "", "");
 }
 
 fn convergence(ui: &mut Ui, bg: &[f32], an: &[f32]) {
@@ -263,13 +404,10 @@ fn convergence(ui: &mut Ui, bg: &[f32], an: &[f32]) {
     let legend = rect.shrink(8.0);
     let amber = ACCENT_AMBER.gamma_multiply(0.72);
     let font = FontId::monospace(10.5);
-    p.text(
-        legend.left_top(),
-        Align2::LEFT_TOP,
-        "dBZ RMS",
-        font.clone(),
-        TEXT_SECONDARY,
-    );
+    let title = p.layout_no_wrap("dBZ RMS".into(), font.clone(), TEXT_SECONDARY);
+    if title.size().x <= legend.width() {
+        p.galley(legend.left_top(), title, TEXT_SECONDARY);
+    }
     if legend.width() >= 190.0 {
         p.text(
             legend.right_top() - vec2(62.0, 0.0),
@@ -333,6 +471,22 @@ fn telemetry_grid(ui: &mut Ui, snap: &DaHudSnapshot) {
         ("Total ms", reading(da.total_da_ms, 1)),
         ("Peak VRAM MB", reading(da.peak_vram_mb, 0)),
     ];
+    if ui.available_width() < 86.0 {
+        ui.vertical_centered(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for (label, value) in cells {
+                ui.label(RichText::new(label).size(10.5).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(value)
+                        .monospace()
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
+                );
+            }
+        });
+        return;
+    }
     let cols = (ui.available_width() / 86.0).clamp(1.0, 3.0) as usize;
     let grid = row(ui, 40.0 * (cells.len() / cols) as f32);
     let width = grid.width() / cols as f32;
@@ -391,7 +545,18 @@ fn actions(ui: &mut Ui, layer: Option<&str>, action: &mut DaHudAction) {
         ui.columns(group.len(), |columns| {
             for (col, (label, active, color, clicked)) in columns.iter_mut().zip(group) {
                 col.vertical_centered(|ui| {
-                    **clicked = pill_button(ui, label, *active, *color).clicked();
+                    **clicked = if ui.available_width() < 80.0 {
+                        ui.spacing_mut().button_padding.x = 3.0;
+                        ui.add(
+                            egui::Button::new(*label)
+                                .wrap()
+                                .selected(*active)
+                                .corner_radius(10),
+                        )
+                    } else {
+                        pill_button(ui, label, *active, *color)
+                    }
+                    .clicked();
                 });
             }
         });
@@ -425,6 +590,7 @@ mod tests {
             surface_stations_blended: 19,
             effective_loc_km: 18.0,
             active_layer_code: Some("dBZ INC".into()),
+            ..Default::default()
         }
     }
 
@@ -477,7 +643,12 @@ mod tests {
         }
 
         fn render(&mut self, snap: &DaHudSnapshot) -> FullOutput {
-            // The first pass measures the floating Area invisibly.
+            // Allow the invisible sizing pass and the 140 ms entrance to finish.
+            if self.ctx.memory(|m| m.area_rect(Id::new(CARD_ID)).is_none()) {
+                for _ in 0..9 {
+                    self.frame(snap, vec![]);
+                }
+            }
             self.frame(snap, vec![]);
             let (out, action) = self.frame(snap, vec![]);
             assert_eq!(action, DaHudAction::default());
@@ -527,6 +698,149 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn countdown_formats_remaining_time_and_scheduler_states() {
+        assert_eq!(countdown_label(Some(252)), "NEXT DA 04:12");
+        assert_eq!(countdown_label(Some(60)), "NEXT DA 01:00");
+        assert_eq!(countdown_label(Some(1)), "NEXT DA 00:01");
+        assert_eq!(countdown_label(Some(0)), "READY");
+        assert_eq!(countdown_label(None), "MANUAL");
+    }
+
+    #[test]
+    fn auto_cycle_click_only_requests_one_toggle() {
+        let mut hud = Hud::new();
+        let mut snap = sample();
+        for enabled in [false, true] {
+            snap.auto_cycle_enabled = enabled;
+            snap.next_cycle_secs = enabled.then_some(252);
+            assert_eq!(
+                hud.click(&snap, "AUTO 5M"),
+                DaHudAction {
+                    toggle_auto_cycle: true,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(hud.frame(&snap, vec![]).1, DaHudAction::default());
+            assert!(hud.open);
+        }
+        for label in ["NEXT DA 04:12", "CORE LOC", "BARNES SFC"] {
+            assert_eq!(hud.click(&snap, label), DaHudAction::default());
+        }
+    }
+
+    #[test]
+    fn scheduler_states_keep_controls_still_and_light_chips_independently() {
+        let mut hud = Hud::new();
+        hud.screen = Rect::from_min_size(Pos2::ZERO, vec2(104.0, 960.0));
+        hud.anchor = hud.screen.right_top();
+        let mut snap = sample();
+        let initial = hud.render(&snap);
+        for (seconds, label, loc, barnes) in [
+            (Some(252), "NEXT DA 04:12", true, false),
+            (Some(0), "READY", false, true),
+            (None, "MANUAL", false, false),
+        ] {
+            snap.next_cycle_secs = seconds;
+            snap.adaptive_loc_enabled = loc;
+            snap.barnes_blend_enabled = barnes;
+            let out = hud.frame(&snap, vec![]).0;
+            text_rect(&out, label);
+            for control in ["AUTO 5M", "Cycle Now"] {
+                assert_eq!(text_rect(&out, control), text_rect(&initial, control));
+            }
+            for (chip, enabled) in [("CORE LOC", loc), ("BARNES SFC", barnes)] {
+                let ink = if enabled { ACCENT_EMERALD } else { TEXT_MUTED };
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                    if t.galley.text() == chip && t.fallback_color == ink)));
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_bar_wraps_without_clipping_or_overlapping_at_display_scales() {
+        let snap = DaHudSnapshot {
+            next_cycle_secs: Some(252),
+            auto_cycle_enabled: true,
+            adaptive_loc_enabled: true,
+            barnes_blend_enabled: true,
+            ..sample()
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut hud = Hud::new();
+            hud.ctx.set_pixels_per_point(scale);
+            for width in [WIDTH, 240.0, 180.0, 120.0, 104.0, 90.0, 72.0, 56.0] {
+                hud.screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.0));
+                hud.anchor = hud.screen.right_top();
+                let out = hud.render(&snap);
+                assert_eq!(out.pixels_per_point, scale);
+                assert!(
+                    hud.screen.expand(0.5).contains_rect(hud.bounds()),
+                    "{width} at {scale}: {:?}",
+                    hud.bounds()
+                );
+                for shape in &out.shapes {
+                    if let Shape::Text(t) = &shape.shape {
+                        assert!(
+                            !t.galley.elided,
+                            "truncated {:?} at {width} points, scale {scale}",
+                            t.galley.text()
+                        );
+                        assert!(
+                            shape
+                                .clip_rect
+                                .expand(1.0)
+                                .contains_rect(t.visual_bounding_rect()),
+                            "clipped {:?} at {width} points, scale {scale}",
+                            t.galley.text()
+                        );
+                    }
+                }
+                let rects = ["AUTO 5M", "NEXT DA 04:12", "CORE LOC", "BARNES SFC"]
+                    .map(|label| text_rect(&out, label));
+                for (i, rect) in rects.iter().enumerate() {
+                    assert!(
+                        hud.bounds().shrink(11.0).contains_rect(*rect),
+                        "{width} at {scale}: {rect:?}"
+                    );
+                    assert!(rects[..i].iter().all(|r| !r.intersects(*rect)));
+                }
+                if width <= 120.0 {
+                    assert!(
+                        rects
+                            .windows(2)
+                            .all(|pair| pair[0].bottom() < pair[1].top())
+                    );
+                    assert!(hud.click(&snap, "AUTO 5M").toggle_auto_cycle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_glides_then_stays_anchored_and_replays_after_hidden_frames() {
+        let mut hud = Hud::new();
+        let snap = sample();
+        hud.frame(&snap, vec![]);
+        hud.frame(&snap, vec![]);
+        let start = hud.bounds().top();
+        assert!(start > hud.anchor.y);
+        hud.frame(&snap, vec![]);
+        assert!(hud.bounds().top() < start);
+        for _ in 0..9 {
+            hud.frame(&snap, vec![]);
+        }
+        let settled = hud.bounds();
+        assert_eq!(settled.right_top(), hud.anchor);
+        assert!(hud.click(&snap, "AUTO 5M").toggle_auto_cycle);
+        assert_eq!(hud.bounds(), settled);
+        hud.open = false;
+        hud.frame(&snap, vec![]);
+        hud.open = true;
+        hud.frame(&snap, vec![]);
+        assert!(hud.bounds().top() > settled.top());
     }
 
     #[test]

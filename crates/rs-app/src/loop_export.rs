@@ -36,10 +36,7 @@ fn plain(width: u32, height: u32, rgba: &[u8]) -> ExportFrame<'_> {
     }
 }
 
-pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    plain(width, height, rgba).encode_png()
-}
-
+/// Save uncaptioned pixels verbatim. For a labeled snapshot use [`ExportFrame::write_png`].
 pub fn write_snapshot_png(
     path: &Path,
     width: u32,
@@ -50,11 +47,6 @@ pub fn write_snapshot_png(
 }
 
 impl ExportFrame<'_> {
-    /// Encode a single snapshot including this frame's optional HUD.
-    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
-        encode(std::slice::from_ref(self), None)
-    }
-
     /// Save a snapshot including this frame's optional HUD.
     pub fn write_png(&self, path: &Path) -> Result<usize, String> {
         save(path, std::slice::from_ref(self), None)
@@ -63,13 +55,6 @@ impl ExportFrame<'_> {
 
 /// Loop the supplied full frames indefinitely. Delay is playback time,
 /// independent of the radar timestamps or forecast interval.
-pub fn encode_apng_loop(
-    frames: &[ExportFrame<'_>],
-    frame_delay_ms: u16,
-) -> Result<Vec<u8>, String> {
-    encode(frames, Some(frame_delay_ms))
-}
-
 pub fn write_nowcast_loop_apng(
     path: &Path,
     frames: &[ExportFrame<'_>],
@@ -111,35 +96,35 @@ fn validate(frames: &[ExportFrame<'_>]) -> Result<usize, String> {
     Ok(size as usize + 128)
 }
 
-fn encode(frames: &[ExportFrame<'_>], delay: Option<u16>) -> Result<Vec<u8>, String> {
-    let capacity = validate(frames)?
-        .checked_mul(frames.len())
-        .ok_or("export too large")?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(capacity).map_err(|e| e.to_string())?;
-    for i in 0..frames.len() {
-        append_frame(&mut out, frames, i, delay);
-    }
-    Ok(out)
+fn save(path: &Path, frames: &[ExportFrame<'_>], delay: Option<u16>) -> Result<usize, String> {
+    encode(frames, delay, || {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        File::create(path)
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn save(path: &Path, frames: &[ExportFrame<'_>], delay: Option<u16>) -> Result<usize, String> {
+// Defer opening the sink until validation and allocation succeed. Stream one
+// encoded frame at a time so a long loop never needs a second full copy.
+fn encode<W: Write>(
+    frames: &[ExportFrame<'_>],
+    delay: Option<u16>,
+    open: impl FnOnce() -> std::io::Result<W>,
+) -> Result<usize, String> {
     let capacity = validate(frames)?;
     capacity
         .checked_mul(frames.len())
         .ok_or("export too large")?;
     let mut out = Vec::new();
     out.try_reserve_exact(capacity).map_err(|e| e.to_string())?;
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    let mut file = File::create(path).map_err(error)?;
+    let mut sink = open().map_err(|e| e.to_string())?;
     let mut written = 0;
     for i in 0..frames.len() {
         out.clear();
         append_frame(&mut out, frames, i, delay);
-        file.write_all(&out).map_err(error)?;
+        sink.write_all(&out).map_err(|e| e.to_string())?;
         written += out.len();
     }
     Ok(written)
@@ -224,13 +209,27 @@ fn crc32(bytes: &[u8]) -> u32 {
 fn zlib(out: &mut Vec<u8>, frame: &ExportFrame<'_>) {
     out.extend([0x78, 0x01]);
     let stride = frame.width as usize * 4;
+    // Only the bottom strip needs mutable storage. The source is shared with
+    // the renderer and may be reused for several animation frames.
+    let footer_height = if frame.label.trim().is_empty() || frame.width < 9 || frame.height < 11 {
+        0
+    } else {
+        badge_rows(frame.width, frame.height)
+    };
+    let (body, footer) = frame
+        .rgba
+        .split_at((frame.height - footer_height) as usize * stride);
+    let mut footer = footer.to_vec();
+    if footer_height != 0 {
+        stamp_export_badge(&mut footer, frame.width, footer_height, frame.label);
+    }
     let mut row = Vec::with_capacity(stride + 1);
     let (mut a, mut b) = (1u64, 0u64);
-    for (y, pixels) in frame.rgba.chunks_exact(stride).enumerate() {
+    let rows = body.chunks_exact(stride).chain(footer.chunks_exact(stride));
+    for (y, pixels) in rows.enumerate() {
         row.clear();
         row.push(0); // PNG filter None
         row.extend_from_slice(pixels);
-        hud_row(frame, y, &mut row[1..]);
         let blocks = row.chunks(u16::MAX as usize);
         let count = blocks.len();
         for (i, block) in blocks.enumerate() {
@@ -252,33 +251,59 @@ fn zlib(out: &mut Vec<u8>, frame: &ExportFrame<'_>) {
     out.extend((((b << 16) | a) as u32).to_be_bytes());
 }
 
-// Integer scaling keeps the caption sharp without fonts or a graphics context.
-// Clip at whole glyphs on narrow frames and leave tiny previews untouched.
-fn hud_row(frame: &ExportFrame<'_>, y: usize, row: &mut [u8]) {
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    if frame.label.is_empty() || w < 9 || h < 11 {
+// Eleven rows of ink and padding, plus a four-row gutter where it fits.
+// Keep the scale integral and consistent when working on a cropped footer.
+fn badge_rows(width: u32, height: u32) -> u32 {
+    if height < 15 {
+        11
+    } else {
+        15 * (width / 640).min(height / 15).max(1)
+    }
+}
+
+/// Composite a bottom-left metadata pill onto tightly packed, straight RGBA8.
+/// Ignore malformed buffers and tiny previews. Clip at whole 5x7 glyphs.
+pub fn stamp_export_badge(rgba: &mut [u8], width: u32, height: u32, label: &str) {
+    let text = label.trim();
+    let (w, h) = (width as usize, height as usize);
+    if text.is_empty()
+        || w < 9
+        || h < 11
+        || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len())
+    {
         return;
     }
-    let scale = (w / 640).min(h / 360).max(1);
-    if y < h - 11 * scale {
-        return;
-    }
-    let line = (y - (h - 11 * scale)) / scale;
-    let text = frame.label.trim();
-    let chars = text.chars().take((w / scale - 3) / 6).count();
-    if chars == 0 {
-        return;
-    }
-    let panel = &mut row[..(6 * chars + 3) * scale * 4];
-    for pixel in panel.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[9, 18, 30, 255]);
-    }
-    if (2..9).contains(&line) {
-        for (i, ch) in text.chars().take(chars).enumerate() {
-            for (x, column) in glyph(ch).iter().enumerate() {
-                if column & (1 << (line - 2)) != 0 {
-                    let start = (2 + i * 6 + x) * scale * 4;
-                    panel[start..start + scale * 4].fill(255);
+    let rows = badge_rows(width, height) as usize;
+    let scale = (rows / 15).max(1);
+    let (inset, pad) = if w >= 23 * scale { (4, 5) } else { (0, 2) };
+    let limit = (w / scale - 2 * (inset + pad) + 1) / 6;
+    let chars = text.chars().take(limit).count();
+    let pill_width = (6 * chars - 1 + 2 * pad) * scale;
+    let top = h - rows;
+    let stride = w * 4;
+    for y in 0..11 * scale {
+        let line = y / scale;
+        let start = (top + y) * stride + inset * scale * 4;
+        let row = &mut rgba[start..start + pill_width * 4];
+        let cut = [3, 2, 1, 0, 0, 0, 0, 0, 1, 2, 3][line] * scale * 4;
+        const OPACITY: u32 = 218;
+        for pixel in row[cut..pill_width * 4 - cut].chunks_exact_mut(4) {
+            // Source-over with straight alpha, including transparent map tiles.
+            let dst = u32::from(pixel[3]) * (255 - OPACITY);
+            let alpha = OPACITY * 255 + dst;
+            for (channel, ink) in pixel[..3].iter_mut().zip([9u32, 13, 22]) {
+                *channel =
+                    ((ink * OPACITY * 255 + u32::from(*channel) * dst + alpha / 2) / alpha) as u8;
+            }
+            pixel[3] = ((alpha + 127) / 255) as u8;
+        }
+        if (2..9).contains(&line) {
+            for (i, ch) in text.chars().take(chars).enumerate() {
+                for (x, column) in glyph(ch).iter().enumerate() {
+                    if column & (1 << (line - 2)) != 0 {
+                        let start = (pad + i * 6 + x) * scale * 4;
+                        row[start..start + scale * 4].fill(255);
+                    }
                 }
             }
         }
@@ -342,6 +367,13 @@ fn glyph(ch: char) -> [u8; 5] {
 mod tests {
     use super::*;
 
+    fn encoded(frames: &[ExportFrame<'_>], delay: Option<u16>) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        let written = encode(frames, delay, || Ok(&mut bytes))?;
+        assert_eq!(written, bytes.len());
+        Ok(bytes)
+    }
+
     fn be32(bytes: &[u8]) -> u32 {
         u32::from_be_bytes(bytes[..4].try_into().unwrap())
     }
@@ -399,7 +431,7 @@ mod tests {
     fn snapshot_round_trips_straight_alpha_and_exact_header() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         let pixels = [255, 0, 0, 0, 0, 1, 2, 3, 10, 20, 30, 128, 4, 5, 6, 255];
-        let png = encode_rgba_png(2, 2, &pixels).unwrap();
+        let png = encoded(&[plain(2, 2, &pixels)], None).unwrap();
         let parts = chunks(&png);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0].0, b"IHDR");
@@ -414,7 +446,7 @@ mod tests {
     #[test]
     fn stored_block_boundary_inside_a_scanline() {
         let pixels: Vec<u8> = (0..=255).cycle().take(16384 * 4 * 2).collect();
-        let png = encode_rgba_png(16384, 2, &pixels).unwrap();
+        let png = encoded(&[plain(16384, 2, &pixels)], None).unwrap();
         assert_eq!(decode(chunks(&png)[1].1, 16384, 2), pixels);
     }
 
@@ -425,7 +457,7 @@ mod tests {
             plain(1, 1, &[40, 50, 60, 0]),
             plain(1, 1, &[70, 80, 90, 127]),
         ];
-        let bytes = encode_apng_loop(&frames, 375).unwrap();
+        let bytes = encoded(&frames, Some(375)).unwrap();
         let parts = chunks(&bytes);
         let kinds: Vec<_> = parts.iter().map(|p| p.0).collect();
         assert_eq!(
@@ -458,15 +490,15 @@ mod tests {
     fn optional_hud_is_shared_by_snapshot_and_single_frame_loop() {
         let pixels = [42; 96 * 12 * 4];
         let mut frame = plain(96, 12, &pixels);
-        let png = frame.encode_png().unwrap();
+        let png = encoded(&[frame], None).unwrap();
         assert_eq!(decode(chunks(&png)[1].1, 96, 12), pixels);
         frame.label = "Ref 14:35Z";
-        let png = frame.encode_png().unwrap();
+        let png = encoded(&[frame], None).unwrap();
         let stamped = decode(chunks(&png)[1].1, 96, 12);
         assert_eq!(&stamped[..96 * 4], &pixels[..96 * 4]);
         assert!(stamped.chunks_exact(4).any(|p| p == [255; 4]));
         assert_eq!(&stamped[stamped.len() - 4..], [42; 4]);
-        let apng = encode_apng_loop(&[frame], u16::MAX).unwrap();
+        let apng = encoded(&[frame], Some(u16::MAX)).unwrap();
         let parts = chunks(&apng);
         assert_eq!(parts.len(), 5);
         assert_eq!(be32(parts[1].1), 1);
@@ -476,44 +508,49 @@ mod tests {
 
     #[test]
     fn hud_doubles_pixels_at_720p_and_clips_to_whole_characters() {
-        let frame = ExportFrame {
-            width: 1280,
-            height: 720,
-            rgba: &[],
-            label: "T",
-        };
-        let mut row = [0; 1280 * 4];
-        hud_row(&frame, 701, &mut row);
-        assert_eq!(&row[..4], [9, 18, 30, 255]);
-        for y in [702, 703] {
-            row.fill(0);
-            hud_row(&frame, y, &mut row);
-            assert_eq!(&row[4 * 4..14 * 4], [255; 40]);
-            assert_eq!(&row[18 * 4..19 * 4], [0; 4]);
+        let mut pixels = vec![0; 1280 * 720 * 4];
+        stamp_export_badge(&mut pixels, 1280, 720, "T");
+        for y in [694, 695] {
+            let row = &pixels[y * 1280 * 4..];
+            assert_eq!(&row[16 * 4..18 * 4], [9, 13, 22, 218].repeat(2));
+            assert_eq!(&row[18 * 4..28 * 4], [255; 40]);
+            assert_eq!(&row[38 * 4..39 * 4], [0; 4]);
         }
-        let small = ExportFrame {
-            width: 10,
-            height: 11,
-            label: "T+05",
-            ..frame
-        };
-        let mut narrow = [0; 10 * 4];
-        hud_row(&small, 2, &mut narrow);
-        assert_eq!(&narrow[2 * 4..7 * 4], [255; 20]);
-        assert_eq!(&narrow[9 * 4..], [0; 4]);
+        let mut narrow = [0; 10 * 11 * 4];
+        stamp_export_badge(&mut narrow, 10, 11, "T+05");
+        let row = &narrow[2 * 40..3 * 40];
+        assert_eq!(&row[2 * 4..7 * 4], [255; 20]);
+        assert_eq!(&row[9 * 4..], [0; 4]);
+    }
+
+    #[test]
+    fn badge_blends_straight_alpha_and_ignores_invalid_input() {
+        let mut pixels = [255; 9 * 11 * 4];
+        for (w, h, label) in [
+            (9, 11, "  "),
+            (8, 11, "A"),
+            (9, 12, "A"),
+            (u32::MAX, u32::MAX, "A"),
+        ] {
+            stamp_export_badge(&mut pixels, w, h, label);
+            assert_eq!(pixels, [255; 9 * 11 * 4]);
+        }
+        stamp_export_badge(&mut pixels, 9, 11, "A");
+        assert_eq!(&pixels[..4], [255; 4]); // rounded corner
+        assert_eq!(&pixels[16..20], [45, 48, 56, 255]);
     }
 
     #[test]
     fn rejects_invalid_dimensions_lengths_and_mismatched_frames() {
         for (w, h) in [(0, 1), (1, 0), (u32::MAX, u32::MAX), (1 << 30, 1 << 30)] {
-            assert!(encode_rgba_png(w, h, &[]).is_err());
+            assert!(encoded(&[plain(w, h, &[])], None).is_err());
         }
-        assert!(encode_rgba_png(1, 1, &[0; 3]).is_err());
-        assert!(encode_rgba_png(1, 1, &[0; 5]).is_err());
-        assert!(encode_apng_loop(&[], 100).is_err());
+        assert!(encoded(&[plain(1, 1, &[0; 3])], None).is_err());
+        assert!(encoded(&[plain(1, 1, &[0; 5])], None).is_err());
+        assert!(encoded(&[], Some(100)).is_err());
         let first = plain(1, 2, &[0; 8]);
         for bad in [plain(2, 1, &[0; 8]), plain(1, 2, &[])] {
-            assert!(encode_apng_loop(&[first, bad], 100).is_err());
+            assert!(encoded(&[first, bad], Some(100)).is_err());
         }
     }
 
@@ -528,18 +565,44 @@ mod tests {
                 .as_nanos()
         ));
         let path = dir.join("radar.png");
-        let frames = [plain(1, 1, &[0; 4]), plain(1, 1, &[255; 4])];
-        let png = frames[0].encode_png().unwrap();
+        let pixels = [0; 160 * 48 * 4];
+        let raw = plain(160, 48, &pixels);
+        let frames = [
+            ExportFrame {
+                label: "KTLX REF 21:05 UTC",
+                ..raw
+            },
+            ExportFrame {
+                label: "KTLX REF 21:10 UTC",
+                ..raw
+            },
+            raw,
+        ];
+        let png = encoded(&[raw], None).unwrap();
         assert_eq!(
-            write_snapshot_png(&path, 1, 1, frames[0].rgba).unwrap(),
+            write_snapshot_png(&path, raw.width, raw.height, raw.rgba).unwrap(),
             png.len()
         );
         assert_eq!(fs::read(&path).unwrap(), png);
-        let apng = encode_apng_loop(&frames, 200).unwrap();
+        frames[0].write_png(&path).unwrap();
+        let snapshot = fs::read(&path).unwrap();
+        assert_eq!(snapshot, encoded(&frames[..1], None).unwrap());
+        let stamped = decode(chunks(&snapshot)[1].1, 160, 48);
+        assert_eq!(&stamped[..33 * 160 * 4], &pixels[..33 * 160 * 4]);
+        assert!(stamped.chunks_exact(4).any(|p| p == [9, 13, 22, 218]));
+        assert!(stamped.chunks_exact(4).any(|p| p == [255; 4]));
+
+        let apng = encoded(&frames, Some(200)).unwrap();
         assert_eq!(
             write_nowcast_loop_apng(&path, &frames, 200).unwrap(),
             apng.len()
         );
+        let parts = chunks(&apng);
+        assert_eq!(decode(parts[3].1, 160, 48), stamped);
+        let second = decode(&parts[5].1[4..], 160, 48);
+        assert_ne!(second, stamped);
+        assert!(second.chunks_exact(4).any(|p| p == [255; 4]));
+        assert_eq!(decode(&parts[7].1[4..], 160, 48), pixels);
         assert!(write_nowcast_loop_apng(&path, &[frames[0], plain(1, 1, &[])], 200).is_err());
         assert_eq!(fs::read(&path).unwrap(), apng);
         fs::remove_file(path).unwrap();

@@ -31,6 +31,7 @@ pub struct HudSlotRects {
     pub zoom_pill_anchor: Pos2,
     /// Bottom right of the newest toast. Older entries grow upward.
     pub toast_anchor: Pos2,
+    #[cfg(test)]
     pub compact_mode: bool,
 }
 
@@ -255,6 +256,7 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
         scale_bar_anchor: pos2(area.left(), nav_bottom),
         zoom_pill_anchor: pos2(area.left() + SCALE * m.nav_scale + gap, nav_bottom),
         toast_anchor: area.max,
+        #[cfg(test)]
         compact_mode,
     }
 }
@@ -262,6 +264,7 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
 /// Check all occupied rectangles, including the full anchor footprints.
 /// Outer edges are inferred from the command, tools and timeline. The caller
 /// can independently check those edges against its screen and RHI bounds.
+#[cfg(test)]
 pub fn assert_zero_hud_overlaps(slots: &HudSlotRects) -> Result<(), String> {
     let bounds = slots.bounds();
     let gap = Metrics::new(bounds).gap;

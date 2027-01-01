@@ -22,6 +22,37 @@ pub struct View3dOutput {
     pub params_changed: bool,
 }
 
+const PRESETS_INLINE_WIDTH: f32 = 800.0;
+const PRESETS_ROW_HEIGHT: f32 = 34.0;
+const RULER_WIDTH: f32 = 51.0;
+
+#[derive(Clone, Copy)]
+struct CameraTransition {
+    start: Camera3D,
+    target: Camera3D,
+    started: f64,
+}
+
+impl CameraTransition {
+    /// Evaluate from the original pose so slow renders and repeated layout
+    /// passes do not change the trajectory. Normalize to land exactly at 250 ms.
+    fn advance(self, now: f64, camera: &mut Camera3D) -> bool {
+        let t = ((now - self.started) / 0.25).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 {
+            *camera = self.target;
+            return false;
+        }
+        let amount = (-4.0 * t).exp_m1() / (-4.0_f32).exp_m1();
+        let lerp = |a, b| egui::lerp(a..=b, amount);
+        let yaw = (self.target.orbit_deg - self.start.orbit_deg + 180.0).rem_euclid(360.0) - 180.0;
+        camera.orbit_deg = (self.start.orbit_deg + amount * yaw).rem_euclid(360.0);
+        camera.tilt_deg = lerp(self.start.tilt_deg, self.target.tilt_deg);
+        camera.distance_km = lerp(self.start.distance_km, self.target.distance_km);
+        camera.target_z_km = lerp(self.start.target_z_km, self.target.target_z_km);
+        true
+    }
+}
+
 /// Paint the last completed render and report changes for the next render.
 pub fn draw_volume_3d_panel(
     ui: &mut egui::Ui,
@@ -42,7 +73,21 @@ pub fn draw_volume_3d_panel(
     let open = hud && ui.data(|data| data.get_temp::<bool>(controls_id).unwrap_or_default());
     let (scene, drawer) = scene_layout(rect, hud, open);
     let response = ui.interact(scene, id, Sense::click_and_drag());
+    let transition_id = id.with("camera_transition");
+    let now = ui.input(|input| input.time);
+    let mut transition = ui.data(|data| data.get_temp::<CameraTransition>(transition_id));
     navigate(&response, camera);
+    if response.is_pointer_button_down_on()
+        || response.dragged()
+        || response.double_clicked()
+        || *camera != old_camera
+    {
+        transition = None;
+    } else if let Some(motion) = transition
+        && !motion.advance(now, camera)
+    {
+        transition = None;
+    }
 
     if let Some(texture) = texture
         && scene.is_positive()
@@ -59,6 +104,7 @@ pub fn draw_volume_3d_panel(
     }
 
     if hud {
+        altitude_ruler(&painter, scene, camera.target_z_km);
         let mut panel = ui.new_child(UiBuilder::new().id_salt(id).max_rect(bounds));
         panel.shrink_clip_rect(rect);
         panel.spacing_mut().item_spacing = vec2(5.0, 5.0);
@@ -67,19 +113,34 @@ pub fn draw_volume_3d_panel(
         let model_palette = frame_label.contains("ArWen")
             || frame_label.contains("wrfout_")
             || frame_label.contains("WOOF");
+        let target = transition.map_or(*camera, |motion| motion.target);
+        let mut selected = target;
         header(
             &mut panel,
             bounds,
-            camera,
+            &mut selected,
             params,
             render_us,
             using_cuda,
             frame_label,
         );
+        if selected != target {
+            if selected == Camera3D::default() {
+                *camera = selected;
+                transition = None;
+            } else {
+                transition = Some(CameraTransition {
+                    start: *camera,
+                    target: selected,
+                    started: now,
+                });
+            }
+        }
         if footer(&mut panel, bounds, camera, params, model_palette, open) {
             ui.data_mut(|data| data.insert_temp(controls_id, !open));
         }
         if let Some(drawer) = drawer {
+            let before_controls = *camera;
             controls(
                 &mut panel,
                 drawer,
@@ -88,7 +149,17 @@ pub fn draw_volume_3d_panel(
                 model_palette,
                 bounds.width(),
             );
+            if *camera != before_controls {
+                transition = None;
+            }
         }
+    }
+
+    if let Some(motion) = transition {
+        ui.data_mut(|data| data.insert_temp(transition_id, motion));
+        ui.ctx().request_repaint();
+    } else {
+        ui.data_mut(|data| data.remove::<CameraTransition>(transition_id));
     }
 
     View3dOutput {
@@ -144,6 +215,9 @@ fn scene_layout(rect: Rect, hud: bool, open: bool) -> (Rect, Option<Rect>) {
         return (rect, None);
     }
     let mut remaining = rect.shrink2(vec2(6.0, 48.0));
+    if remaining.width() < PRESETS_INLINE_WIDTH {
+        remaining.min.y += PRESETS_ROW_HEIGHT;
+    }
     let drawer = open.then(|| {
         let mut panel = remaining;
         if remaining.width() >= 740.0 {
@@ -155,11 +229,52 @@ fn scene_layout(rect: Rect, hud: bool, open: bool) -> (Rect, Option<Rect>) {
         }
         panel
     });
-    let scale = (remaining.size() / rect.size()).min_elem();
-    (
-        Rect::from_center_size(remaining.center(), rect.size() * scale),
-        drawer,
-    )
+    let scale =
+        ((remaining.width() - RULER_WIDTH) / rect.width()).min(remaining.height() / rect.height());
+    let mut center = remaining.center();
+    center.x = center
+        .x
+        .max(remaining.left() + RULER_WIDTH + rect.width() * scale * 0.5);
+    (Rect::from_center_size(center, rect.size() * scale), drawer)
+}
+
+/// Fixed AGL scale with a cyan marker for the camera's look-at altitude.
+/// Perspective views have no single screen-space scale across all depths.
+fn altitude_ruler(painter: &egui::Painter, scene: Rect, target_km: f32) {
+    if scene.height() < 68.0 {
+        return;
+    }
+    let bounds = Rect::from_center_size(
+        scene.left_center() - vec2(RULER_WIDTH * 0.5, 0.0),
+        vec2(RULER_WIDTH - 4.0, scene.height().min(230.0)),
+    );
+    let pixel = painter.pixels_per_point().recip();
+    let x = bounds.right() - 6.0;
+    let y_at = |km| bounds.bottom() - 11.0 - (bounds.height() - 22.0) * km / 15.0;
+    painter.rect_filled(bounds, 8.0, crate::theme::GLASS_PILL.gamma_multiply(0.68));
+    painter.vline(x, y_at(15.0)..=y_at(0.0), Stroke::new(pixel, GLASS_RIM));
+    for km in 0..=15 {
+        let y = y_at(km as f32);
+        let major = km % 5 == 0;
+        let (len, color) = if major {
+            (6.0, ACCENT_CYAN)
+        } else {
+            (3.0, TEXT_MUTED.gamma_multiply(0.5))
+        };
+        painter.hline(x - len..=x, y, Stroke::new(pixel, color));
+        if major {
+            painter.text(
+                egui::pos2(x - 9.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{km} km"),
+                FontId::monospace(10.0),
+                TEXT_SECONDARY,
+            );
+        }
+    }
+    if (0.0..=15.0).contains(&target_km) {
+        painter.circle_filled(egui::pos2(x, y_at(target_km)), 2.5, ACCENT_CYAN);
+    }
 }
 
 fn overlay(ui: &mut Ui, id: &str, rect: Rect, layout: Layout) -> Ui {
@@ -197,6 +312,19 @@ fn header(
     frame_label: &str,
 ) {
     bounds.max.y = bounds.top() + 36.0;
+    if bounds.width() < PRESETS_INLINE_WIDTH {
+        let band = bounds.translate(vec2(0.0, PRESETS_ROW_HEIGHT));
+        let mut row = overlay(
+            ui,
+            "volume_presets",
+            band,
+            Layout::left_to_right(Align::Center),
+        );
+        if bounds.width() < 320.0 {
+            row.spacing_mut().item_spacing.x = 1.0;
+        }
+        presets(&mut row, camera);
+    }
     let mut row = overlay(
         ui,
         "volume_header",
@@ -217,7 +345,7 @@ fn header(
     ui.allocate_ui(vec2(192.0_f32.min(bounds.width() - 125.0), 30.0), |ui| {
         product_buttons(ui, params);
     });
-    if bounds.width() >= 820.0 {
+    if bounds.width() >= PRESETS_INLINE_WIDTH {
         presets(ui, camera);
     }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -231,21 +359,30 @@ fn header(
     });
 }
 
+// Keep the storm's horizontal focus when switching viewing angles.
+fn camera_presets(camera: Camera3D) -> [(&'static str, Camera3D); 4] {
+    [
+        ("Hook", 155.0, 6.0, 85.0, 2.0),
+        ("Vault", 215.0, 18.0, 120.0, 6.5),
+        ("Top-Down", 0.0, 85.0, 300.0, 5.5),
+        ("Side", 90.0, 8.0, 220.0, 8.0),
+    ]
+    .map(|(label, orbit_deg, tilt_deg, distance_km, target_z_km)| {
+        (
+            label,
+            Camera3D {
+                orbit_deg,
+                tilt_deg,
+                distance_km,
+                target_z_km,
+                ..camera
+            },
+        )
+    })
+}
+
 fn presets(ui: &mut Ui, camera: &mut Camera3D) {
-    // Changing angles preserves the horizontal target.
-    for (name, orbit_deg, tilt_deg, distance_km, target_z_km) in [
-        ("Chase", 215.0, 15.0, 135.0, 3.5),
-        ("Overhead", 0.0, 85.0, 300.0, 5.5),
-        ("Hook Low", 155.0, 6.0, 85.0, 2.0),
-        ("Anvil Side", 90.0, 8.0, 220.0, 12.0),
-    ] {
-        let preset = Camera3D {
-            orbit_deg,
-            tilt_deg,
-            distance_km,
-            target_z_km,
-            ..*camera
-        };
+    for (name, preset) in camera_presets(*camera) {
         if pill_button(ui, name, *camera == preset, ACCENT_CYAN).clicked() {
             *camera = preset;
         }
@@ -338,9 +475,6 @@ fn control_rows(
     width: f32,
 ) {
     ui.spacing_mut().slider_width = (ui.available_width() - 165.0).clamp(65.0, 170.0);
-    if width < 820.0 {
-        ui.horizontal_wrapped(|ui| presets(ui, camera));
-    }
     section_eyebrow(ui, "Camera");
     let row = |ui: &mut Ui, name: &str, slider: Slider<'_>| {
         ui.horizontal(|ui| {
@@ -545,6 +679,111 @@ mod tests {
     use egui::{Event, Pos2, RawInput, TextureId, pos2};
 
     #[test]
+    fn presets_preserve_pan_and_interpolate_over_the_short_arc() {
+        let start = Camera3D {
+            orbit_deg: 350.0,
+            target_x_km: -17.0,
+            target_y_km: 35.0,
+            target_z_km: 1.0,
+            ..Default::default()
+        };
+        let choices = camera_presets(start);
+        assert_eq!(
+            choices.map(|(label, _)| label),
+            ["Hook", "Vault", "Top-Down", "Side"]
+        );
+        for (_, target) in choices {
+            assert_eq!(target.target_x_km, start.target_x_km);
+            assert_eq!(target.target_y_km, start.target_y_km);
+            assert!((5.0..=85.0).contains(&target.tilt_deg));
+            assert!((30.0..=520.0).contains(&target.distance_km));
+        }
+        let target = choices[2].1;
+        let motion = CameraTransition {
+            start,
+            target,
+            started: 1.0,
+        };
+        let mut camera = start;
+        assert!(motion.advance(1.0, &mut camera));
+        assert_eq!(camera, start);
+        assert!(motion.advance(1.125, &mut camera));
+        assert!((355.0..360.0).contains(&camera.orbit_deg));
+        for (value, a, b) in [
+            (camera.tilt_deg, start.tilt_deg, target.tilt_deg),
+            (camera.distance_km, start.distance_km, target.distance_km),
+            (camera.target_z_km, start.target_z_km, target.target_z_km),
+        ] {
+            assert!((0.87..0.89).contains(&((value - a) / (b - a))));
+        }
+        let midway = camera;
+        assert!(motion.advance(1.125, &mut camera));
+        assert_eq!(camera, midway);
+        assert!(!motion.advance(1.25, &mut camera));
+        assert_eq!(camera, target);
+    }
+
+    #[test]
+    fn grabbing_then_dragging_stops_an_active_preset() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let mut camera = Camera3D::default();
+        let mut params = Volume3DParams::default();
+        let mut frame = |time, events| {
+            let input = RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 600.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                draw_volume_3d_panel(ui, &mut camera, &mut params, None, 0.0, false, "");
+            });
+            (camera, out)
+        };
+        let (start, out) = frame(0.0, vec![]);
+        let hook = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Hook" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (clicked, _) = frame(
+            0.01,
+            vec![
+                Event::PointerMoved(hook),
+                button(hook, true),
+                button(hook, false),
+            ],
+        );
+        assert_eq!(clicked, start);
+        let (moving, _) = frame(0.07, vec![]);
+        assert!(moving.distance_km < start.distance_km && moving.distance_km > 85.0);
+        let center = pos2(480.0, 300.0);
+        let (grabbed, _) = frame(
+            0.09,
+            vec![Event::PointerMoved(center), button(center, true)],
+        );
+        assert_eq!(grabbed, moving);
+        let end = center + vec2(40.0, 20.0);
+        let (dragged, _) = frame(0.11, vec![Event::PointerMoved(end)]);
+        assert_ne!(dragged.orbit_deg, moving.orbit_deg);
+        assert_eq!(dragged.distance_km, moving.distance_km);
+        frame(0.13, vec![button(end, false)]);
+        assert_eq!(frame(0.45, vec![]).0, dragged);
+    }
+
+    #[test]
     fn hud_preserves_the_full_scene_and_remembers_cutaway_positions() {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
@@ -603,6 +842,11 @@ mod tests {
         };
         let wide = vec2(1100.0, 700.0);
         let (_, labels) = frame(wide, None);
+        for label in [
+            "Hook", "Vault", "Top-Down", "Side", "0 km", "5 km", "10 km", "15 km",
+        ] {
+            assert!(labels.contains_key(label), "{label}");
+        }
         frame(wide, Some(labels["3D Controls"]));
         let (_, open) = frame(wide, None);
         assert!(open.contains_key("Orbit") && open.contains_key("Elevation"));
@@ -613,6 +857,9 @@ mod tests {
             let (_, labels) = frame(size, None);
             assert!(labels.contains_key("3D Controls"));
             assert!(labels.contains_key("Reset"));
+            for label in ["Hook", "Vault", "Top-Down", "Side"] {
+                assert!(labels.contains_key(label), "{label}");
+            }
         }
     }
 

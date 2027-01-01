@@ -15,8 +15,8 @@ use rs_map::{AlertKind, BasemapStyle, WeatherAlert};
 use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
 use crate::theme::*;
 use crate::ui_kit::{
-    badge_pill, glass_frame, paint_glass_panel, paint_pulse_dot, paint_sparkline, pill_button,
-    section_eyebrow, segmented_control, telemetry_chip,
+    badge_pill, glass_frame, paint_glass_panel, paint_sparkline, pill_button, section_eyebrow,
+    segmented_control, telemetry_chip,
 };
 
 /// Live engine snapshot. The host can also publish shared snapshots in egui temp data:
@@ -56,11 +56,42 @@ fn clipped_line(ui: &Ui, rect: Rect, label: &str, font: FontId, color: Color32) 
     );
 }
 
-fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand>, compact: bool) {
-    let accent = match state.feed_mode {
-        DataFeedMode::Live => ACCENT_EMERALD,
-        DataFeedMode::ArwenSim => ACCENT_AMBER,
-        DataFeedMode::Archive | DataFeedMode::Local => SKY,
+fn mode_beacon(ui: &Ui, center: egui::Pos2, accent: Color32, streaming: bool) {
+    let p = ui.painter();
+    if streaming {
+        // Feather the halo outwards while keeping the core sharp and stationary.
+        let phase = ui.input(|i| (i.time * std::f64::consts::PI).sin() as f32);
+        let radius = 10.0 + 1.5 * phase;
+        for step in 0..8 {
+            let t = step as f32 / 8.0;
+            p.circle_filled(
+                center,
+                egui::lerp(radius..=3.6, t),
+                accent.gamma_multiply((0.10 + 0.035 * phase) * (t + 0.15)),
+            );
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    p.circle_filled(center, 3.6, accent);
+    p.circle_filled(center, 1.8, accent.lerp_to_gamma(Color32::WHITE, 0.6));
+}
+
+fn command_island(
+    ui: &mut Ui,
+    state: &mut UiState,
+    cctx: &ChromeContext<'_>,
+    commands: &mut Vec<UiCommand>,
+    compact: bool,
+) {
+    let (mode_label, accent, streaming) = match state.feed_mode {
+        DataFeedMode::Live => (state.feed_mode.label(), ACCENT_EMERALD, true),
+        DataFeedMode::ArwenSim => match TimelineSource::for_frame(state, cctx.frame) {
+            TimelineSource::Nowcast => ("FLASHDA", ACCENT_AMBER, cctx.arwen_running),
+            _ => (state.feed_mode.label(), ACCENT_CYAN, cctx.arwen_running),
+        },
+        DataFeedMode::Archive => (state.feed_mode.label(), ACCENT_VIOLET, false),
+        DataFeedMode::Local => (state.feed_mode.label(), SKY, false),
     };
     let code = &state.current_site_id;
     let city = if code.eq_ignore_ascii_case("KTLX") {
@@ -87,12 +118,11 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
         Stroke::new(1.0, accent.gamma_multiply(0.32)),
         StrokeKind::Inside,
     );
-    paint_pulse_dot(
-        p,
+    mode_beacon(
+        ui,
         site.left_center() + vec2(13.0, 0.0),
-        3.6,
         accent,
-        ui.input(|i| i.time),
+        streaming || state.playing,
     );
     let mut line = site.shrink2(vec2(5.0, 0.0));
     line.min.x += 19.0;
@@ -104,7 +134,7 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
         TEXT_PRIMARY,
     );
     let badge = if compact || city.is_empty() {
-        state.feed_mode.label()
+        mode_label
     } else {
         &city
     };
@@ -130,8 +160,9 @@ fn command_island(ui: &mut Ui, state: &mut UiState, commands: &mut Vec<UiCommand
             "Open ArWen Studio (A) or FlashDA Nowcast (F)",
         ),
     ] {
-        let button =
-            pill_button(ui, mode.label(), state.feed_mode == mode, accent).on_hover_text(hint);
+        let active = state.feed_mode == mode;
+        let label = if active { mode_label } else { mode.label() };
+        let button = pill_button(ui, label, active, accent).on_hover_text(hint);
         if button.clicked() {
             match mode {
                 DataFeedMode::Live => commands.push(UiCommand::FetchLiveNow),
@@ -326,7 +357,7 @@ pub fn draw_top_bar(
         .fixed_pos(pos2(14.0, 12.0))
         .show(ctx, |ui| {
             island_row(ui, compact, |ui| {
-                command_island(ui, state, commands, compact)
+                command_island(ui, state, cctx, commands, compact)
             })
         });
     let right = Area::new(Id::new("hud_top_right"))
@@ -334,6 +365,10 @@ pub fn draw_top_bar(
         .show(ctx, |ui| {
             island_row(ui, compact, |ui| tool_dock(ui, state, cctx, commands))
         });
+    // The host skips draw_right_drawer while closed. Prime the next entrance here.
+    if !state.show_right_drawer {
+        ctx.animate_bool_with_time(Id::new("right_inspector_slide"), false, 0.0);
+    }
     // Optional badges and compact spacing can change the previous pass's anchor.
     if (right.response.rect.right() - (ctx.content_rect().right() - 14.0)).abs() > 1.0 {
         ctx.request_discard("Align radar tools");
@@ -1142,19 +1177,46 @@ fn overlay_settings(ui: &mut Ui, state: &mut UiState) {
     }
 
     section_eyebrow(ui, "Tactical raster");
-    segmented_control(
-        ui,
-        "tactical_raster",
+    use TacticalRasterLayer::*;
+    for row in [
         &[
             (None, "Off"),
-            (Some(TacticalRasterLayer::FlashDaDeltaDbz), "ΔdBZ"),
-            (Some(TacticalRasterLayer::ProbRefl45), "P(45)"),
-            (Some(TacticalRasterLayer::ProbUh75), "P(UH75)"),
-            (Some(TacticalRasterLayer::TornadogenesisIndex), "TPI"),
+            (Some(FlashDaDeltaDbz), "ΔdBZ"),
+            (Some(FlashDaDeltaUpdraft), "Δw"),
+            (Some(FlashDaSpreadDbz), "Spread"),
+            (Some(ProbRefl45), "P(45)"),
+        ][..],
+        &[
+            (Some(ProbUh75), "P(UH75)"),
+            (Some(VortTilting), "Tilt"),
+            (Some(VortStretching), "Stretch"),
+            (Some(TornadogenesisIndex), "TPI"),
         ],
-        &mut state.active_tactical_layer,
-        SKY,
-    );
+    ] {
+        ui.horizontal(|ui| {
+            let gap = 4.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.spacing_mut().button_padding = vec2(3.0, 2.0);
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = GLASS_PILL;
+            let width = (ui.available_width() + gap) / row.len() as f32 - gap;
+            for &(layer, label) in row {
+                let selected = state.active_tactical_layer == layer;
+                let pill = egui::Button::new(RichText::new(label).size(11.5))
+                    .selected(selected)
+                    .corner_radius(11.0);
+                let response = ui.add_sized([width, 22.0], pill).on_hover_ui(|ui| {
+                    match layer {
+                        None => ui.label("Hide the tactical raster"),
+                        Some(layer) if layer.unit().is_empty() => ui.label(layer.label()),
+                        Some(layer) => ui.label(format!("{} ({})", layer.label(), layer.unit())),
+                    };
+                });
+                if response.clicked() {
+                    state.active_tactical_layer = layer;
+                }
+            }
+        });
+    }
 }
 
 fn export_controls(ui: &mut Ui, commands: &mut Vec<UiCommand>) {
@@ -1586,6 +1648,12 @@ pub fn draw_right_drawer(
     cctx: &mut ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
 ) {
+    let ctx = ui.ctx();
+    let slide = ctx.animate_bool_with_time(
+        Id::new("right_inspector_slide"),
+        state.show_right_drawer,
+        0.15,
+    );
     if !state.show_right_drawer {
         return;
     }
@@ -1594,10 +1662,14 @@ pub fn draw_right_drawer(
     } else {
         150.0
     };
-    let height = (ui.ctx().content_rect().height() - bottom_gap).max(90.0);
+    let height = (ctx.content_rect().height() - bottom_gap).max(90.0);
+    let offset = 32.0 * (1.0 - slide).powi(3);
     Area::new(Id::new("hud_inspector"))
-        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 66.0))
-        .show(ui.ctx(), |ui| {
+        .anchor(Align2::RIGHT_TOP, vec2(-14.0 + offset, 66.0))
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(slide);
             ui.set_width(316.0);
             ui.set_max_height(height);
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -1734,7 +1806,9 @@ mod tests {
                         self.state.arwen_modal_open |= action.open_studio;
                     }
                     draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
-                    draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+                    if self.state.show_right_drawer {
+                        draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+                    }
                     assert_eq!(map, ui.available_rect_before_wrap());
                     crate::toasts::draw_toasts(
                         ui.ctx(),
@@ -1819,6 +1893,7 @@ mod tests {
                 hud.screen.center_bottom() - vec2(0.0, 14.0)
             );
             assert_eq!(sheet.width(), 316.0);
+            assert_eq!(sheet.right_top(), pos2(width - 14.0, 66.0));
             assert!(sheet.height() <= hud.screen.height() - 150.0);
             for label in [
                 "KTLX",
@@ -1911,7 +1986,138 @@ mod tests {
     }
 
     #[test]
-    fn inspector_selects_tactical_layers_and_dispatches_capture_actions() {
+    fn mode_beacon_tracks_source_and_playback_without_crowding_the_dock() {
+        let mut hud = Hud::new(960.0);
+        hud.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        hud.state.da_hud_open = true;
+        for (mode, source, label, accent, playing, pulse) in [
+            (
+                DataFeedMode::Live,
+                "LIVE",
+                "LIVE",
+                ACCENT_EMERALD,
+                false,
+                true,
+            ),
+            (
+                DataFeedMode::ArwenSim,
+                "ArWen Nowcast +5m",
+                "FLASHDA",
+                ACCENT_AMBER,
+                false,
+                true,
+            ),
+            (
+                DataFeedMode::ArwenSim,
+                "ArWen WRF",
+                "ARWEN",
+                ACCENT_CYAN,
+                false,
+                true,
+            ),
+            (
+                DataFeedMode::Archive,
+                "OBS",
+                "ARCHIVE",
+                ACCENT_VIOLET,
+                false,
+                false,
+            ),
+            (
+                DataFeedMode::Archive,
+                "OBS",
+                "ARCHIVE",
+                ACCENT_VIOLET,
+                true,
+                true,
+            ),
+        ] {
+            hud.state.feed_mode = mode;
+            hud.frame.source_label = source.into();
+            hud.state.playing = playing;
+            let out = hud.settle();
+            let left = hud.area("hud_top_left");
+            let right = hud.area("hud_top_right");
+            assert!(
+                left.right() + 8.0 <= right.left(),
+                "{label} {left:?} {right:?}"
+            );
+            assert!(left.contains_rect(text_rect(&out, label)));
+            let core = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(c) if left.contains(c.center) && c.fill == accent => Some(c),
+                    _ => None,
+                })
+                .unwrap();
+            let halo = out.shapes.iter().any(|s| {
+                matches!(&s.shape,
+                Shape::Circle(c) if c.center == core.center && c.radius > core.radius)
+            });
+            assert_eq!(halo, pulse, "{label}");
+        }
+    }
+
+    #[test]
+    fn inspector_glides_into_place_and_accepts_clicks_during_entry() {
+        let mut hud = Hud::new(960.0);
+        hud.settle();
+        let anchor = pos2(hud.screen.right() - 14.0, 66.0);
+        for _ in 0..2 {
+            hud.state.show_right_drawer = true;
+            let out = hud.settle();
+            let entering = hud.area("hud_inspector");
+            assert!(entering.right() > anchor.x);
+            hud.click_at(text_rect(&out, "Stretch").center());
+            assert_eq!(
+                hud.state.active_tactical_layer,
+                Some(TacticalRasterLayer::VortStretching)
+            );
+            for _ in 0..6 {
+                hud.render(vec![]);
+            }
+            assert_eq!(hud.area("hud_inspector").right_top(), anchor);
+            hud.state.active_tactical_layer = None;
+            hud.state.show_right_drawer = false;
+            hud.render(vec![]);
+        }
+    }
+
+    #[test]
+    fn inspector_selects_all_eight_tactical_layers_and_off() {
+        for width in [960.0, 1280.0, 1600.0, 2560.0] {
+            let mut hud = Hud::new(width);
+            hud.state.show_right_drawer = true;
+            let out = hud.settle();
+            let sheet = hud.area("hud_inspector");
+            let first = text_rect(&out, "Off");
+            let second = text_rect(&out, "P(UH75)");
+            assert!(first.bottom() < second.top());
+            for (label, expected) in [
+                ("ΔdBZ", Some(TacticalRasterLayer::FlashDaDeltaDbz)),
+                ("Δw", Some(TacticalRasterLayer::FlashDaDeltaUpdraft)),
+                ("Spread", Some(TacticalRasterLayer::FlashDaSpreadDbz)),
+                ("P(45)", Some(TacticalRasterLayer::ProbRefl45)),
+                ("P(UH75)", Some(TacticalRasterLayer::ProbUh75)),
+                ("Tilt", Some(TacticalRasterLayer::VortTilting)),
+                ("Stretch", Some(TacticalRasterLayer::VortStretching)),
+                ("TPI", Some(TacticalRasterLayer::TornadogenesisIndex)),
+                ("Off", None),
+            ] {
+                let rect = text_rect(&out, label);
+                assert!(sheet.contains_rect(rect), "{label} at {width}");
+                hud.click_at(rect.center());
+                assert_eq!(
+                    hud.state.active_tactical_layer, expected,
+                    "{label} at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_toggles_overlays_and_dispatches_capture_actions() {
         let mut hud = Hud::new(960.0);
         hud.state.show_right_drawer = true;
         let badges = hud.state.show_dualpol_badges;
@@ -1919,16 +2125,6 @@ mod tests {
         assert_ne!(hud.state.show_dualpol_badges, badges);
         hud.click("DA Telemetry (D)");
         assert!(hud.state.da_hud_open);
-        for (label, expected) in [
-            ("ΔdBZ", Some(TacticalRasterLayer::FlashDaDeltaDbz)),
-            ("P(45)", Some(TacticalRasterLayer::ProbRefl45)),
-            ("P(UH75)", Some(TacticalRasterLayer::ProbUh75)),
-            ("TPI", Some(TacticalRasterLayer::TornadogenesisIndex)),
-            ("Off", None),
-        ] {
-            hud.click(label);
-            assert_eq!(hud.state.active_tactical_layer, expected);
-        }
         hud.click("Snapshot PNG (Ctrl+P)");
         hud.click("5m APNG Loop");
         hud.click("Run DA Cycle");

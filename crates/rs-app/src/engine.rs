@@ -175,7 +175,7 @@ enum EngineEvent {
         output: Box<FlashDaCycleOutput>,
         base: DateTime<Utc>,
         standalone: bool,
-        rapid: Option<Box<RapidRefreshScheduler>>,
+        rapid: Option<Box<rs_arwen::RapidCycleMetrics>>,
     },
     RapidFailed(String),
     ArwenExported(usize),
@@ -270,6 +270,7 @@ struct ObsRequest {
     rx: Receiver<EngineEvent>,
     cancel: Arc<AtomicBool>,
     received: bool,
+    live: bool,
 }
 
 impl Drop for ObsRequest {
@@ -918,6 +919,7 @@ impl RadarEngine {
             rx,
             cancel: cancel.clone(),
             received: false,
+            live: matches!(window, ObsWindow::Live),
         });
         state.status_banner = format!("Matching {site} NEXRAD scans to ArWen…");
         let ctx = self.repaint_ctx.clone();
@@ -1118,9 +1120,15 @@ impl RadarEngine {
         }
     }
 
-    /// Drain background worker events without blocking the UI thread and schedule quiet
-    /// 20-second LIVE chunk refreshes when `DataFeedMode::Live` is active.
+    /// Drain worker events and schedule quiet live polls for the display or a live forecast.
     pub fn poll_events(&mut self, state: &mut UiState) {
+        // A poll can replay a volume or deliver several at once. Keep only the newest
+        // advance of the observation clock and start at most one job after the drain.
+        let previous = self.obs_ring.frames().last().map(|f| f.timestamp_utc);
+        let mut newest_live = None;
+        let mut note_live_scan = |frame: &CompactFrame| {
+            newest_live = newest_live.max(Some(frame.timestamp_utc));
+        };
         while let Some(event) = self
             .rx_events
             .try_recv()
@@ -1135,6 +1143,9 @@ impl RadarEngine {
                     {
                         self.obs_ring.clear();
                         request.received = true;
+                        if request.live {
+                            note_live_scan(&frame);
+                        }
                     }
                     self.obs_ring.push_chronological(frame);
                 }
@@ -1216,11 +1227,11 @@ impl RadarEngine {
                         nowcast_frames,
                     } = *output;
                     let is_rapid = rapid.is_some();
-                    let title = if let Some(scheduler) = rapid {
+                    let title = if let Some(metrics) = rapid {
                         self.rapid_pending = false;
-                        self.rapid_scheduler = *scheduler;
+                        // The UI may have changed the settings while this cycle ran.
+                        self.rapid_scheduler.metrics = *metrics;
                         state.rapid_cycle_metrics = self.rapid_scheduler.metrics.clone();
-                        state.da_hud_open = true;
                         "Rapid FlashDA Complete"
                     } else {
                         "FlashDA + 4DEnVar Complete"
@@ -1305,6 +1316,11 @@ impl RadarEngine {
                     focus_site,
                     jump_to_last,
                 } => {
+                    if state.feed_mode == DataFeedMode::Live
+                        && let Some(frame) = frames.last()
+                    {
+                        note_live_scan(frame);
+                    }
                     self.obs_ring.replace_all(frames.clone());
                     self.ring.replace_all(frames);
                     self.detection_cache_key = None;
@@ -1333,6 +1349,17 @@ impl RadarEngine {
                     jump_to_new,
                     clear_ring_first,
                 } => {
+                    // Recent-loop downloads also use Live mode, but carry batch progress.
+                    if progress.is_none()
+                        && matches!(state.feed_mode, DataFeedMode::Live | DataFeedMode::ArwenSim)
+                    {
+                        note_live_scan(&frame);
+                    }
+                    // Quiet polls during a forecast update OBS without touching the model timeline.
+                    if state.feed_mode == DataFeedMode::ArwenSim {
+                        self.obs_ring.push_chronological(frame);
+                        continue;
+                    }
                     if clear_ring_first {
                         self.obs_ring.clear();
                         self.ring.clear();
@@ -1373,6 +1400,19 @@ impl RadarEngine {
                     state.status_banner = format!("Error: {err}");
                 }
             }
+        }
+
+        if let Some(time) = newest_live
+            && previous.is_none_or(|prev| time > prev)
+            && self.rapid_session_ready(state)
+            && let Some(scan) = self.obs_ring.frames().last()
+            && scan.timestamp_utc == time
+            && !scan.is_arwen_model()
+            && !scan.sweeps.is_empty()
+            && self.rapid_scheduler.should_trigger(scan.timestamp_utc)
+            && rs_ingest::find_site(&scan.site_id).is_some_and(|s| s.network == SiteNetwork::Wsr88d)
+        {
+            self.trigger_rapid_cycle(state);
         }
 
         if self.arwen_status.running {
@@ -1575,10 +1615,10 @@ impl RadarEngine {
         self.refresh_tracks(state);
         self.refresh_science_overlays(state);
 
-        // Quietly poll LIVE chunks every 20 seconds when in Live mode and idle.
-        if state.feed_mode == DataFeedMode::Live
-            && state.loading_progress.is_none()
+        // ArWen owns the display during a run, so keep its live radar input flowing separately.
+        if state.loading_progress.is_none()
             && self.last_live_poll.elapsed() >= LIVE_POLL_INTERVAL
+            && (state.feed_mode == DataFeedMode::Live || self.should_poll_rapid_obs(state))
             && self
                 .live_poll_in_flight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1600,7 +1640,12 @@ impl RadarEngine {
         match cmd {
             UiCommand::FetchMatchingObsForSim => self.fetch_matching_obs_for_sim(state),
             UiCommand::StartArwenSim => self.start_arwen(state),
-            UiCommand::TriggerRapidDaCycle => self.trigger_rapid_cycle(state),
+            UiCommand::TriggerRapidDaCycle => {
+                self.trigger_rapid_cycle(state);
+                if self.rapid_pending {
+                    state.da_hud_open = true;
+                }
+            }
             UiCommand::ExportSnapshotPng => self.export_image(state, false),
             UiCommand::ExportNowcastLoopApng => self.export_image(state, true),
             UiAction::LaunchFlashDaNowcast => {
@@ -2363,7 +2408,7 @@ impl RadarEngine {
         state.last_da_increments = None;
         self.da_bounds = None;
         self.clear_tactical_raster();
-        self.rapid_scheduler = RapidRefreshScheduler::default();
+        self.rapid_scheduler.metrics = Default::default();
         state.rapid_cycle_metrics = Default::default();
         self.dualpol.select(None, &mut state.dualpol_report);
         self.current_meso_grid = None;
@@ -3192,6 +3237,54 @@ impl RadarEngine {
         );
     }
 
+    /// Apply the studio settings without restarting the current domain's scan clock.
+    pub fn set_rapid_cycle_config(&mut self, cfg: rs_arwen::RapidCycleConfig) {
+        if self.rapid_scheduler.config != cfg {
+            self.rapid_scheduler.config = RapidRefreshScheduler::new(cfg).config;
+        }
+    }
+
+    /// Wall-clock estimate for the HUD. Actual eligibility uses the incoming scan's UTC.
+    pub fn rapid_cycle_next_secs(&self) -> Option<u32> {
+        self.rapid_cycle_next_secs_at(Utc::now())
+    }
+
+    fn rapid_cycle_next_secs_at(&self, now: DateTime<Utc>) -> Option<u32> {
+        let cfg = self.rapid_scheduler.config;
+        if !cfg.enabled {
+            return None;
+        }
+        let Some(last) = self.rapid_scheduler.metrics.last_cycle_utc else {
+            return Some(0);
+        };
+        let elapsed = (now - last).num_seconds();
+        let remaining = cfg.min_cycle_interval_secs.saturating_add_signed(-elapsed);
+        Some(u32::try_from(remaining).unwrap_or(u32::MAX))
+    }
+
+    fn rapid_session_ready(&self, state: &UiState) -> bool {
+        self.rapid_scheduler.config.enabled
+            && state.arwen_config.flash_da.enabled
+            && (self.arwen_status.running || state.da_hud_open)
+            && self.current_wrf_state.is_some()
+            && !self.rapid_pending
+            && !self.arwen_status.da.active
+    }
+
+    fn should_poll_rapid_obs(&self, state: &UiState) -> bool {
+        state.feed_mode == DataFeedMode::ArwenSim
+            && self.rapid_session_ready(state)
+            && self.obs_request.is_none()
+            && state.arwen_config.launch_mode != ArwenLaunchMode::ReanalysisHistorical
+            && state
+                .arwen_config
+                .reanalysis_cycle_utc
+                .trim()
+                .eq_ignore_ascii_case("latest")
+            && rs_ingest::find_site(&state.current_site_id)
+                .is_some_and(|s| s.network == SiteNetwork::Wsr88d)
+    }
+
     fn trigger_rapid_cycle(&mut self, state: &mut UiState) {
         if self.rapid_pending || self.arwen_status.da.active {
             self.toast(
@@ -3279,7 +3372,7 @@ impl RadarEngine {
                     output: Box::new(output),
                     base: job.base,
                     standalone: false,
-                    rapid: Some(Box::new(scheduler)),
+                    rapid: Some(Box::new(scheduler.metrics)),
                 });
                 ctx.request_repaint();
             },
@@ -4712,6 +4805,161 @@ mod tests {
     }
 
     #[test]
+    fn rapid_config_preserves_the_scan_clock_and_history() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        let last = Utc::now();
+        let metrics = &mut engine.rapid_scheduler.metrics;
+        metrics.completed_cycles = 1;
+        metrics.last_cycle_utc = Some(last);
+        metrics.bg_dbz_rms_history.push(4.0);
+        metrics.an_dbz_rms_history.push(2.0);
+        metrics.total_cycle_ms_history.push(12.0);
+        let mut cfg = engine.rapid_scheduler.config;
+        cfg.enabled = false;
+        cfg.adaptive_core_localization = false;
+        engine.set_rapid_cycle_config(cfg);
+        engine.set_rapid_cycle_config(cfg);
+        assert_eq!(engine.rapid_cycle_next_secs(), None);
+        cfg.enabled = true;
+        engine.set_rapid_cycle_config(cfg);
+        assert_eq!(engine.rapid_scheduler.config, cfg);
+        let metrics = &engine.rapid_scheduler.metrics;
+        assert_eq!(metrics.completed_cycles, 1);
+        assert_eq!(metrics.last_cycle_utc, Some(last));
+        assert_eq!(metrics.bg_dbz_rms_history, [4.0]);
+        assert_eq!(metrics.an_dbz_rms_history, [2.0]);
+        assert_eq!(metrics.total_cycle_ms_history, [12.0]);
+        engine.switch_feed(&mut state);
+        assert_eq!(engine.rapid_scheduler.config, cfg);
+        assert_eq!(engine.rapid_scheduler.metrics.last_cycle_utc, None);
+    }
+
+    #[test]
+    fn rapid_countdown_uses_the_configured_interval_and_stops_at_zero() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        assert_eq!(engine.rapid_cycle_next_secs(), Some(0));
+        let last = DateTime::UNIX_EPOCH;
+        engine.rapid_scheduler.metrics.last_cycle_utc = Some(last);
+        for (elapsed, expected) in [(0, 300), (123, 177), (299, 1), (300, 0), (301, 0)] {
+            let now = last + chrono::Duration::seconds(elapsed);
+            assert_eq!(engine.rapid_cycle_next_secs_at(now), Some(expected));
+        }
+        engine.set_rapid_cycle_config(rs_arwen::RapidCycleConfig {
+            min_cycle_interval_secs: 90,
+            ..Default::default()
+        });
+        assert_eq!(engine.rapid_cycle_next_secs_at(last), Some(90));
+        assert_eq!(engine.rapid_cycle_next_secs(), Some(0));
+    }
+
+    fn wait_for_rapid_cycle(engine: &mut RadarEngine, state: &mut UiState) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while engine.rapid_pending {
+            assert!(Instant::now() < deadline);
+            engine.poll_events(state);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn live_observation(time: DateTime<Utc>) -> EngineEvent {
+        EngineEvent::PushFrame {
+            frame: Arc::new(flash_observation(time)),
+            progress: None,
+            jump_to_new: true,
+            clear_ring_first: false,
+        }
+    }
+
+    #[test]
+    fn auto_cycle_requires_a_live_scan_and_an_enabled_session() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        let wrf = test_wrf();
+        let base = wrf.timestamp_utc;
+        engine.current_wrf_state = Some(wrf);
+        let check_skipped = |engine: &mut RadarEngine, state: &mut UiState, minutes| {
+            let time = base + chrono::Duration::minutes(minutes);
+            engine.tx_events.send(live_observation(time)).unwrap();
+            engine.poll_events(state);
+            assert!(!engine.rapid_pending);
+            assert_eq!(state.rapid_cycle_metrics.completed_cycles, 0);
+        };
+        state.feed_mode = DataFeedMode::Live;
+        check_skipped(&mut engine, &mut state, 0);
+        state.da_hud_open = true;
+        state.arwen_config.flash_da.enabled = false;
+        check_skipped(&mut engine, &mut state, 5);
+        state.arwen_config.flash_da.enabled = true;
+        engine.set_rapid_cycle_config(rs_arwen::RapidCycleConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        check_skipped(&mut engine, &mut state, 10);
+        engine.set_rapid_cycle_config(Default::default());
+        // Enabling cycling does not make a replayed scan fresh.
+        check_skipped(&mut engine, &mut state, 10);
+        state.feed_mode = DataFeedMode::Archive;
+        check_skipped(&mut engine, &mut state, 15);
+        state.feed_mode = DataFeedMode::ArwenSim;
+        assert!(engine.should_poll_rapid_obs(&state));
+        state.arwen_config.launch_mode = ArwenLaunchMode::ReanalysisHistorical;
+        assert!(!engine.should_poll_rapid_obs(&state));
+    }
+
+    #[test]
+    fn live_scans_auto_cycle_only_after_five_minutes_of_scan_time() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        let wrf = test_wrf();
+        let base = wrf.timestamp_utc;
+        engine.current_wrf_state = Some(wrf);
+        state.feed_mode = DataFeedMode::Live;
+        state.da_hud_open = true;
+        state.arwen_config.flash_da.nowcast_lead_minutes = 10;
+        let tx = engine.tx_events.clone();
+        tx.send(EngineEvent::ReplaceFrames {
+            frames: vec![Arc::new(flash_observation(base))],
+            status: String::new(),
+            focus_site: false,
+            jump_to_last: true,
+        })
+        .unwrap();
+        engine.poll_events(&mut state);
+        assert!(engine.rapid_pending);
+        // A settings change during the worker must survive completion.
+        let mut cfg = engine.rapid_scheduler.config;
+        cfg.blend_surface_barnes = false;
+        engine.set_rapid_cycle_config(cfg);
+        wait_for_rapid_cycle(&mut engine, &mut state);
+        assert_eq!(engine.rapid_scheduler.config, cfg);
+        assert_eq!(state.rapid_cycle_metrics.last_cycle_utc, Some(base));
+
+        state.feed_mode = DataFeedMode::ArwenSim;
+        state.da_hud_open = false;
+        engine.arwen_status.running = true;
+        engine.ring.replace_all(engine.sim_ring.frames().to_vec());
+        let first_lead = engine.ring.get(0).unwrap().id;
+        for seconds in [0, 299, 298, 300] {
+            let time = base + chrono::Duration::seconds(seconds);
+            tx.send(live_observation(time)).unwrap();
+            engine.poll_events(&mut state);
+            assert_eq!(engine.rapid_pending, seconds == 300);
+            assert_eq!(engine.ring.get(0).unwrap().id, first_lead);
+            assert_eq!(state.rapid_cycle_metrics.completed_cycles, 1);
+        }
+        wait_for_rapid_cycle(&mut engine, &mut state);
+        assert!(!state.da_hud_open);
+        assert_eq!(state.rapid_cycle_metrics.completed_cycles, 2);
+        assert_eq!(
+            state.rapid_cycle_metrics.last_cycle_utc,
+            Some(base + chrono::Duration::minutes(5))
+        );
+        assert_ne!(engine.ring.get(0).unwrap().id, first_lead);
+    }
+
+    #[test]
     fn rapid_cycles_keep_history_blend_stations_and_reject_replayed_scans() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
@@ -4738,12 +4986,7 @@ mod tests {
                 .obs_ring
                 .push_chronological(Arc::new(flash_observation(time)));
             engine.execute_command(UiCommand::TriggerRapidDaCycle, &mut state, &ctx);
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while engine.rapid_pending {
-                assert!(Instant::now() < deadline);
-                engine.poll_events(&mut state);
-                thread::sleep(Duration::from_millis(5));
-            }
+            wait_for_rapid_cycle(&mut engine, &mut state);
             assert_eq!(state.rapid_cycle_metrics.completed_cycles, cycle);
             assert_eq!(state.rapid_cycle_metrics.last_cycle_utc, Some(time));
             assert_eq!(state.rapid_cycle_metrics.surface_stations_blended, 1);
@@ -5189,6 +5432,7 @@ mod tests {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             received: false,
+            live: false,
         });
         let after = scan(330, "AWS");
         let before = scan(-90, "AWS");

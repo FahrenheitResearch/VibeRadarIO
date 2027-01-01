@@ -28,15 +28,70 @@ pub struct RhiPanelAction {
     pub params_changed: bool,
 }
 
+/// Physical samples of the displayed product, row-major from the ceiling down.
+pub struct RhiGrid<'a> {
+    pub size: [usize; 2],
+    pub values: &'a [f32],
+}
+
+impl RhiGrid<'_> {
+    fn sample(&self, plot: Rect, pos: Pos2) -> Option<f32> {
+        let [x, y] = grid_cell(self.size, plot, pos)?;
+        let [w, h] = self.size;
+        if w.checked_mul(h)? != self.values.len() {
+            return None;
+        }
+        self.values
+            .get(y * w + x)
+            .copied()
+            .filter(|v| v.is_finite())
+    }
+}
+
+/// The caller can pass the whole UI state for sounding data and attach the
+/// renderer's scalar grid without copying it. Texture-only callers still work.
+pub struct RhiInputs<'a> {
+    pub params: &'a mut CrossSectionParams,
+    pub freezing_km: Option<f32>,
+    pub grid: Option<RhiGrid<'a>>,
+}
+
+impl<'a> From<&'a mut CrossSectionParams> for RhiInputs<'a> {
+    fn from(params: &'a mut CrossSectionParams) -> Self {
+        Self {
+            params,
+            freezing_km: None,
+            grid: None,
+        }
+    }
+}
+
+impl<'a> From<&'a mut crate::state::UiState> for RhiInputs<'a> {
+    fn from(state: &'a mut crate::state::UiState) -> Self {
+        Self {
+            freezing_km: state
+                .active_sharp_analysis
+                .as_ref()
+                .map(|a| a.freezing_level_m / 1000.0),
+            ..Self::from(&mut state.rhi_params)
+        }
+    }
+}
+
 /// Draw before the map's central panel. The caller owns line selection and texture rendering.
-pub fn draw_rhi_dock(
+pub fn draw_rhi_dock<'a>(
     ui: &mut egui::Ui,
     line: Option<CrossSectionLine>,
-    params: &mut CrossSectionParams,
+    inputs: impl Into<RhiInputs<'a>>,
     texture: Option<egui::TextureId>,
     render_us: f64,
     using_cuda: bool,
 ) -> RhiPanelAction {
+    let RhiInputs {
+        params,
+        freezing_km,
+        grid,
+    } = inputs.into();
     // The engine uploads the slice after layout, including on the first frame.
     if ui.ctx().plugin_opt::<SliceTexture>().is_none() {
         ui.ctx().add_plugin(SliceTexture {
@@ -163,14 +218,25 @@ pub fn draw_rhi_dock(
             let ceiling = params.max_height_km.max(1.0);
             draw_altitudes(&painter, plot, ceiling);
             draw_distances(&painter, plot, km);
+            let painter = painter.with_clip_rect(plot);
+            draw_levels(&painter, plot, ceiling, freezing_km);
             if let Some(pos) = response.hover_pos().filter(|p| plot.contains(*p)) {
                 response.on_hover_cursor(egui::CursorIcon::Crosshair);
-                let sample = texture.filter(|_| !action.params_changed).and_then(|id| {
-                    ui.ctx()
-                        .plugin::<SliceTexture>()
-                        .lock()
-                        .pixel(id, plot, pos)
-                });
+                let sample = if action.params_changed {
+                    None
+                } else if let Some(grid) = &grid {
+                    grid.sample(plot, pos).map(Reading::Measured)
+                } else {
+                    texture
+                        .and_then(|id| {
+                            ui.ctx()
+                                .plugin::<SliceTexture>()
+                                .lock()
+                                .pixel(id, plot, pos)
+                        })
+                        .and_then(|color| palette_estimate(params.product, color))
+                        .map(Reading::Estimated)
+                };
                 draw_probe(&painter, plot, pos, km, ceiling, params.product, sample);
             }
         });
@@ -259,39 +325,65 @@ fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
             TEXT_SECONDARY,
         );
     }
+}
 
-    // These are approximate levels, not temperatures sampled from a sounding.
+fn freezing_level(km: Option<f32>, ceiling: f32) -> (f32, bool) {
+    match km {
+        Some(km) if km.is_finite() && km > 0.0 && km <= ceiling => (km, false),
+        _ => (3.8, true),
+    }
+}
+
+fn draw_levels(painter: &Painter, plot: Rect, ceiling: f32, freezing_km: Option<f32>) {
+    let (frz, fallback) = freezing_level(freezing_km, ceiling);
+    let prefix = if fallback { "~" } else { "" };
+    let pixel = painter.pixels_per_point().recip();
+    let mut freezing_tag = Rect::NOTHING;
     for (km, label, color) in [
-        (3.5, "0°C Freezing  ~3.5 km", ACCENT_CYAN),
-        (6.5, "-20°C Hail Growth Zone  ~6.5 km", ACCENT_WARN_SVR),
+        (frz, format!("0 C FRZ  {prefix}{frz:.2} km"), ACCENT_CYAN),
+        (
+            6.5,
+            "-20°C Hail Growth Zone  ~6.5 km".into(),
+            ACCENT_WARN_SVR,
+        ),
     ] {
         if km > ceiling {
             continue;
         }
-        let y = y_at(km);
-        painter.extend(egui::Shape::dashed_line(
-            &[pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(pixel, color.gamma_multiply(0.55)),
-            6.0,
-            5.0,
-        ));
-        let text = painter.layout_no_wrap(label.into(), FontId::monospace(10.5), color);
-        if plot.width() < text.size().x + 14.0 || plot.height() < 52.0 {
+        let y = plot.bottom() - plot.height() * (km / ceiling);
+        // Keep the sounding reference legible if the nominal hail level coincides.
+        if color == ACCENT_WARN_SVR && (km - frz).abs() * plot.height() / ceiling < 2.0 * pixel {
             continue;
         }
-        // Separate the labels on short docks while keeping the lines at their true heights.
-        let gap = (16.0 - 3.0 * plot.height() / ceiling).max(0.0) * 0.5;
-        let center_y = (if km < 5.0 { y + gap } else { y - gap }).min(plot.bottom() - 8.0);
-        let rect =
-            Align2::RIGHT_CENTER.anchor_size(pos2(plot.right() - 5.0, center_y), text.size());
+        painter.extend(egui::Shape::dashed_line(
+            &[pos2(plot.left(), y), pos2(plot.right(), y)],
+            Stroke::new(pixel, color.gamma_multiply(0.82)),
+            6.0,
+            4.0,
+        ));
+        let text = painter.layout_no_wrap(label, FontId::monospace(10.5), color);
+        let size = text.size() + vec2(10.0, 4.0);
+        if plot.width() < size.x + 8.0 || plot.height() < size.y {
+            continue;
+        }
+        let top = (y - size.y * 0.5).clamp(plot.top(), plot.bottom() - size.y);
+        let mut tag = Rect::from_min_size(pos2(plot.right() - size.x - 4.0, top), size);
+        if color == ACCENT_CYAN {
+            freezing_tag = tag.expand(2.0);
+        } else if tag.intersects(freezing_tag) {
+            tag = tag.translate(vec2(freezing_tag.left() - tag.right(), 0.0));
+            if tag.left() < plot.left() {
+                continue;
+            }
+        }
         painter.rect(
-            rect.expand2(vec2(4.0, 1.0)),
+            tag,
             RADIUS_CHIP,
             GLASS_PILL,
-            Stroke::new(pixel, color.gamma_multiply(0.4)),
+            Stroke::new(pixel, color.gamma_multiply(0.45)),
             egui::StrokeKind::Inside,
         );
-        painter.galley(rect.min, text, color);
+        painter.galley(tag.min + vec2(5.0, 2.0), text, color);
     }
 }
 
@@ -386,15 +478,23 @@ impl egui::Plugin for SliceTexture {
 impl SliceTexture {
     fn pixel(&self, id: egui::TextureId, plot: Rect, pos: Pos2) -> Option<Color32> {
         let (stored, image) = self.image.as_ref()?;
-        let [w, h] = image.size;
-        if id != *stored || w == 0 || h == 0 {
+        if id != *stored {
             return None;
         }
-        let uv = (pos - plot.min) / plot.size();
-        let x = ((uv.x * w as f32) as usize).min(w - 1);
-        let y = ((uv.y * h as f32) as usize).min(h - 1);
+        let [x, y] = grid_cell(image.size, plot, pos)?;
         Some(image[(x, y)])
     }
+}
+
+fn grid_cell([w, h]: [usize; 2], plot: Rect, pos: Pos2) -> Option<[usize; 2]> {
+    if w == 0 || h == 0 || !plot.is_positive() || !plot.contains(pos) {
+        return None;
+    }
+    let uv = (pos - plot.min) / plot.size();
+    Some([
+        ((uv.x * w as f32) as usize).min(w - 1),
+        ((uv.y * h as f32) as usize).min(h - 1),
+    ])
 }
 
 // The displayed palette is quantized. Mark estimates explicitly and reject
@@ -434,6 +534,30 @@ fn palette_estimate(product: Product, pixel: Color32) -> Option<f32> {
     (error <= 3).then_some(value)
 }
 
+enum Reading {
+    Measured(f32),
+    Estimated(f32),
+}
+
+fn probe_card(plot: Rect, pos: Pos2, size: egui::Vec2) -> Rect {
+    let size = size.min(plot.size());
+    let place = |at: f32, lo: f32, hi: f32, length: f32| {
+        let offset = if at + length + 12.0 <= hi {
+            12.0
+        } else {
+            -length - 12.0
+        };
+        (at + offset).max(lo).min((hi - length).max(lo))
+    };
+    Rect::from_min_size(
+        pos2(
+            place(pos.x, plot.left(), plot.right(), size.x),
+            place(pos.y, plot.top(), plot.bottom(), size.y),
+        ),
+        size,
+    )
+}
+
 fn draw_probe(
     painter: &Painter,
     plot: Rect,
@@ -441,50 +565,121 @@ fn draw_probe(
     km: f64,
     ceiling: f32,
     product: Product,
-    sample: Option<Color32>,
+    sample: Option<Reading>,
 ) {
     let distance = km * f64::from((pos.x - plot.left()) / plot.width());
     let altitude = ceiling * ((plot.bottom() - pos.y) / plot.height());
-    let stroke = Stroke::new(1.0 / painter.pixels_per_point(), TEXT_PRIMARY);
+    let pixel = painter.pixels_per_point().recip();
+    let stroke = Stroke::new(pixel, ACCENT_CYAN);
     painter.vline(pos.x, plot.y_range(), stroke);
     painter.hline(plot.x_range(), pos.y, stroke);
-    let value = match sample.and_then(|color| palette_estimate(product, color)) {
-        Some(v) if product == Product::CorrelationCoefficient => format!("~{v:.2}"),
-        Some(v) => format!("~{v:.1}"),
+    painter.circle(pos, 3.0, BG_CANVAS, stroke);
+
+    let value = match sample {
+        Some(Reading::Measured(v)) => format!("{v:.2}"),
+        Some(Reading::Estimated(v)) if product == Product::CorrelationCoefficient => {
+            format!("~{v:.2}")
+        }
+        Some(Reading::Estimated(v)) => format!("~{v:.1}"),
         None => "--".to_owned(),
     };
-    let reading = format!("{:<10}{value} {}", product.short_code(), product.unit());
-    let readout = painter.layout_no_wrap(reading, FontId::monospace(12.0), ACCENT_CYAN);
-    let text = painter.layout_no_wrap(
-        format!(
-            "Distance  {distance:.2} km\nAltitude  {altitude:.2} km / {:.0} ft AGL",
-            altitude * FEET_PER_KM
-        ),
-        FontId::monospace(12.0),
-        TEXT_PRIMARY,
-    );
-    let size = text.size() + vec2(0.0, readout.size().y);
-    let x = if pos.x < plot.center().x {
-        plot.right() - size.x - 10.0
-    } else {
-        plot.left() + 10.0
-    };
-    let clip = painter.clip_rect().shrink(6.0);
-    let x = x.min(clip.right() - size.x).max(clip.left());
-    let y = (plot.top() + 8.0)
-        .min(clip.bottom() - size.y)
-        .max(clip.top());
-    let rect = Rect::from_min_size(pos2(x, y), size);
-    let card = rect.expand2(vec2(6.0, 4.0));
+    let kft = altitude * FEET_PER_KM / 1000.0;
+    let fields = [
+        format!("Height {altitude:.2} km AGL ({kft:.2} kft)"),
+        format!("Range {distance:.2} km"),
+        format!("{} {value} {}", product.short_code(), product.unit()),
+    ];
+    let font = FontId::monospace(11.5);
+    let pad = vec2(8.0, 5.0);
+    let mut job = egui::text::LayoutJob::default();
+    let width = plot.width() - 2.0 * pad.x;
+    let mut row_width = 0.0;
+    for (i, field) in fields.iter().enumerate() {
+        let color = if i == 2 { ACCENT_CYAN } else { TEXT_PRIMARY };
+        let format = egui::TextFormat::simple(font.clone(), color);
+        let field_width = painter
+            .layout_no_wrap(field.clone(), font.clone(), color)
+            .size()
+            .x;
+        if i != 0 {
+            let sep = " · ";
+            let sep_width = painter
+                .layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED)
+                .size()
+                .x;
+            if row_width + sep_width + field_width > width {
+                job.append("\n", 0.0, format.clone());
+                row_width = 0.0;
+            } else {
+                job.append(sep, 0.0, egui::TextFormat::simple(font.clone(), TEXT_MUTED));
+                row_width += sep_width;
+            }
+        }
+        job.append(field, 0.0, format);
+        row_width += field_width;
+    }
+    let text = painter.layout_job(job);
+    let card = probe_card(plot, pos, text.size() + 2.0 * pad);
     paint_glass_panel(painter, card, RADIUS_CHIP, true);
-    painter.galley(rect.min + vec2(0.0, text.size().y), readout, ACCENT_CYAN);
-    painter.galley(rect.min, text, TEXT_PRIMARY);
+    painter
+        .with_clip_rect(card)
+        .galley(card.min + pad, text, TEXT_PRIMARY);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Event, FullOutput, RawInput, Shape, TextureId};
+
+    #[test]
+    fn scalar_probe_samples_top_down_and_keeps_card_inside_plot() {
+        let plot = Rect::from_min_size(pos2(30.0, 15.0), vec2(460.0, 120.0));
+        let grid = RhiGrid {
+            size: [3, 2],
+            values: &[1.25, 2.0, 3.5, f32::NAN, -4.75, 6.0],
+        };
+        assert_eq!(grid.sample(plot, plot.min), Some(1.25));
+        assert_eq!(grid.sample(plot, plot.right_top()), Some(3.5));
+        assert_eq!(grid.sample(plot, plot.left_bottom()), None);
+        assert_eq!(grid.sample(plot, plot.center()), Some(-4.75));
+        assert_eq!(grid.sample(plot, plot.max), Some(6.0));
+        assert_eq!(grid.sample(plot, Pos2::ZERO), None);
+        for pos in [
+            plot.min,
+            plot.max,
+            plot.right_top(),
+            plot.left_bottom(),
+            plot.center(),
+        ] {
+            for size in [vec2(310.0, 24.0), vec2(580.0, 160.0)] {
+                assert!(plot.contains_rect(probe_card(plot, pos, size)));
+            }
+        }
+    }
+
+    #[test]
+    fn freezing_reference_uses_sounding_and_rejects_invalid_heights() {
+        let mut state = crate::state::UiState::default();
+        state.active_sharp_analysis = Some(rs_core::SharpSoundingAnalysis {
+            freezing_level_m: 4250.0,
+            ..Default::default()
+        });
+        let km = RhiInputs::from(&mut state).freezing_km;
+        assert_eq!(freezing_level(km, 15.0), (4.25, false));
+        for bad in [None, Some(f32::NAN), Some(0.0), Some(-1.0), Some(15.1)] {
+            assert_eq!(freezing_level(bad, 15.0), (3.8, true));
+        }
+        let ctx = egui::Context::default();
+        let plot = Rect::from_min_size(pos2(12.0, 20.0), vec2(640.0, 150.0));
+        let out = ctx.run_ui(RawInput::default(), |ui| {
+            draw_levels(&ui.painter_at(plot), plot, 15.0, km);
+        });
+        assert!(has_text(&out, "0 C FRZ  4.25 km"));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::LineSegment { points, .. } if points[0] == pos2(plot.left(), 127.5)
+                && points[1].y == 127.5 && points[1].x < plot.right()
+        )));
+    }
 
     #[test]
     fn probe_tracks_slice_uploads_and_clamps_the_far_edge() {
@@ -592,7 +787,14 @@ mod tests {
         let texture = TextureId::User(42);
         let mut action = RhiPanelAction::default();
         let mut draw = |ui: &mut egui::Ui| {
-            action = draw_rhi_dock(ui, Some(line), &mut params, Some(texture), 210.0, true);
+            let inputs = RhiInputs {
+                grid: Some(RhiGrid {
+                    size: [1, 1],
+                    values: &[47.37],
+                }),
+                ..RhiInputs::from(&mut params)
+            };
+            action = draw_rhi_dock(ui, Some(line), inputs, Some(texture), 210.0, true);
         };
         let mut input = RawInput {
             // Force the toolbar to wrap without pushing the texture beyond the dock.
@@ -616,7 +818,20 @@ mod tests {
             (plot.width().round() as u32, plot.height().round() as u32)
         );
         assert!(has_text(&hovered, "CUDA · 0.21 ms"));
-        assert!(has_text(&hovered, "Distance  55.60 km"));
-        assert!(has_text(&hovered, "Altitude  7.50 km / 24606 ft AGL"));
+        assert!(has_text(&hovered, "0 C FRZ  ~3.80 km"));
+        assert!(has_text(
+            &hovered,
+            "Height 7.50 km AGL (24.61 kft) · Range 55.60 km · REF 47.37 dBZ"
+        ));
+        for endpoints in [
+            [plot.center_top(), plot.center_bottom()],
+            [plot.left_center(), plot.right_center()],
+        ] {
+            assert!(hovered.shapes.iter().any(|s| s.clip_rect == plot
+                && matches!(
+                    &s.shape, Shape::LineSegment { points, stroke }
+                        if *points == endpoints && stroke.color == ACCENT_CYAN
+                )));
+        }
     }
 }

@@ -2,14 +2,15 @@
 
 use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, Shadow};
-use egui::{Align2, Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Tooltip, pos2, vec2};
 use rs_arwen::TacticalRasterLayer;
 use rs_core::{MesoField, Product, colorbar_range_with_palette, display_ramp_256_with_palette};
 
-use crate::theme::{ACCENT_CYAN, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::theme::{
+    ACCENT_CYAN, GLASS_BASE, GLASS_ELEVATED, GLASS_RIM, GLASS_SPECULAR, TEXT_PRIMARY,
+    TEXT_SECONDARY, glass_pill_frame,
+};
 
-const OBSIDIAN: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 212);
-const RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 24);
 const SHADOW: Shadow = Shadow {
     offset: [0, 2],
     blur: 10,
@@ -179,12 +180,13 @@ enum Strip {
 }
 
 fn paint_glass(painter: &Painter, rect: Rect) {
+    let rect = rect.round_to_pixels(painter.pixels_per_point());
     painter.add(SHADOW.as_shape(rect, 8));
     painter.rect(
         rect,
         8,
-        OBSIDIAN,
-        Stroke::new(1.0 / painter.pixels_per_point(), RIM),
+        GLASS_BASE,
+        Stroke::new(1.0 / painter.pixels_per_point(), GLASS_RIM),
         StrokeKind::Inside,
     );
 }
@@ -236,11 +238,29 @@ fn paint_ramp(painter: &Painter, bar: Rect, ramp: &[[u8; 4]; 256], vertical: boo
     );
 }
 
+fn show_readout(mut tooltip: Tooltip<'_>, tip: String) {
+    let px = tooltip.popup.ctx().pixels_per_point().recip();
+    let frame = glass_pill_frame()
+        .inner_margin(egui::Margin::symmetric(11, 5))
+        .fill(GLASS_ELEVATED)
+        .stroke(Stroke::new(px, GLASS_SPECULAR))
+        .shadow(SHADOW);
+    tooltip.popup = tooltip.popup.frame(frame);
+    tooltip.at_pointer().gap(12.0).show(|ui| {
+        ui.label(
+            egui::RichText::new(tip)
+                .monospace()
+                .size(12.0)
+                .color(TEXT_PRIMARY),
+        );
+    });
+}
+
 fn paint_cursor(painter: &Painter, response: &egui::Response, line: [egui::Pos2; 2], tip: String) {
     let px = 1.0 / painter.pixels_per_point();
     painter.line_segment(line, Stroke::new(3.0 * px, Color32::from_black_alpha(180)));
     painter.line_segment(line, Stroke::new(px, TEXT_PRIMARY));
-    response.show_tooltip_text(egui::RichText::new(tip).monospace());
+    show_readout(Tooltip::for_widget(response), tip);
 }
 
 /// Draw a WOOF model field at full intensity, independent of map overlay opacity.
@@ -267,7 +287,6 @@ pub fn draw_colorbar_strip(
 
 /// Paint a floating tactical legend without moving the layout cursor.
 /// Allow at least 110 by 26 points to separate the 0% and 2% marks.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_tactical_layer_colorbar(ui: &mut egui::Ui, rect: Rect, layer: TacticalRasterLayer) {
     if rect.width() < 110.0 || rect.height() < 26.0 {
         return;
@@ -423,19 +442,25 @@ fn paint_strip(ui: &egui::Ui, strip: Strip, rect: Rect, response: egui::Response
                 format!("{name} ({code})  {}", format_value(val)),
             );
         } else if let Strip::Meso(field) = strip {
-            response.on_hover_text(format!("{}  [{lo} .. {hi}]\n{name}", meso_heading(field)));
+            show_readout(
+                Tooltip::for_enabled(&response),
+                format!("{}  [{lo} .. {hi}]\n{name}", meso_heading(field)),
+            );
         } else {
-            response.on_hover_text(format!(
-                "{name} ({code})  [{} .. {}]",
-                format_value(lo),
-                format_value(hi),
-            ));
+            show_readout(
+                Tooltip::for_enabled(&response),
+                format!(
+                    "{name} ({code})  [{} .. {}]",
+                    format_value(lo),
+                    format_value(hi),
+                ),
+            );
         }
     }
 }
 
 /// Draw a vertical RadarScope-style 256-step colorbar legend (high values at top, low at bottom).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, height: f32) {
     let w = width.max(54.0);
     let h = height.max(140.0);
@@ -451,7 +476,7 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     let badge_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 16.0));
     painter.text(
         badge_rect.center(),
-        Align2::CENTER_CENTER,
+        egui::Align2::CENTER_CENTER,
         product.short_code(),
         FontId::monospace(10.0),
         ACCENT_CYAN,
