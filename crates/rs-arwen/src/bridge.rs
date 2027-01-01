@@ -1,0 +1,581 @@
+//! Discovery and supervision for gpuwm's machine interface (run-plan v1).
+use crate::tile_plan::{render_experiment, standard_parallels};
+use crate::wrfout_reader::scan_new_model_outputs;
+use rs_core::ArwenRunConfig;
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct ArwenEnvironment {
+    pub available: bool,
+    pub python_exe: Option<PathBuf>,
+    pub gpuwm_cli: Option<PathBuf>,
+    pub arwen_repo: Option<PathBuf>,
+    pub summary: String,
+}
+
+fn quiet_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+fn python_path(cmd: &mut Command, repo: Option<&Path>) {
+    if let Some(repo) = repo {
+        let existing = env::var_os("PYTHONPATH").unwrap_or_default();
+        let paths = std::iter::once(repo.to_owned())
+            .chain(env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+        if let Ok(value) = env::join_paths(paths) {
+            cmd.env("PYTHONPATH", value);
+        }
+    }
+}
+
+fn probe(path: &Path, cli: bool, repo: Option<&Path>, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let mut cmd = quiet_command(path);
+    if cli {
+        cmd.arg("--help");
+    } else {
+        cmd.args(["-B", "-c", "import gpuwm"]);
+    }
+    python_path(&mut cmd, repo);
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    let Ok(mut child) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+fn executable(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
+fn discover(hint: &str, deadline: Instant) -> ArwenEnvironment {
+    let mut candidates = Vec::new();
+    let mut roots = Vec::new();
+    let hint = Path::new(hint);
+    if hint.is_file() {
+        let cli = hint
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("gpuwm"));
+        candidates.push((hint.to_owned(), cli));
+    } else if hint.is_dir() {
+        roots.push(hint.to_owned());
+    }
+    if let Some(root) = env::var_os("ARWEN_ROOT").filter(|v| !v.is_empty()) {
+        roots.push(root.into());
+    }
+    if let Some(py) = env::var_os("GPUWM_PYTHON").filter(|v| !v.is_empty()) {
+        candidates.push((PathBuf::from(py), false));
+    }
+    let explicit_roots = roots.len();
+    let search: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|d| d.is_absolute() && !d.ends_with("WindowsApps"))
+        .collect();
+    if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        for sub in ["arwen-public", "arwen"] {
+            roots.push(Path::new(&home).join(sub));
+        }
+    }
+    let source_index = roots
+        .iter()
+        .position(|root| root.join("gpuwm/cli.py").is_file());
+    let repo = source_index.and_then(|i| std::path::absolute(&roots[i]).ok());
+    let explicit_repo = source_index.is_some_and(|i| i < explicit_roots);
+    for root in &roots {
+        for sub in [
+            "",
+            ".venv/Scripts",
+            ".venv/bin",
+            "venv/Scripts",
+            "venv/bin",
+            "Scripts",
+            "bin",
+        ] {
+            let dir = root.join(sub);
+            for name in ["gpuwm", "python", "python3"] {
+                candidates.push((executable(&dir, name), name == "gpuwm"));
+            }
+        }
+    }
+    for name in ["gpuwm", "python", "python3"] {
+        candidates.extend(
+            search
+                .iter()
+                .map(|d| (executable(d, name), name == "gpuwm")),
+        );
+    }
+    let mut checked = HashSet::new();
+    for (path, cli) in candidates {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        // Preserve the invoked path: resolving venv symlinks loses pyvenv.cfg.
+        let Ok(path) = std::path::absolute(path) else {
+            continue;
+        };
+        if !checked.insert(path.clone()) {
+            continue;
+        }
+        // A checkout under HOME must not shadow a working installed package.
+        let source = if !explicit_repo && probe(&path, cli, None, deadline) {
+            None
+        } else if repo.is_some()
+            && Instant::now() < deadline
+            && probe(&path, cli, repo.as_deref(), deadline)
+        {
+            repo
+        } else {
+            continue;
+        };
+        return ArwenEnvironment {
+            available: true,
+            summary: format!("ArWen gpuwm via {}", path.display()),
+            python_exe: (!cli).then(|| path.clone()),
+            gpuwm_cli: cli.then_some(path),
+            arwen_repo: source,
+        };
+    }
+    ArwenEnvironment {
+        arwen_repo: repo,
+        summary: "No working gpuwm CLI or Python import found within 3 seconds.".into(),
+        ..Default::default()
+    }
+}
+
+/// A shared deadline covers all candidates. Keep filesystem probes and
+/// process creation off the caller too (a disconnected PATH share can stall).
+pub fn detect_arwen_environment(custom_hint: &str) -> ArwenEnvironment {
+    // Leave room for scheduler resolution and reaping on Windows.
+    let deadline = Instant::now() + Duration::from_millis(2950);
+    let hint = custom_hint.trim().trim_matches('"').to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("arwen-probe".into())
+        .spawn(move || {
+            let _ = tx.send(discover(&hint, deadline - Duration::from_millis(50)));
+        });
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| ArwenEnvironment {
+            summary: "ArWen discovery failed or timed out after 3 seconds.".into(),
+            ..Default::default()
+        })
+}
+
+const CONFIG: &str = "arwen_viberadar.toml";
+const WPS: &str = "arwen_viberadar.namelist.wps";
+const PLAN: &str = "arwen_viberadar.json";
+const SCRIPT: &str = "arwen_viberadar.py";
+
+fn launch_files(cfg: &ArwenRunConfig) -> [(&'static str, String); 3] {
+    let config = render_experiment(cfg);
+    let (lat, lon) = (cfg.center_lat, cfg.center_lon);
+    let (nx, ny, dx) = (cfg.domain_nx, cfg.domain_ny, cfg.dx_m);
+    let (lat1, lat2) = standard_parallels(lat);
+    let wps = format!(
+        r#"&share
+ wrf_core = 'ARW',
+ max_dom = 1,
+ interval_seconds = 3600,
+ io_form_geogrid = 2,
+/
+&geogrid
+ parent_id = 1,
+ parent_grid_ratio = 1,
+ i_parent_start = 1,
+ j_parent_start = 1,
+ e_we = {},
+ e_sn = {},
+ geog_data_res = 'default',
+ dx = {dx},
+ dy = {dx},
+ map_proj = 'lambert',
+ ref_lat = {lat},
+ ref_lon = {lon},
+ truelat1 = {lat1},
+ truelat2 = {lat2},
+ stand_lon = {lon},
+/
+"#,
+        u64::from(nx) + 1,
+        u64::from(ny) + 1
+    );
+    let plan = serde_json::json!({
+        "schema":"gpuwm.run-plan.v1", "name":"arwen_viberadar", "route":"prepared",
+        "config":{"path":CONFIG}, "output_root":".", "run_options":{"render_products":"none"}
+    });
+    [(CONFIG, config), (WPS, wps), (PLAN, plan.to_string())]
+}
+
+fn script(files: &[(&str, String)], work_dir: &Path) -> String {
+    // JSON strings are Python string literals as well. No shell interpolation.
+    let dir = serde_json::json!(work_dir.to_string_lossy());
+    let contents = files
+        .iter()
+        .map(|(name, data)| format!("    ({name:?}, {}),\n", serde_json::json!(data)))
+        .collect::<String>();
+    format!(
+        r#"#!/usr/bin/env python3
+from pathlib import Path
+import os, shutil, sys
+
+root = Path({dir}).resolve()
+root.mkdir(parents=True, exist_ok=True)
+os.chdir(root)
+for name, data in [
+{contents}]:
+    Path(name).write_bytes(data.encode("utf-8"))
+os.environ["GPUWM_WRFOUT_WRITER"] = "rust"
+args = ["run-plan", "{PLAN}", *sys.argv[1:]]
+python = os.environ.get("GPUWM_PYTHON")
+cli = shutil.which("gpuwm")
+repo = os.environ.get("ARWEN_ROOT")
+if cli and not python and not repo:
+    os.execv(cli, [cli, *args])
+for source in ([Path(repo)] if repo else [Path.home()/"arwen-public", Path.home()/"arwen"]):
+    if (source/"gpuwm"/"cli.py").is_file():
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [str(source.resolve()), os.getenv("PYTHONPATH")]))
+        break
+python = python or sys.executable
+os.execvp(python, [python, "-m", "gpuwm.cli", *args])
+"#
+    )
+}
+
+/// Standalone Python launcher, including the experiment, WPS geometry and
+/// run plan. Pass --resolve to check the plan without starting a forecast.
+pub fn generate_arwen_launch_script(cfg: &ArwenRunConfig, work_dir: &Path) -> String {
+    script(&launch_files(cfg), work_dir)
+}
+
+#[derive(Default)]
+struct EventTail {
+    offset: u64,
+    partial: Vec<u8>,
+}
+
+impl EventTail {
+    fn poll(&mut self, path: &Path) -> io::Result<Vec<String>> {
+        let mut file = match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            result => result?,
+        };
+        if file.metadata()?.len() < self.offset {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut data = Vec::new();
+        file.take(1024 * 1024).read_to_end(&mut data)?;
+        self.offset += data.len() as u64;
+        let mut lines = Vec::new();
+        for piece in data.split_inclusive(|b| *b == b'\n') {
+            self.partial.extend_from_slice(piece);
+            if self.partial.len() > 16 * 1024 * 1024 {
+                self.partial.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized events.jsonl line",
+                ));
+            }
+            if piece.ends_with(b"\n") {
+                let line = String::from_utf8_lossy(&self.partial);
+                let text = line.trim_end_matches(['\r', '\n']);
+                if !text.is_empty() {
+                    lines.push(text.to_owned());
+                }
+                self.partial.clear();
+            }
+        }
+        Ok(lines)
+    }
+}
+
+/// Poll from the live simulation loop. The log handles go directly to files
+/// so even a paused consumer cannot block gpuwm on a full stdout pipe.
+pub struct ArwenSupervisedRun {
+    child: Child,
+    pub work_dir: PathBuf,
+    pub stdout_log: PathBuf,
+    pub stderr_log: PathBuf,
+    pub events_path: PathBuf,
+    events: EventTail,
+    seen: HashSet<PathBuf>,
+}
+
+fn outputs(dir: &Path, seen: &mut HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut paths = scan_new_model_outputs(dir, seen);
+    paths.extend(scan_new_model_outputs(&dir.join("wrfout"), seen));
+    // The prepared route stamps each chain. Avoid crawling downloads or
+    // treating its input NetCDFs as history.
+    let chain = dir.join("chain");
+    paths.extend(scan_new_model_outputs(&chain.join("run/wrfout"), seen));
+    if let Ok(entries) = chain.read_dir() {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("run-") {
+                paths.extend(scan_new_model_outputs(
+                    &entry.path().join("run/wrfout"),
+                    seen,
+                ));
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+impl ArwenSupervisedRun {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Complete JSONL records only. Keep raw lines so unknown event schema
+    /// versions and malformed records remain available to the caller.
+    pub fn poll_events(&mut self) -> io::Result<Vec<String>> {
+        self.events.poll(&self.events_path)
+    }
+
+    pub fn poll_outputs(&mut self) -> Vec<PathBuf> {
+        outputs(&self.work_dir, &mut self.seen)
+    }
+
+    pub fn retry_output(&mut self, path: &Path) {
+        self.seen.remove(path);
+    }
+
+    pub fn stop(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.child.try_wait()? {
+            return Ok(status);
+        }
+        // gpuwm may have started preparation or forecast workers. Signal
+        // the tree first, then always terminate and reap our direct child.
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("SystemRoot") {
+            let _ = quiet_command(&Path::new(&root).join("System32/taskkill.exe"))
+                .args(["/T", "/F", "/PID", &self.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        let _ = quiet_command(Path::new("/bin/kill"))
+            .args(["-KILL", "--", &format!("-{}", self.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        self.child.kill()?;
+        self.child.wait()
+    }
+}
+
+impl Drop for ArwenSupervisedRun {
+    fn drop(&mut self) {
+        if self.stop().is_err() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn supervise(mut cmd: Command, dir: PathBuf) -> io::Result<ArwenSupervisedRun> {
+    let stdout_log = dir.join("gpuwm.stdout.log");
+    let stderr_log = dir.join("gpuwm.stderr.log");
+    let events_path = dir.join("events.jsonl");
+    let events = EventTail {
+        offset: fs::metadata(&events_path).map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    outputs(&dir, &mut seen);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .current_dir(&dir)
+        .env("GPUWM_WRFOUT_WRITER", "rust")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(File::create(&stdout_log)?)
+        .stderr(File::create(&stderr_log)?)
+        .spawn()?;
+    Ok(ArwenSupervisedRun {
+        child,
+        work_dir: dir,
+        stdout_log,
+        stderr_log,
+        events_path,
+        events,
+        seen,
+    })
+}
+
+pub fn spawn_arwen_run(
+    env: &ArwenEnvironment,
+    cfg: &ArwenRunConfig,
+    work_dir: &Path,
+) -> Result<ArwenSupervisedRun, String> {
+    if !env.available {
+        return Err(format!("ArWen unavailable. {}", env.summary));
+    }
+    let mut cmd = if let Some(path) = &env.gpuwm_cli {
+        quiet_command(path)
+    } else if let Some(path) = &env.python_exe {
+        let mut cmd = quiet_command(path);
+        cmd.args(["-m", "gpuwm.cli"]);
+        cmd
+    } else {
+        return Err("No gpuwm CLI or Python executable".into());
+    };
+    python_path(&mut cmd, env.arwen_repo.as_deref());
+    cmd.args(["run-plan", PLAN]);
+    let launch = || -> io::Result<ArwenSupervisedRun> {
+        let dir = std::path::absolute(work_dir)?;
+        fs::create_dir_all(&dir)?;
+        let files = launch_files(cfg);
+        fs::write(dir.join(SCRIPT), script(&files, &dir))?;
+        for (name, body) in files {
+            fs::write(dir.join(name), body)?;
+        }
+        supervise(cmd, dir)
+    };
+    launch().map_err(|e| format!("Launching gpuwm in {} failed: {e}", work_dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn launch_contract() {
+        let cfg = ArwenRunConfig::default();
+        let [(_, toml), (_, wps), (_, plan)] = launch_files(&cfg);
+        assert!(toml.contains("mp_physics = 8"));
+        assert!(toml.contains("history_interval_s = 120"));
+        assert!(toml.contains("[tiles]\nmode = \"auto\""));
+        assert!(toml.contains("REFL_10CM"));
+        assert!(wps.contains("e_we = 321"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&plan).unwrap()["config"]["path"],
+            CONFIG
+        );
+        let launch = generate_arwen_launch_script(&cfg, Path::new("work dir/it's here"));
+        assert!(launch.contains("run-plan") && launch.contains("gpuwm.cli"));
+        assert!(spawn_arwen_run(&ArwenEnvironment::default(), &cfg, Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn cli_probe_and_deadline() {
+        // libtest supplies a real, portable --help command.
+        let exe = env::current_exe().unwrap();
+        assert!(probe(
+            &exe,
+            true,
+            None,
+            Instant::now() + Duration::from_secs(3)
+        ));
+        assert!(!probe(&exe, true, None, Instant::now()));
+    }
+
+    #[test]
+    fn partial_and_truncated_events() {
+        let p = env::temp_dir().join(format!("rs-events-{}.jsonl", std::process::id()));
+        let mut tail = EventTail::default();
+        fs::write(&p, b"{\"sequence\":1}\r\n{\"event\":\"\xc3").unwrap();
+        assert_eq!(tail.poll(&p).unwrap(), ["{\"sequence\":1}"]);
+        assert!(tail.poll(&p).unwrap().is_empty());
+        File::options()
+            .append(true)
+            .open(&p)
+            .unwrap()
+            .write_all(b"\xa9\"}\n")
+            .unwrap();
+        assert_eq!(tail.poll(&p).unwrap(), ["{\"event\":\"\u{e9}\"}"]);
+        fs::write(&p, b"{}\n").unwrap();
+        assert_eq!(tail.poll(&p).unwrap(), ["{}"]);
+        fs::remove_file(p).unwrap();
+    }
+
+    fn supervised_child() {
+        eprintln!("test stderr");
+        println!("test stdout");
+        let dir = Path::new("chain/run-stamp/run/wrfout");
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("wrfout_d01_test"), b"test").unwrap();
+        fs::write("events.jsonl", b"{\"event\":\"ready\"}\n").unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[test]
+    fn supervision_and_logs() {
+        if env::var_os("RS_ARWEN_TEST_CHILD").is_some() {
+            return supervised_child();
+        }
+        let dir = env::temp_dir().join(format!("rs-arwen-run-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.nc"), b"old").unwrap();
+        let mut cmd = quiet_command(&env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "bridge::tests::supervision_and_logs",
+            "--nocapture",
+        ])
+        .env("RS_ARWEN_TEST_CHILD", "1");
+        let mut run = supervise(cmd, dir.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let batch = run.poll_events().unwrap();
+            if !batch.is_empty() {
+                assert_eq!(batch, ["{\"event\":\"ready\"}"]);
+                break;
+            }
+            assert!(Instant::now() < deadline && run.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(run.poll_outputs().len(), 1);
+        assert!(run.poll_outputs().is_empty());
+        assert!(
+            fs::read_to_string(&run.stderr_log)
+                .unwrap()
+                .contains("test stderr")
+        );
+        assert!(
+            fs::read_to_string(&run.stdout_log)
+                .unwrap()
+                .contains("test stdout")
+        );
+        assert!(!run.stop().unwrap().success());
+        assert!(run.try_wait().unwrap().is_some());
+        drop(run);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
