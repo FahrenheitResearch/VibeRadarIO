@@ -3,6 +3,7 @@
 
 pub mod derived;
 pub mod driver;
+pub mod meso;
 pub mod volume3d;
 pub mod vram_ring;
 

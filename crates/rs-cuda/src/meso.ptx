@@ -1,0 +1,240 @@
+.version 7.5
+.target sm_75
+.address_size 64
+
+// One thread per pixel. The host expands mx_min, my_min and inv_world_px
+// into separable pixel-center coordinates in degrees once per viewport.
+.visible .entry rs_render_meso_mercator(
+    .param .u64 p_field,
+    .param .u64 p_lats,
+    .param .u64 p_lons,
+    .param .u64 p_lut,
+    .param .u64 p_out,
+    .param .u32 p_nx,
+    .param .u32 p_ny,
+    .param .u32 p_width,
+    .param .u32 p_height,
+    .param .u64 p_row_lat,
+    .param .u64 p_col_lon,
+    .param .f64 p_lat_min,
+    .param .f64 p_lat_max,
+    .param .f64 p_lon_min,
+    .param .f64 p_lon_max,
+    .param .f64 p_a0,
+    .param .f64 p_a1,
+    .param .f64 p_a2,
+    .param .f64 p_b0,
+    .param .f64 p_b1,
+    .param .f64 p_b2,
+    .param .f64 p_lo,
+    .param .f64 p_inv_span,
+    .param .f64 p_visible_min,
+    .param .f64 p_visible_max,
+    .param .u32 p_last_code,
+    .param .u32 p_opacity_u8
+)
+{
+    .reg .pred %p, %q;
+    .reg .u32  %x, %y, %w, %h, %i, %j, %nx, %imax, %jmax, %index, %steps, %rgba;
+    .reg .u64  %addr, %out, %lats, %lons, %stride, %row0, %row1;
+    .reg .f32  %s00, %s10, %s01, %s11;
+    .reg .f64  %lat, %lon, %fi, %fj, %u, %v, %end_i, %end_j;
+    .reg .f64  %a, %b, %c, %d, %lat_i, %lat_j, %lon_i, %lon_j, %dy, %dx, %inv_det;
+
+    mov.u32       %i, %ctaid.x;
+    mov.u32       %j, %ntid.x;
+    mov.u32       %x, %tid.x;
+    mad.lo.u32    %x, %i, %j, %x;
+    mov.u32       %i, %ctaid.y;
+    mov.u32       %j, %ntid.y;
+    mov.u32       %y, %tid.y;
+    mad.lo.u32    %y, %i, %j, %y;
+    ld.param.u32  %w, [p_width];
+    ld.param.u32  %h, [p_height];
+    setp.ge.u32   %p, %x, %w;
+    setp.ge.u32   %q, %y, %h;
+    or.pred       %p, %p, %q;
+    @%p ret;
+
+    mad.lo.u32    %index, %y, %w, %x;
+    ld.param.u64  %out, [p_out];
+    mad.wide.u32  %out, %index, 4, %out;
+    mov.u32       %rgba, 0;
+    ld.param.u64  %addr, [p_row_lat];
+    mad.wide.u32  %addr, %y, 8, %addr;
+    ld.global.f64 %lat, [%addr];
+    ld.param.u64  %addr, [p_col_lon];
+    mad.wide.u32  %addr, %x, 8, %addr;
+    ld.global.f64 %lon, [%addr];
+    ld.param.f64  %a, [p_lat_min];
+    ld.param.f64  %b, [p_lat_max];
+    ld.param.f64  %c, [p_lon_min];
+    ld.param.f64  %d, [p_lon_max];
+    setp.ltu.f64  %p, %lat, %a;
+    setp.gtu.or.f64 %p, %lat, %b, %p;
+    setp.ltu.or.f64 %p, %lon, %c, %p;
+    setp.gtu.or.f64 %p, %lon, %d, %p;
+    @%p bra STORE;
+
+    ld.param.f64  %fi, [p_a0];
+    ld.param.f64  %a, [p_a1];
+    ld.param.f64  %b, [p_a2];
+    ld.param.f64  %fj, [p_b0];
+    ld.param.f64  %c, [p_b1];
+    ld.param.f64  %d, [p_b2];
+    fma.rn.f64    %fi, %a, %lat, %fi;
+    fma.rn.f64    %fi, %b, %lon, %fi;
+    fma.rn.f64    %fj, %c, %lat, %fj;
+    fma.rn.f64    %fj, %d, %lon, %fj;
+    ld.param.u32  %nx, [p_nx];
+    ld.param.u32  %jmax, [p_ny];
+    sub.u32       %imax, %nx, 1;
+    sub.u32       %jmax, %jmax, 1;
+    cvt.rn.f64.u32 %end_i, %imax;
+    cvt.rn.f64.u32 %end_j, %jmax;
+    sub.u32       %imax, %imax, 1;
+    sub.u32       %jmax, %jmax, 1;
+    mul.wide.u32  %stride, %nx, 4;
+    ld.param.u64  %lats, [p_lats];
+    ld.param.u64  %lons, [p_lons];
+    mov.u32       %steps, 2;
+
+CELL:
+    // Keep intermediate guesses on the mesh. Use the last cell with
+    // fraction 1 at the north/east edges. Never clamp the final solution.
+    max.f64       %fi, %fi, 0.0;
+    min.f64       %fi, %fi, %end_i;
+    max.f64       %fj, %fj, 0.0;
+    min.f64       %fj, %fj, %end_j;
+    cvt.rzi.u32.f64 %i, %fi;
+    cvt.rzi.u32.f64 %j, %fj;
+    min.u32       %i, %i, %imax;
+    min.u32       %j, %j, %jmax;
+    cvt.rn.f64.u32 %u, %i;
+    cvt.rn.f64.u32 %v, %j;
+    sub.f64       %u, %fi, %u;
+    sub.f64       %v, %fj, %v;
+    mad.lo.u32    %index, %j, %nx, %i;
+    setp.eq.u32   %p, %steps, 0;
+    @%p bra SAMPLE;
+
+    // F(u,v) = a + b*u + c*v + d*u*v. Compute the two rows of
+    // its Jacobian and target - F without rounding to absolute f32 degrees.
+    mad.wide.u32  %row0, %index, 4, %lats;
+    add.u64       %row1, %row0, %stride;
+    ld.global.f32 %s00, [%row0];
+    ld.global.f32 %s10, [%row0+4];
+    ld.global.f32 %s01, [%row1];
+    ld.global.f32 %s11, [%row1+4];
+    cvt.f64.f32   %a, %s00;
+    cvt.f64.f32   %b, %s10;
+    cvt.f64.f32   %c, %s01;
+    cvt.f64.f32   %d, %s11;
+    sub.f64       %b, %b, %a;
+    sub.f64       %d, %d, %c;
+    sub.f64       %c, %c, %a;
+    sub.f64       %d, %d, %b;
+    fma.rn.f64    %lat_i, %d, %v, %b;
+    fma.rn.f64    %lat_j, %d, %u, %c;
+    fma.rn.f64    %a, %b, %u, %a;
+    fma.rn.f64    %a, %lat_j, %v, %a;
+    sub.f64       %dy, %lat, %a;
+
+    mad.wide.u32  %row0, %index, 4, %lons;
+    add.u64       %row1, %row0, %stride;
+    ld.global.f32 %s00, [%row0];
+    ld.global.f32 %s10, [%row0+4];
+    ld.global.f32 %s01, [%row1];
+    ld.global.f32 %s11, [%row1+4];
+    cvt.f64.f32   %a, %s00;
+    cvt.f64.f32   %b, %s10;
+    cvt.f64.f32   %c, %s01;
+    cvt.f64.f32   %d, %s11;
+    sub.f64       %b, %b, %a;
+    sub.f64       %d, %d, %c;
+    sub.f64       %c, %c, %a;
+    sub.f64       %d, %d, %b;
+    fma.rn.f64    %lon_i, %d, %v, %b;
+    fma.rn.f64    %lon_j, %d, %u, %c;
+    fma.rn.f64    %a, %b, %u, %a;
+    fma.rn.f64    %a, %lon_j, %v, %a;
+    sub.f64       %dx, %lon, %a;
+
+    // Solve J * delta = (dx, dy) in longitude, latitude order.
+    mul.f64       %a, %lon_i, %lat_j;
+    neg.f64       %b, %lon_j;
+    fma.rn.f64    %a, %b, %lat_i, %a;
+    setp.equ.f64  %p, %a, 0.0;
+    @%p bra STORE;
+    rcp.rn.f64    %inv_det, %a;
+    mul.f64       %a, %dx, %lat_j;
+    fma.rn.f64    %a, %b, %dy, %a;
+    mul.f64       %c, %dy, %lon_i;
+    neg.f64       %d, %lat_i;
+    fma.rn.f64    %c, %d, %dx, %c;
+    fma.rn.f64    %fi, %a, %inv_det, %fi;
+    fma.rn.f64    %fj, %c, %inv_det, %fj;
+    sub.u32       %steps, %steps, 1;
+    setp.ne.u32   %p, %steps, 0;
+    @%p bra CELL;
+
+    // Inside the geographic bounding box but outside the curved footprint.
+    setp.ltu.f64  %p, %fi, 0.0;
+    setp.gtu.or.f64 %p, %fi, %end_i, %p;
+    setp.ltu.or.f64 %p, %fj, 0.0, %p;
+    setp.gtu.or.f64 %p, %fj, %end_j, %p;
+    @!%p bra CELL;
+    bra STORE;
+
+SAMPLE:
+    ld.param.u64  %addr, [p_field];
+    mad.wide.u32  %row0, %index, 4, %addr;
+    add.u64       %row1, %row0, %stride;
+    ld.global.f32 %s00, [%row0];
+    ld.global.f32 %s10, [%row0+4];
+    ld.global.f32 %s01, [%row1];
+    ld.global.f32 %s11, [%row1+4];
+    cvt.f64.f32   %a, %s00;
+    cvt.f64.f32   %b, %s10;
+    cvt.f64.f32   %c, %s01;
+    cvt.f64.f32   %d, %s11;
+    sub.f64       %b, %b, %a;
+    sub.f64       %d, %d, %c;
+    fma.rn.f64    %a, %b, %u, %a;
+    fma.rn.f64    %c, %d, %u, %c;
+    sub.f64       %c, %c, %a;
+    fma.rn.f64    %a, %c, %v, %a;
+
+    // Entry 0 is transparent. Entries 1..255 span the physical range.
+    ld.param.f64  %b, [p_visible_min];
+    ld.param.f64  %c, [p_visible_max];
+    setp.ltu.f64  %p, %a, %b;
+    setp.gtu.or.f64 %p, %a, %c, %p;
+    @%p bra STORE;
+    ld.param.f64  %b, [p_lo];
+    ld.param.f64  %c, [p_inv_span];
+    sub.f64       %a, %a, %b;
+    mul.f64       %a, %a, %c;
+    max.f64       %a, %a, 0.0;
+    min.f64       %a, %a, 1.0;
+    fma.rn.f64    %a, %a, 254.0, 1.5;
+    cvt.rzi.u32.f64 %index, %a;
+    ld.param.u32  %i, [p_last_code];
+    min.u32       %index, %index, %i;
+    ld.param.u64  %addr, [p_lut];
+    mad.wide.u32  %addr, %index, 4, %addr;
+    ld.global.u32 %rgba, [%addr];
+
+    // Straight RGBA bytes (packed ABGR), round(alpha * opacity / 255).
+    ld.param.u32  %i, [p_opacity_u8];
+    shr.u32       %j, %rgba, 24;
+    mad.lo.u32    %j, %j, %i, 128;
+    mul.lo.u32    %j, %j, 257;
+    shr.u32       %j, %j, 16;
+    shl.b32       %j, %j, 24;
+    and.b32       %rgba, %rgba, 0x00ffffff;
+    or.b32        %rgba, %rgba, %j;
+STORE:
+    st.global.u32 [%out], %rgba;
+    ret;
+}
