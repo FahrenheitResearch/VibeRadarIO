@@ -2,6 +2,7 @@
 
 use egui::emath::GuiRounding;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use rs_arwen::DualPolNowcastReport;
 use rs_core::{
     CompactFrame, CompactSweep, GateSample, MesoField, MesoGrid2D, Product, StormMotion,
     colortable, haversine_bearing_km,
@@ -9,7 +10,9 @@ use rs_core::{
 use rs_cpu::MesoGridLookup;
 
 #[derive(Clone, Debug)]
-pub struct CursorProbeSample {
+pub struct CursorProbeSample<'a> {
+    /// The viewport can attach its active report after sampling, without cloning the volume.
+    pub dualpol: Option<&'a DualPolNowcastReport>,
     pub lat: f64,
     pub lon: f64,
     /// Range and bearing are unavailable (NaN) without a radar site.
@@ -31,9 +34,10 @@ pub struct CursorProbeSample {
 }
 
 // Product has no Default in rs-core.
-impl Default for CursorProbeSample {
+impl Default for CursorProbeSample<'_> {
     fn default() -> Self {
         Self {
+            dualpol: None,
             lat: 0.0,
             lon: 0.0,
             range_km: f32::NAN,
@@ -57,7 +61,7 @@ impl Default for CursorProbeSample {
 
 /// Sample unsmoothed gates. Storm-relative velocity uses the application's
 /// default motion because the frame carries no user motion override.
-pub fn sample_cursor_probe(
+pub fn sample_cursor_probe<'a>(
     lat: f64,
     lon: f64,
     frame: Option<&CompactFrame>,
@@ -65,7 +69,7 @@ pub fn sample_cursor_probe(
     tilt_deg: f32,
     meso: Option<&MesoGrid2D>,
     active_meso_field: Option<MesoField>,
-) -> CursorProbeSample {
+) -> CursorProbeSample<'a> {
     let mut sample = CursorProbeSample {
         lat,
         lon,
@@ -311,6 +315,85 @@ const CYAN: Color32 = Color32::from_rgb(126, 221, 242);
 const AMBER: Color32 = Color32::from_rgb(255, 187, 80);
 const CRIMSON: Color32 = Color32::from_rgb(255, 101, 123);
 
+/// Only format the winning signature at paint time. A nearby debris signature
+/// takes priority over a column, even if the column is closer.
+pub fn format_dualpol_proximity(
+    lat: f64,
+    lon: f64,
+    report: &DualPolNowcastReport,
+) -> Option<(String, Color32)> {
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    let nearby = |y: f64, x: f64| {
+        if !y.is_finite() || !x.is_finite() {
+            return None;
+        }
+        let km = haversine_bearing_km(lat, lon, y, x).0;
+        // Allow for roundoff at the inclusive great-circle boundary.
+        (km <= 14.0 + 1e-9).then_some(km)
+    };
+    if let Some((km, tds)) = report
+        .tds_3d
+        .iter()
+        .filter(|t| t.debris_top_km_agl.is_finite() && t.min_cc.is_finite())
+        .filter_map(|t| Some((nearby(t.lat, t.lon)?, t)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+    {
+        return Some((
+            format!(
+                "TDS {:.1} km AGL · CC {:.2} · {km:.1} km",
+                tds.debris_top_km_agl, tds.min_cc
+            ),
+            CRIMSON,
+        ));
+    }
+    let (_, column, top) = report
+        .zdr_columns
+        .iter()
+        .filter_map(|c| {
+            let top = report.freezing_level_km_agl + c.max_height_above_0c_km;
+            let km = nearby(c.lat, c.lon)?;
+            (top.is_finite() && c.peak_zdr_db.is_finite()).then_some((km, c, top))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some((
+        format!("ZDR COL {:+.1} dB · TOP {top:.1} km", column.peak_zdr_db),
+        AMBER,
+    ))
+}
+
+/// Damp only the visual anchor. The sampled gate always follows the real cursor.
+fn smooth_cursor(ctx: &egui::Context, view: Rect, cursor: Pos2) -> Pos2 {
+    let id = egui::Id::new(("cursor_probe_motion", ctx.viewport_id()));
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let pos = ctx.data_mut(|data| {
+        let (pane, last_frame, time, pos) = data.get_temp_mut_or(id, (view, frame, now, cursor));
+        let dt = (now - *time) as f32;
+        if *pane != view
+            || frame > last_frame.saturating_add(1)
+            || !(0.0..0.2).contains(&dt)
+            || pos.distance_sq(cursor) >= 96.0 * 96.0
+        {
+            *pos = cursor;
+        } else {
+            *pos = pos.lerp(cursor, 1.0 - (-dt / 0.040).exp());
+            if pos.distance_sq(cursor) < 0.01 {
+                *pos = cursor;
+            }
+        }
+        *pane = view;
+        *last_frame = frame;
+        *time = now;
+        *pos
+    });
+    if pos != cursor {
+        ctx.request_repaint();
+    }
+    pos
+}
+
 fn card_rect(view: Rect, cursor: Pos2, size: Vec2) -> Rect {
     let axis = |lo: f32, hi: f32, p: f32, len: f32| {
         let after = p + 18.0;
@@ -369,8 +452,8 @@ fn chip_color(value: f32, amber: f32, crimson: f32) -> Color32 {
     }
 }
 
-/// Paint directly on the map layer without registering a hit target or
-/// retaining cursor state. Dimensions depend on available rows, never digits.
+/// Paint directly on the map layer without registering a hit target.
+/// Dimensions depend on available rows, never digits.
 pub fn draw_cursor_probe(
     painter: &Painter,
     viewport_rect: Rect,
@@ -383,6 +466,20 @@ pub fn draw_cursor_probe(
     let p = painter.with_clip_rect(viewport_rect);
     let ppp = p.pixels_per_point();
     let px = ppp.recip();
+    let proximity = sample
+        .dualpol
+        .and_then(|report| format_dualpol_proximity(sample.lat, sample.lon, report));
+    let severe = matches!(
+        sample.radar_product,
+        Product::Reflectivity | Product::CompositeReflectivity
+    ) && sample
+        .radar_value
+        .is_some_and(|v| v.is_finite() && v >= 60.0);
+    let rim = if severe || matches!(proximity, Some((_, CRIMSON))) {
+        CRIMSON
+    } else {
+        CYAN
+    };
     let chips = [
         ("ECAPE", sample.sota_ecape, 1500.0, 3000.0),
         ("SRH500", sample.sota_srh500, 100.0, 250.0),
@@ -404,7 +501,8 @@ pub fn draw_cursor_probe(
     let width = if wide { 368.0 } else { 296.0 };
     let columns = if wide { 3 } else { 2 };
     let stacked = !wide && active.is_some();
-    let chip_top = if stacked { 82.0 } else { 56.0 };
+    let line_top = if stacked { 82.0 } else { 56.0 };
+    let chip_top = line_top + if proximity.is_some() { 26.0 } else { 0.0 };
     let height = chip_top + 4.0 + 26.0 * count.div_ceil(columns) as f32;
     let scale = (viewport_rect.width() / width)
         .min(viewport_rect.height() / height)
@@ -414,7 +512,7 @@ pub fn draw_cursor_probe(
     }
     let card = card_rect(
         viewport_rect,
-        cursor_pos.round_to_pixels(ppp),
+        smooth_cursor(p.ctx(), viewport_rect, cursor_pos).round_to_pixels(ppp),
         vec2(width, height) * scale,
     );
     let at = |x, y| card.min + scale * vec2(x, y);
@@ -434,11 +532,10 @@ pub fn draw_cursor_probe(
         Stroke::new(px, Color32::from_rgba_unmultiplied(192, 221, 255, 66)),
         StrokeKind::Inside,
     );
-    p.hline(
-        card.x_range().shrink(10.0),
-        card.top().round_to_pixels(ppp) + px * 0.5,
-        (px, Color32::from_white_alpha(125)),
-    );
+    let rim_x = card.x_range().shrink(10.0);
+    let rim_y = card.top().round_to_pixels(ppp) + px * 0.5;
+    p.hline(rim_x, rim_y, (5.0 * px, rim.gamma_multiply(0.13)));
+    p.hline(rim_x, rim_y, (px, rim));
     let pill = Rect::from_min_max(at(12.0, 13.0), at(34.0, 25.0));
     let [r, g, b, a] = sample.radar_swatch;
     let swatch = Color32::from_rgba_unmultiplied(r, g, b, a);
@@ -551,6 +648,11 @@ pub fn draw_cursor_probe(
             true,
         );
     }
+    if let Some((label, color)) = proximity {
+        let line = Rect::from_min_max(at(10.0, line_top), at(width - 10.0, line_top + 22.0));
+        p.rect_filled(line.expand(2.0 * scale), 12, color.gamma_multiply(0.07));
+        badge(line, color, label, true);
+    }
     for (index, (name, v, color)) in chips.enumerate() {
         let row = index / columns;
         let step = (width - 16.0) / (count - row * columns).min(columns) as f32;
@@ -570,7 +672,35 @@ pub fn draw_cursor_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs_arwen::{Tds3DSignature, ZdrColumnSignature};
     use rs_core::destination_lat_lon;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // Count only on the benchmarking thread, even under the parallel test harness.
+    thread_local! {
+        static ALLOCS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct TestAllocator;
+
+    #[global_allocator]
+    static ALLOCATOR: TestAllocator = TestAllocator;
+
+    // SAFETY: System handles the original layouts and pointers unchanged. The
+    // counter uses constant-initialized, non-dropping TLS and never allocates.
+    unsafe impl GlobalAlloc for TestAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.with(|n| n.set(n.get().map(|v| v.wrapping_add(1))));
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
 
     fn frame(sweeps: Vec<CompactSweep>) -> CompactFrame {
         CompactFrame {
@@ -602,7 +732,7 @@ mod tests {
         }
     }
 
-    fn point(f: &CompactFrame, product: Product, km: f64, az: f64) -> CursorProbeSample {
+    fn point(f: &CompactFrame, product: Product, km: f64, az: f64) -> CursorProbeSample<'static> {
         let (lat, lon) = destination_lat_lon(f.site_lat, f.site_lon, km, az);
         sample_cursor_probe(lat, lon, Some(f), product, 0.5, None, None)
     }
@@ -787,7 +917,7 @@ mod tests {
         }
     }
 
-    fn meso_point(grid: &MesoGrid2D, lat: f64, lon: f64) -> CursorProbeSample {
+    fn meso_point(grid: &MesoGrid2D, lat: f64, lon: f64) -> CursorProbeSample<'static> {
         sample_cursor_probe(
             lat,
             lon,
@@ -797,6 +927,48 @@ mod tests {
             Some(grid),
             Some(MesoField::MlCape),
         )
+    }
+
+    #[test]
+    fn hot_sampling_is_allocation_free_and_under_500_ns_in_release() {
+        let product = Product::Reflectivity;
+        let f = frame(vec![sweep(product, 0.5, 193)]);
+        let g = grid();
+        let (lat, lon) = destination_lat_lon(f.site_lat, f.site_lon, 1.625, 90.0);
+        let sample = || {
+            sample_cursor_probe(
+                black_box(lat),
+                black_box(lon),
+                Some(black_box(&f)),
+                product,
+                0.5,
+                Some(black_box(&g)),
+                Some(MesoField::MlCape),
+            )
+        };
+        let warm = sample();
+        assert_eq!(warm.radar_value, Some(64.5));
+        assert!(warm.meso_primary_value.is_some());
+        const N: u32 = 4096;
+        let mut times = [0; 7];
+        for time in &mut times {
+            let start = Instant::now();
+            ALLOCS.set(Some(0));
+            for _ in 0..N {
+                black_box(sample());
+            }
+            let allocations = ALLOCS.replace(None);
+            *time = start.elapsed().as_nanos() / u128::from(N);
+            assert_eq!(allocations, Some(0));
+        }
+        // Use the median to tolerate scheduling jitter. Debug builds still
+        // verify every allocation, but do not model optimized frame timing.
+        times.sort_unstable();
+        let ns = times[times.len() / 2];
+        eprintln!("Radar and meso sample: {ns} ns, zero allocations");
+        if !cfg!(debug_assertions) {
+            assert!(ns < 500, "median {ns} ns/sample");
+        }
     }
 
     #[test]
@@ -832,6 +1004,94 @@ mod tests {
     }
 
     #[test]
+    fn proximity_selects_nearest_per_kind_and_prioritizes_debris_across_dateline() {
+        let (lat, lon) = (35.0, 179.99);
+        let tds = |km, min_cc| {
+            let (lat, lon) = destination_lat_lon(lat, lon, km, 90.0);
+            Tds3DSignature {
+                lat,
+                lon,
+                debris_top_km_agl: 4.8,
+                min_cc,
+                peak_ref_dbz: 56.0,
+                max_delta_vr_mps: 34.0,
+                tilts_detected: 3,
+            }
+        };
+        let column = |km, peak_zdr_db| {
+            let (lat, lon) = destination_lat_lon(lat, lon, km, 270.0);
+            ZdrColumnSignature {
+                lat,
+                lon,
+                max_height_above_0c_km: 1.3,
+                peak_zdr_db,
+                area_km2: 6.0,
+                tilts_detected: 3,
+            }
+        };
+        let mut report = DualPolNowcastReport {
+            freezing_level_km_agl: 3.8,
+            tds_3d: vec![tds(14.0, 0.66), tds(5.2, 0.58), tds(1.0, f32::NAN)],
+            zdr_columns: vec![column(8.0, 2.1), column(0.1, 3.4)],
+            ..Default::default()
+        };
+        let callout = |r: &DualPolNowcastReport| format_dualpol_proximity(lat, lon, r);
+        assert_eq!(
+            callout(&report),
+            Some(("TDS 4.8 km AGL · CC 0.58 · 5.2 km".into(), CRIMSON))
+        );
+        report.tds_3d.truncate(1);
+        assert_eq!(
+            callout(&report),
+            Some(("TDS 4.8 km AGL · CC 0.66 · 14.0 km".into(), CRIMSON))
+        );
+        report.tds_3d[0] = tds(14.001, 0.58);
+        assert_eq!(
+            callout(&report),
+            Some(("ZDR COL +3.4 dB · TOP 5.1 km".into(), AMBER))
+        );
+        assert!(format_dualpol_proximity(f64::NAN, lon, &report).is_none());
+        report.zdr_columns = vec![column(14.001, 3.4)];
+        assert!(callout(&report).is_none());
+        assert!(callout(&DualPolNowcastReport::default()).is_none());
+    }
+
+    #[test]
+    fn motion_damps_for_40_ms_snaps_on_jumps_and_clamps_after_resize() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(63.0, 112.0), vec2(900.0, 520.0));
+        let position = |time, pane, cursor| {
+            let mut pos = Pos2::ZERO;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| {
+                    pos = smooth_cursor(&ctx, pane, cursor);
+                },
+            );
+            pos
+        };
+        let start = view.left_top();
+        assert_eq!(position(1.0, view, start), start);
+        let target = start + vec2(40.0, 0.0);
+        let expected = start.lerp(target, 1.0 - (-1.0_f32).exp());
+        assert!(position(1.04, view, target).distance(expected) < 0.001);
+        assert_eq!(
+            position(1.05, view, view.right_bottom()),
+            view.right_bottom()
+        );
+        let small = Rect::from_min_size(view.min, vec2(320.0, 150.0));
+        let cursor = position(1.06, small, small.center());
+        assert_eq!(cursor, small.center());
+        let size = vec2(296.0, 138.0);
+        let card = card_rect(small, cursor, size);
+        assert_eq!(card.max, small.max);
+        assert!(small.contains_rect(card));
+    }
+
+    #[test]
     fn flips_independently_in_all_four_corners() {
         let view = Rect::from_min_size(pos2(63.0, 112.0), vec2(900.0, 520.0));
         for size in [vec2(296.0, 58.0), vec2(368.0, 88.0)] {
@@ -850,11 +1110,18 @@ mod tests {
         }
     }
 
-    fn paint(sample: &CursorProbeSample, view: Rect) -> Vec<String> {
+    fn paint(sample: &CursorProbeSample, view: Rect, rim: Color32) -> Vec<String> {
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             draw_cursor_probe(ui.painter(), view, view.right_bottom(), sample);
         });
+        if view.is_positive() {
+            assert!(output.shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color == rim && stroke.width == output.pixels_per_point.recip()
+            )));
+        }
         let mut labels = Vec::new();
         for shape in &output.shapes {
             if let egui::Shape::Text(t) = &shape.shape {
@@ -873,12 +1140,52 @@ mod tests {
     }
 
     #[test]
+    fn callout_fits_wrapped_card_and_rim_tracks_tds_or_severe_reflectivity() {
+        let view = Rect::from_min_size(pos2(13.0, 30.0), vec2(220.0, 260.0));
+        let mut report = DualPolNowcastReport::default();
+        let mut sample = sample_cursor_probe(
+            35.84375,
+            -97.75,
+            None,
+            Product::Velocity,
+            0.5,
+            Some(&grid()),
+            Some(MesoField::MlCape),
+        );
+        report.tds_3d.push(Tds3DSignature {
+            lat: sample.lat,
+            lon: sample.lon,
+            debris_top_km_agl: 4.8,
+            min_cc: 0.58,
+            peak_ref_dbz: 56.0,
+            max_delta_vr_mps: 34.0,
+            tilts_detected: 3,
+        });
+        sample.radar_value = Some(60.0);
+        paint(&sample, view, CYAN);
+        sample.dualpol = Some(&report);
+        let labels = paint(&sample, view, CRIMSON);
+        assert!(
+            labels
+                .iter()
+                .any(|s| s == "TDS 4.8 km AGL · CC 0.58 · 0.0 km")
+        );
+        assert!(labels.iter().any(|s| s == "T2 82°F"));
+        sample.dualpol = None;
+        sample.radar_product = Product::Reflectivity;
+        sample.radar_unit = sample.radar_product.unit();
+        paint(&sample, view, CRIMSON);
+        sample.radar_value = Some(59.9);
+        paint(&sample, view, CYAN);
+    }
+
+    #[test]
     fn renders_empty_absent_and_collapsed_without_a_window() {
         let view = Rect::from_min_size(pos2(10.0, 40.0), vec2(560.0, 430.0));
         let empty = frame(vec![]);
         for f in [None, Some(&empty)] {
             let p = sample_cursor_probe(35.334, -97.278, f, Product::Reflectivity, 0.5, None, None);
-            let labels = paint(&p, view);
+            let labels = paint(&p, view, CYAN);
             assert!(labels.iter().any(|s| s == "No data"));
             assert!(labels.iter().any(|s| s == "35.334°N  97.278°W"));
             assert!(
@@ -886,7 +1193,7 @@ mod tests {
                     .iter()
                     .all(|s| !s.contains("NaN") && !s.contains("ECAPE"))
             );
-            assert!(paint(&p, Rect::ZERO).is_empty());
+            assert!(paint(&p, Rect::ZERO, CYAN).is_empty());
         }
     }
 
@@ -899,7 +1206,11 @@ mod tests {
             meso_primary_value: Some(f32::INFINITY),
             ..Default::default()
         };
-        let labels = paint(&p, Rect::from_min_size(Pos2::ZERO, vec2(320.0, 230.0)));
+        let labels = paint(
+            &p,
+            Rect::from_min_size(Pos2::ZERO, vec2(320.0, 230.0)),
+            CYAN,
+        );
         assert!(labels.iter().any(|s| s == "Td2 72°F"));
         assert!(
             !labels
@@ -919,6 +1230,7 @@ mod tests {
             let labels = paint(
                 &p,
                 Rect::from_min_size(pos2(13.0, 30.0), vec2(width, 260.0)),
+                CRIMSON,
             );
             for expected in [
                 "64.5 dBZ",

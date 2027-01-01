@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::theme::GLASS_SPECULAR;
 use egui::{
     emath::GuiRounding,
     pos2,
@@ -36,6 +37,29 @@ fn drawable(rect: Rect) -> bool {
 
 fn pixel(painter: &Painter) -> f32 {
     painter.pixels_per_point().recip()
+}
+
+// Painter-only readouts should respect clipping and overlapping windows without
+// registering an interactive widget over the map.
+fn hovered(painter: &Painter, rect: Rect) -> bool {
+    painter
+        .ctx()
+        .rect_contains_pointer(painter.layer_id(), rect.intersect(painter.clip_rect()))
+}
+
+fn capsule_highlight(painter: &Painter, rect: Rect, hover: f32) {
+    let scale = painter.pixels_per_point();
+    let px = pixel(painter);
+    let radius = rect.height() * 0.5;
+    let left = (rect.left() + radius).round_to_pixels(scale);
+    let right = (rect.right() - radius).round_to_pixels(scale);
+    if right <= left || rect.height() < px {
+        return;
+    }
+    // Center the hairline on the first pixel row, clear of both rounded ends.
+    let y = rect.top().round_to_pixels(scale) + 0.5 * px;
+    let color = GLASS_SPECULAR.lerp_to_gamma(Color32::from_white_alpha(76), hover);
+    painter.hline(left..=right, y, Stroke::new(px, color));
 }
 
 /// Paint a floating panel. Allow four points outside the body for the shadow.
@@ -124,7 +148,7 @@ fn centered(painter: &Painter, rect: Rect, galley: Arc<Galley>, color: Color32) 
 }
 
 fn paint_capsule(
-    painter: &Painter,
+    ui: &Ui,
     rect: Rect,
     response: &Response,
     galley: Arc<Galley>,
@@ -135,12 +159,14 @@ fn paint_capsule(
     if !drawable(rect) {
         return;
     }
+    let painter = ui.painter();
     let animate = |key: &str, on| {
         painter
             .ctx()
             .animate_bool_with_time(response.id.with(key), on, TRANSITION)
     };
-    let hover = animate("hover", response.hovered() || response.has_focus());
+    let focused = response.has_focus();
+    let hover = animate("hover", response.hovered() || focused);
     let selected = animate("active", active);
     let r = rect.height() * 0.5;
     let px = pixel(painter);
@@ -167,6 +193,12 @@ fn paint_capsule(
         Stroke::new(px, rim.lerp_to_gamma(accent, selected)),
         StrokeKind::Inside,
     );
+    if !recessed || selected > 0.0 || hover > 0.0 {
+        capsule_highlight(painter, rect, hover);
+    }
+    if focused {
+        painter.rect_stroke(rect, r, ui.visuals().selection.stroke, StrokeKind::Outside);
+    }
     let ink = ICE
         .lerp_to_gamma(Color32::WHITE, hover)
         .lerp_to_gamma(ICE.lerp_to_gamma(accent, 0.48), selected);
@@ -186,7 +218,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> R
     let (rect, response) = ui.allocate_exact_size(vec2(width, PILL_HEIGHT), Sense::click());
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), active, label));
-    paint_capsule(ui.painter(), rect, &response, galley, active, accent, false);
+    paint_capsule(ui, rect, &response, galley, active, accent, false);
     response
 }
 
@@ -258,15 +290,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), active, label)
         });
-        paint_capsule(
-            ui.painter(),
-            response.rect,
-            &response,
-            galley,
-            active,
-            accent,
-            true,
-        );
+        paint_capsule(ui, response.rect, &response, galley, active, accent, true);
     }
     changed
 }
@@ -405,6 +429,12 @@ pub fn paint_meter_bar(
     }
     let painter = painter.with_clip_rect(rect);
     let px = pixel(&painter);
+    let hover = hovered(&painter, rect);
+    let accent = if hover {
+        accent.lerp_to_gamma(ICE, 0.08)
+    } else {
+        accent
+    };
     let show_labels = rect.height() >= 14.0 && !(left_label.is_empty() && right_label.is_empty());
     let stacked = show_labels && rect.height() >= 23.0;
     let mut track = rect;
@@ -455,6 +485,7 @@ pub fn paint_meter_bar(
             painter.vline(x, rail.y_range(), Stroke::new(px, divider));
         }
     }
+    capsule_highlight(&painter, track, f32::from(hover));
     if !show_labels {
         return;
     }
@@ -570,13 +601,19 @@ pub fn badge_pill(
         anchor_left_center - vec2(0.0, 9.0),
         vec2(galley.size().x + 16.0, 18.0),
     );
+    let hover = hovered(painter, rect);
+    let mut face = obsidian(true).blend(accent.gamma_multiply_u8(32));
+    if hover {
+        face = face.blend(Color32::from_white_alpha(8));
+    }
     painter.rect(
         rect,
         9.0,
-        obsidian(true).blend(accent.gamma_multiply_u8(32)),
+        face,
         Stroke::new(pixel(painter), accent.gamma_multiply_u8(123)),
         StrokeKind::Inside,
     );
+    capsule_highlight(painter, rect, f32::from(hover));
     centered(painter, rect, galley, ICE.lerp_to_gamma(accent, 0.55));
     rect
 }
@@ -760,6 +797,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capsule_reflections_follow_the_physical_pixel_grid() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(scale);
+            let anchor = pos2(10.3, 54.7);
+            let meter = Rect::from_min_size(pos2(10.3, 80.3), vec2(130.0, 28.0));
+            let mut pill_top = 0.0;
+            let out = render(&ctx, RawInput::default(), |ui| {
+                pill_top = pill_button(ui, "Loop", false, CYAN).rect.top();
+                badge_pill(ui.painter(), anchor, "LIVE", CYAN);
+                paint_meter_bar(ui.painter(), meter, 0.5, CYAN, "RAM", "50%");
+            });
+            let mut tops = vec![];
+            for shape in shapes(&out) {
+                if let Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } = shape
+                    && stroke.color == GLASS_SPECULAR
+                {
+                    assert_eq!(stroke.width, 1.0 / scale);
+                    assert_eq!(a.y, b.y);
+                    assert!(a.x < b.x);
+                    for x in [a.x * scale, b.x * scale] {
+                        assert!((x - x.round()).abs() < 1e-4);
+                    }
+                    tops.push(a.y * scale);
+                }
+            }
+            assert_eq!(tops.len(), 3);
+            for (actual, top) in
+                tops.into_iter()
+                    .zip([pill_top, anchor.y - 9.0, meter.bottom() - 10.0])
+            {
+                let expected = (top * scale).round() + 0.5;
+                assert!((actual - expected).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn badge_and_meter_hover_lift_only_the_target() {
+        let ctx = Context::default();
+        let anchor = pos2(20.0, 50.0);
+        let meter = Rect::from_min_size(pos2(20.0, 90.0), vec2(150.0, 10.0));
+        let frame = |pointer| {
+            let input = RawInput {
+                events: vec![Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut badge = Rect::NOTHING;
+            let out = render(&ctx, input, |ui| {
+                badge = badge_pill(ui.painter(), anchor, "LIVE", CYAN);
+                paint_meter_bar(ui.painter(), meter, 1.0, CYAN, "", "");
+            });
+            let fill = |rect| {
+                shapes(&out)
+                    .find_map(|shape| match shape {
+                        Shape::Rect(r) if r.rect == rect => Some(r.fill),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            (fill(badge), fill(meter.shrink(1.0)))
+        };
+        let base = frame(Pos2::ZERO);
+        let badge = frame(anchor + vec2(8.0, 0.0));
+        let rail = frame(meter.center());
+        assert!(badge.0.r() > base.0.r());
+        assert_eq!(badge.1, base.1);
+        assert_eq!(rail.0, base.0);
+        assert!(rail.1.r() > base.1.r());
+    }
+
+    #[test]
+    fn focused_pill_uses_the_theme_ring_even_when_selected() {
+        let ctx = Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let ring = ctx.global_style().visuals.selection.stroke;
+        let draw = |ui: &mut Ui| pill_button(ui, "Loop", true, Color32::RED).request_focus();
+        render(&ctx, RawInput::default(), draw);
+        let out = render(&ctx, RawInput::default(), draw);
+        assert!(shapes(&out).any(|shape| matches!(shape, Shape::Rect(r)
+            if r.stroke == ring && r.stroke_kind == StrokeKind::Outside)));
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub const BG_HOVER: Color32 = Color32::from_rgba_unmultiplied_const(27, 40, 64, 
 pub const BG_ACTIVE: Color32 = Color32::from_rgba_unmultiplied_const(10, 32, 50, 248);
 
 pub const GLASS_BASE: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 218);
-pub const GLASS_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(14, 20, 34, 238);
+pub const GLASS_ELEVATED: Color32 = Color32::from_rgba_unmultiplied_const(10, 15, 24, 240);
 pub const GLASS_PILL: Color32 = Color32::from_rgba_unmultiplied_const(12, 18, 30, 212);
 pub const GLASS_RIM: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 22);
 pub const GLASS_SPECULAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 44);
@@ -36,7 +36,7 @@ pub const BORDER_BEVEL_DARK: Color32 = GLASS_SHADOW;
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(203, 213, 225);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(123, 140, 166);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(137, 154, 180);
 
 /// Active tools and telemetry.
 pub const ACCENT_PRIMARY: Color32 = Color32::from_rgb(56, 189, 248);
@@ -61,17 +61,18 @@ pub const ACCENT_WARN_FFW: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 pub const ACCENT_WARN_SMW: Color32 = Color32::from_rgb(0xFB, 0x92, 0x3C);
 
 pub const RADIUS_PILL: f32 = 10.0;
+const RADIUS_POPUP: f32 = 8.0;
 pub const RADIUS_CARD: f32 = 12.0;
 pub const RADIUS_CHIP: f32 = 7.0;
 pub const RADIUS_CONTROL: f32 = 6.0;
-pub const SHADOW_ALPHA: u8 = 110;
+pub const SHADOW_ALPHA: u8 = 96;
 
-/// Floating windows and menus share the same rim and corner geometry.
+/// Floating windows, menus and tooltips share the same rim and corner geometry.
 pub fn glass_window_frame() -> Frame {
     Frame::new()
         .fill(GLASS_ELEVATED)
-        .stroke(Stroke::new(1.0, GLASS_RIM))
-        .corner_radius(RADIUS_CARD)
+        .stroke(Stroke::new(1.0, GLASS_SPECULAR))
+        .corner_radius(RADIUS_POPUP)
         .inner_margin(Margin::same(12))
         .shadow(Shadow {
             offset: [0, 8],
@@ -86,7 +87,7 @@ pub fn glass_pill_frame() -> Frame {
     Frame::new()
         .fill(GLASS_PILL)
         .stroke(Stroke::new(1.0, GLASS_RIM))
-        .corner_radius(RADIUS_PILL)
+        .corner_radius(RADIUS_POPUP)
         .inner_margin(Margin::symmetric(8, 3))
 }
 
@@ -163,6 +164,7 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
     visuals.window_fill = window.fill;
     visuals.window_stroke = window.stroke;
     visuals.window_corner_radius = window.corner_radius;
+    // Hover tooltips use Frame::popup, which takes its radius from menus.
     visuals.menu_corner_radius = window.corner_radius;
     visuals.faint_bg_color = BG_FAINT;
     visuals.extreme_bg_color = BG_CANVAS;
@@ -180,36 +182,43 @@ pub fn apply_radarscope_theme(ctx: &egui::Context) {
     visuals.window_highlight_topmost = true;
 
     visuals.window_shadow = window.shadow;
+    // Match the compact shadow used by the colorbar's custom readout frame.
     visuals.popup_shadow = Shadow {
-        offset: [0, 4],
-        blur: 14,
+        offset: [0, 2],
+        blur: 10,
         spread: 0,
         color: Color32::from_black_alpha(SHADOW_ALPHA),
     };
 
+    let focus = Stroke::new(2.0, ACCENT_PRIMARY);
     visuals.selection = Selection {
         bg_fill: BG_ACTIVE,
-        stroke: Stroke::new(1.0, ACCENT_CYAN),
+        stroke: focus,
     };
 
     visuals.text_cursor = TextCursorStyle {
-        stroke: Stroke::new(2.0, ACCENT_CYAN),
+        stroke: focus,
         ..Default::default()
     };
 
-    let widget = |fill, border, width| WidgetVisuals {
+    let widget = |fill, bg_stroke, width| WidgetVisuals {
         bg_fill: fill,
         weak_bg_fill: fill,
-        bg_stroke: Stroke::new(1.0, border),
+        bg_stroke,
         corner_radius: CornerRadius::from(RADIUS_CHIP),
         fg_stroke: Stroke::new(width, TEXT_PRIMARY),
         expansion: 0.0,
     };
-    let focus = ACCENT_PRIMARY.gamma_multiply(0.8);
+    let subtle = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets = Widgets {
-        noninteractive: widget(BG_PANEL, BORDER_SUBTLE, 1.0),
-        inactive: widget(BG_SURFACE, BORDER_SUBTLE, 1.0),
-        hovered: widget(BG_HOVER, ACCENT_PRIMARY.gamma_multiply(0.45), 1.5),
+        noninteractive: widget(BG_PANEL, subtle, 1.0),
+        inactive: widget(BG_SURFACE, subtle, 1.0),
+        hovered: widget(
+            BG_HOVER,
+            Stroke::new(1.0, ACCENT_PRIMARY.gamma_multiply(0.45)),
+            1.5,
+        ),
+        // egui also uses the active background stroke for keyboard focus.
         active: widget(BG_ACTIVE, focus, 1.5),
         open: widget(BG_ACTIVE, focus, 1.5),
     };
@@ -307,6 +316,7 @@ pub fn tactical_led(ui: &mut egui::Ui, color: Color32, label: &str) {
 pub fn pill_badge(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) {
     glass_pill_frame()
         .fill(bg)
+        .corner_radius(RADIUS_PILL)
         .inner_margin(Margin::symmetric(5, 2))
         .show(ui, |ui| {
             ui.label(mono_readout(label, fg).size(11.0).strong());
@@ -345,15 +355,38 @@ pub fn section_header(ui: &mut egui::Ui, title: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visual_qa::wcag_contrast_ratio;
 
-    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
-        let luminance = |color| {
-            // Convert the composited sRGB colors to linear light.
-            let rgb = egui::Rgba::from(color);
-            0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b()
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    #[test]
+    fn wcag_2_1_contrast_matrix() {
+        // Reference ratios for opaque canvas and glass composited over that canvas.
+        // Apply the AA floor before rounding, including for small colored labels.
+        for (name, ink, canvas, glass) in [
+            ("TEXT_PRIMARY", TEXT_PRIMARY, 18.299309, 17.831111),
+            ("TEXT_SECONDARY", TEXT_SECONDARY, 13.502511, 13.157042),
+            ("TEXT_MUTED", TEXT_MUTED, 7.011722, 6.832323),
+            ("ACCENT_CYAN", ACCENT_CYAN, 9.357895, 9.118468),
+            ("ACCENT_AMBER", ACCENT_AMBER, 9.334430, 9.095604),
+            ("ACCENT_EMERALD", ACCENT_EMERALD, 7.903003, 7.700800),
+            ("ACCENT_CRIMSON", ACCENT_CRIMSON, 5.459764, 5.320073),
+            ("ACCENT_VIOLET", ACCENT_VIOLET, 5.066642, 4.937009),
+            ("ACCENT_WARN_FFW", ACCENT_WARN_FFW, 8.798001, 8.572900),
+            ("ACCENT_WARN_SMW", ACCENT_WARN_SMW, 8.857666, 8.631038),
+        ] {
+            for (surface, bg, expected) in [
+                ("BG_CANVAS", BG_CANVAS, canvas),
+                ("GLASS_BASE", GLASS_BASE, glass),
+            ] {
+                let ratio = wcag_contrast_ratio(ink, bg);
+                assert!(ratio >= 4.5, "{name} on {surface} has contrast {ratio}:1");
+                assert!(
+                    (ratio - expected).abs() < 1e-5,
+                    "{name} on {surface} expected {expected}:1, got {ratio}:1"
+                );
+            }
+        }
+        // A white map tile gives the brightest possible backing for muted text.
+        assert!(wcag_contrast_ratio(TEXT_MUTED, Color32::WHITE.blend(GLASS_BASE)) >= 4.5);
     }
 
     #[test]
@@ -370,24 +403,26 @@ mod tests {
             GLASS_ELEVATED,
             GLASS_PILL,
         ] {
-            let bg = BG_CANVAS.blend(surface);
-            assert!(contrast_ratio(TEXT_PRIMARY, bg) >= 7.0);
-            assert!(contrast_ratio(TEXT_SECONDARY, bg) >= 7.0);
+            assert!(wcag_contrast_ratio(TEXT_PRIMARY, surface) >= 7.0);
+            assert!(wcag_contrast_ratio(TEXT_SECONDARY, surface) >= 7.0);
             for fg in [
+                TEXT_MUTED,
                 ACCENT_CYAN,
                 ACCENT_LIVE,
                 ACCENT_WARN_SVR,
                 ACCENT_WARN_FFW,
                 ACCENT_WARN_SMW,
             ] {
-                let ratio = contrast_ratio(fg, bg);
-                assert!(ratio >= 4.5, "{fg:?} on {bg:?} has contrast {ratio:.2}:1");
+                let ratio = wcag_contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 4.5,
+                    "{fg:?} on {surface:?} has contrast {ratio:.2}:1"
+                );
             }
             // Hover uses brighter primary text. Violet is a marker color.
             let min_text = if surface == BG_HOVER { 4.0 } else { 4.5 };
-            assert!(contrast_ratio(TEXT_MUTED, bg) >= min_text);
-            assert!(contrast_ratio(ACCENT_WARN_TOR, bg) >= min_text);
-            assert!(contrast_ratio(ACCENT_VIOLET, bg) >= 3.0);
+            assert!(wcag_contrast_ratio(ACCENT_WARN_TOR, surface) >= min_text);
+            assert!(wcag_contrast_ratio(ACCENT_VIOLET, surface) >= 3.0);
         }
     }
 
@@ -434,22 +469,32 @@ mod tests {
         let style = ctx.global_style();
         let visuals = &style.visuals;
         assert_eq!(Frame::window(&style), glass_window_frame());
-        assert_eq!(visuals.window_corner_radius, CornerRadius::same(12));
-        assert_eq!(visuals.menu_corner_radius, CornerRadius::same(12));
-        assert_eq!(visuals.window_fill, GLASS_ELEVATED);
+        let popup = Frame::popup(&style);
+        assert_eq!(popup, Frame::menu(&style));
+        assert_eq!(popup.corner_radius, CornerRadius::same(8));
+        assert_eq!(visuals.window_corner_radius, popup.corner_radius);
+        assert_eq!(glass_pill_frame().corner_radius, popup.corner_radius);
+        assert_eq!(popup.fill, Color32::from_rgba_unmultiplied(10, 15, 24, 240));
+        assert_eq!(popup.stroke, Stroke::new(1.0, GLASS_SPECULAR));
+        assert_eq!(popup.shadow, visuals.popup_shadow);
         assert!(visuals.window_shadow.blur > 0 && visuals.popup_shadow.blur > 0);
         assert_eq!(card_frame().corner_radius, CornerRadius::same(12));
         assert_eq!(card_frame().fill, BG_ELEVATED);
         assert_eq!(glass_pill_frame().fill, GLASS_PILL);
-        for frame in [glass_window_frame(), glass_pill_frame(), card_frame()] {
+        for frame in [glass_pill_frame(), card_frame()] {
             assert_eq!(frame.stroke, Stroke::new(1.0, GLASS_RIM));
         }
         assert_eq!(style.spacing.item_spacing, vec2(8.0, 6.0));
         assert_eq!(style.spacing.button_padding, vec2(10.0, 5.0));
         assert!(style.spacing.scroll.floating);
         assert_eq!(style.spacing.scroll.allocated_width(), 0.0);
-        assert_eq!(visuals.selection.stroke, Stroke::new(1.0, ACCENT_PRIMARY));
+        assert_eq!(visuals.selection.stroke, Stroke::new(2.0, ACCENT_PRIMARY));
         let widgets = &visuals.widgets;
+        assert_eq!(widgets.active.bg_stroke, visuals.selection.stroke);
+        assert_eq!(widgets.open.bg_stroke, visuals.selection.stroke);
+        for widget in [&widgets.noninteractive, &widgets.inactive, &widgets.hovered] {
+            assert_eq!(widget.bg_stroke.width, 1.0);
+        }
         for widget in [
             &widgets.noninteractive,
             &widgets.inactive,
@@ -458,7 +503,6 @@ mod tests {
             &widgets.open,
         ] {
             assert_eq!(widget.corner_radius, CornerRadius::same(7));
-            assert_eq!(widget.bg_stroke.width, 1.0);
             assert_eq!(widget.expansion, 0.0);
         }
     }

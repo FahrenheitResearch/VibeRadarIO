@@ -398,6 +398,49 @@ fn dualpol_badges(report: &rs_arwen::DualPolNowcastReport) -> (Vec<ZdrColBadge>,
     (columns, debris)
 }
 
+fn camera_fly_to_id() -> egui::Id {
+    egui::Id::new("rs_viewport_camera_fly_to")
+}
+
+/// Start or redirect the shared map camera's flight from its current position.
+pub fn request_camera_fly_to(ctx: &egui::Context, lat: f64, lon: f64, target_zoom: f64) {
+    if !lat.is_finite() || !lon.is_finite() || !target_zoom.is_finite() {
+        return;
+    }
+    let mut target = MercatorCamera::default();
+    target.focus_site(lat, lon, target_zoom);
+    ctx.data_mut(|data| data.insert_temp(camera_fly_to_id(), target));
+    ctx.request_repaint();
+}
+
+fn cancel_camera_fly_to(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<MercatorCamera>(camera_fly_to_id()));
+}
+
+fn step_camera_fly_to(ctx: &egui::Context, camera: &mut MercatorCamera) {
+    let Some(target) = ctx.data(|data| data.get_temp::<MercatorCamera>(camera_fly_to_id())) else {
+        return;
+    };
+    // Extra layout passes share the same frame time.
+    if ctx.current_pass_index() != 0 {
+        return;
+    }
+    let dt = ctx.input(|i| f64::from(i.stable_dt).clamp(0.0, 0.05));
+    let ease = 1.0 - (-12.0 * dt).exp();
+    camera.center_lat += (target.center_lat - camera.center_lat) * ease;
+    camera.center_lon += (target.center_lon - camera.center_lon) * ease;
+    camera.zoom += (target.zoom - camera.zoom) * ease;
+    if (target.center_lat - camera.center_lat).abs() <= 1e-4
+        && (target.center_lon - camera.center_lon).abs() <= 1e-4
+        && (target.zoom - camera.zoom).abs() <= 0.01
+    {
+        *camera = target;
+        cancel_camera_fly_to(ctx);
+    } else {
+        ctx.request_repaint();
+    }
+}
+
 /// Render the synchronized 1 / 2 / 4-pane RadarScope Pro slippy-map viewport.
 ///
 /// Returns `Vec<(pane_index, (width_px, height_px))>` so the CUDA/CPU renderer can size each
@@ -439,6 +482,7 @@ pub fn draw_multi_pane_viewport(
     // are 100% synchronized across ALL panes on this exact frame!
     let mut pane_responses = Vec::with_capacity(visible_count);
     let mut hover = None;
+    let mut manual_navigation = false;
     let probe_enabled = state.cursor_probe_enabled
         && !state.rhi_drawing
         && !state.ruler.active
@@ -447,6 +491,7 @@ pub fn draw_multi_pane_viewport(
     for (pane_idx, &pane_rect) in pane_rects.iter().enumerate() {
         let pane_id = ui.id().with(("rs_viewport_pane", pane_idx));
         let resp = ui.interact(pane_rect, pane_id, Sense::click_and_drag());
+        manual_navigation |= resp.dragged() || resp.drag_stopped();
         // Register after the canvas so the divider wins hit-testing and captures
         // the whole drag, including motion outside its initial 28-point strip.
         if swipe {
@@ -462,6 +507,7 @@ pub fn draw_multi_pane_viewport(
             if handle.dragged_by(PointerButton::Primary)
                 || handle.drag_stopped_by(PointerButton::Primary)
             {
+                manual_navigation = true;
                 if let Some(pos) = ui.ctx().pointer_interact_pos() {
                     state.compare_swipe_pos =
                         ((pos.x - pane_rect.left()) / pane_rect.width()).clamp(0.05, 0.95);
@@ -485,10 +531,11 @@ pub fn draw_multi_pane_viewport(
         let w = f64::from(pane_rect.width().max(1.0));
         let h = f64::from(pane_rect.height().max(1.0));
 
+        // The interaction position survives PointerGone for one pass. Hover must clear now.
         if (resp.hovered() || resp.dragged())
             && let Some(pos) = resp
                 .hover_pos()
-                .or_else(|| ui.ctx().pointer_interact_pos())
+                .or_else(|| ui.ctx().pointer_hover_pos())
                 .filter(|p| pane_rect.contains(*p))
         {
             hover = Some((pane_idx, pos));
@@ -497,13 +544,10 @@ pub fn draw_multi_pane_viewport(
 
             // Smooth cursor-anchored scroll-wheel & trackpad pinch zoom
             if resp.hovered() {
-                let (scroll_y, pinch_zoom) = ui.ctx().input(|i| {
-                    let sy_delta = i.smooth_scroll_delta.y;
-                    let pinch = i.zoom_delta();
-                    (sy_delta, pinch)
-                });
-                if scroll_y.abs() > 0.01 {
-                    let delta_zoom = f64::from(scroll_y) * 0.0045;
+                let (scroll, pinch_zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+                manual_navigation |= scroll != Vec2::ZERO || (pinch_zoom - 1.0).abs() > 0.001;
+                if scroll.y.abs() > 0.01 {
+                    let delta_zoom = f64::from(scroll.y) * 0.0045;
                     state.camera.zoom_at_screen_point(delta_zoom, sx, sy, w, h);
                 }
                 if (pinch_zoom - 1.0).abs() > 0.001 {
@@ -588,6 +632,7 @@ pub fn draw_multi_pane_viewport(
             && !state.ruler.active
             && !state.meso.sounding_click_mode
         {
+            manual_navigation = true;
             state.active_pane = target;
             if let Some(pos) = resp.interact_pointer_pos() {
                 let sx = f64::from(pos.x - pane_rect.left());
@@ -602,6 +647,12 @@ pub fn draw_multi_pane_viewport(
         }
 
         pane_responses.push(resp);
+    }
+
+    if manual_navigation {
+        cancel_camera_fly_to(ui.ctx());
+    } else {
+        step_camera_fly_to(ui.ctx(), &mut state.camera);
     }
 
     // Unproject once, after this frame's pan and zoom, in full map coordinates.
@@ -889,9 +940,13 @@ pub fn draw_multi_pane_viewport(
             draw_ruler(&pane_painter, pane_rect, &state.camera, &state.ruler);
         }
 
-        // 10. Synchronized crosshairs across ALL panes
+        // Swipe has two sources but only one map. Only separate maps mirror the cursor.
         if let Some(hover_ll) = state.hover_lat_lon {
-            draw_crosshair(&pane_painter, pane_rect, &state.camera, hover_ll);
+            if visible_count > 1 && pane_idx != hovered_side {
+                draw_sibling_reticle(&pane_painter, pane_rect, state.camera, hover_ll);
+            } else {
+                draw_crosshair(&pane_painter, pane_rect, &state.camera, hover_ll);
+            }
         }
 
         // Contextual pointer cursor feedback
@@ -1226,6 +1281,29 @@ pub fn draw_multi_pane_viewport(
     sizes
 }
 
+fn draw_sibling_reticle(
+    pane_painter: &egui::Painter,
+    rect: Rect,
+    camera: MercatorCamera,
+    (lat, lon): (f64, f64),
+) {
+    let (x, y) = camera.lat_lon_to_screen(lat, lon, rect.width().into(), rect.height().into());
+    let center = rect.min + vec2(x, y);
+    if !rect.contains(center) {
+        return;
+    }
+
+    let sky = ACCENT_CYAN.gamma_multiply_u8(210);
+    let halo = BG_CANVAS.gamma_multiply_u8(195);
+    for dir in [Vec2::LEFT, Vec2::RIGHT, Vec2::UP, Vec2::DOWN] {
+        let arm = [center + dir * 4.0, center + dir * 20.0];
+        pane_painter.line_segment(arm, Stroke::new(3.0, halo));
+        pane_painter.line_segment(arm, Stroke::new(1.0, sky));
+    }
+    pane_painter.circle_filled(center, 2.5, halo);
+    pane_painter.circle_filled(center, 1.5, sky);
+}
+
 fn draw_pane_dividers(painter: &egui::Painter, area: Rect, panes: &[Rect], active: usize) {
     let scale = painter.pixels_per_point();
     let px = scale.recip();
@@ -1471,6 +1549,7 @@ fn draw_zoom_pill(
             .on_hover_text(hint);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
         if response.clicked() {
+            cancel_camera_fly_to(ui.ctx());
             if delta == 0.0 {
                 commands.push(UiCommand::RecenterOnSite);
             } else {
@@ -2770,6 +2849,164 @@ mod tests {
             sim_count: 0,
             site_lat_lon,
         }
+    }
+
+    fn map_frames(
+        ctx: &egui::Context,
+        screen: Rect,
+    ) -> impl FnMut(&mut UiState, Vec<egui::Event>) -> egui::FullOutput {
+        let folder = rs_ingest::default_cache_dir().join("tiles");
+        let tiles = TileManager::new(folder.clone());
+        let vectors = VectorTileManager::new(folder);
+        let mut cache = TileTextureCache::new();
+        move |state, events| {
+            state.overlays.show_basemap = false;
+            let input = empty_map(&tiles, &vectors, (35.33, -97.28));
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut Vec::new());
+            })
+        }
+    }
+
+    #[test]
+    fn hover_reticles_follow_only_sibling_maps_and_clear_on_exit() {
+        use egui::{Event, epaint::Shape};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let ctx = egui::Context::default();
+        let mut tick = map_frames(&ctx, screen);
+        let sky = ACCENT_CYAN.gamma_multiply_u8(210);
+        for (layout, compare_mode) in [
+            (PaneLayout::Dual, CompareMode::Off),
+            (PaneLayout::Quad, CompareMode::Off),
+            (PaneLayout::Single, CompareMode::SideBySide),
+            (PaneLayout::Quad, CompareMode::Swipe),
+        ] {
+            let mut state = UiState {
+                layout,
+                compare_mode,
+                ..Default::default()
+            };
+            let panes = map_rects(screen, &state);
+            state.active_pane = panes.len() - 1;
+            tick(&mut state, vec![]);
+            // The left arm extends past the map edge and must be clipped.
+            let offset = vec2(8.0, 190.0);
+            let pos = panes[0].min + offset;
+            let out = tick(&mut state, vec![Event::PointerMoved(pos)]);
+            assert!(state.hover_lat_lon.is_some());
+            for (idx, pane) in panes.iter().enumerate() {
+                let center = pane.min + offset;
+                let mut dots = 0;
+                let mut arms = 0;
+                for shape in out.shapes.iter().filter(|s| s.clip_rect == *pane) {
+                    match &shape.shape {
+                        Shape::Circle(dot) if dot.fill == sky => {
+                            assert!(dot.center.distance(center) < 0.01);
+                            assert_eq!(dot.radius, 1.5);
+                            dots += 1;
+                        }
+                        Shape::LineSegment { points, stroke } if stroke.color == sky => {
+                            assert!((points[0].distance(center) - 4.0).abs() < 0.01);
+                            assert!((points[1].distance(points[0]) - 16.0).abs() < 0.01);
+                            arms += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!((dots, arms), if idx == 0 { (0, 0) } else { (1, 4) });
+            }
+            let out = tick(&mut state, vec![Event::PointerGone]);
+            assert_eq!(state.hover_lat_lon, None);
+            assert!(!out.shapes.iter().any(|s| match &s.shape {
+                Shape::Circle(dot) => dot.fill == sky,
+                Shape::LineSegment { stroke, .. } => stroke.color == sky,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn camera_fly_to_eases_then_snaps_and_clears() {
+        let ctx = egui::Context::default();
+        let mut tick = map_frames(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0)));
+        let mut state = UiState::default();
+        let start = state.camera;
+        let target = MercatorCamera {
+            center_lat: 36.5,
+            center_lon: -99.0,
+            zoom: 10.0,
+        };
+        request_camera_fly_to(&ctx, target.center_lat, target.center_lon, target.zoom);
+        for frame in 1..=18 {
+            tick(&mut state, vec![]);
+            let ease = 1.0 - (-12.0 * f64::from(frame) / 60.0).exp();
+            for (from, to, current) in [
+                (start.center_lat, target.center_lat, state.camera.center_lat),
+                (start.center_lon, target.center_lon, state.camera.center_lon),
+                (start.zoom, target.zoom, state.camera.zoom),
+            ] {
+                assert!((current - (from + (to - from) * ease)).abs() < 1e-6);
+            }
+        }
+        for _ in 0..42 {
+            tick(&mut state, vec![]);
+            if state.camera == target {
+                break;
+            }
+        }
+        assert_eq!(state.camera, target);
+        state.camera = start;
+        tick(&mut state, vec![]);
+        assert_eq!(state.camera, start);
+    }
+
+    #[test]
+    fn dragging_and_scrolling_interrupt_camera_fly_to_before_it_steps() {
+        use egui::{Event, Modifiers, MouseWheelUnit};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0));
+        let mut tick = map_frames(&ctx, screen);
+        let mut state = UiState::default();
+        let start = screen.center();
+        let end = start + vec2(32.0, 12.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        request_camera_fly_to(&ctx, 37.0, -99.0, 11.0);
+        tick(&mut state, vec![Event::PointerMoved(start)]);
+        tick(&mut state, vec![button(start, true)]);
+        let mut expected = state.camera;
+        expected.pan_by_pixels(32.0, 12.0);
+        tick(&mut state, vec![Event::PointerMoved(end)]);
+        assert_eq!(state.camera, expected);
+        tick(&mut state, vec![button(end, false)]);
+        tick(&mut state, vec![]);
+        assert_eq!(state.camera, expected);
+
+        request_camera_fly_to(&ctx, 37.0, -99.0, 11.0);
+        let scroll = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -4.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        tick(&mut state, vec![Event::PointerMoved(start), scroll]);
+        assert!(state.camera.zoom < expected.zoom);
+        assert!((state.camera.center_lat - expected.center_lat).abs() < 1e-9);
+        assert!((state.camera.center_lon - expected.center_lon).abs() < 1e-9);
+        assert!(ctx.data(|data| {
+            data.get_temp::<MercatorCamera>(camera_fly_to_id())
+                .is_none()
+        }));
     }
 
     #[test]

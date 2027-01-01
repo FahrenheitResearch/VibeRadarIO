@@ -15,6 +15,7 @@ const CAPACITY: usize = 4;
 const DEDUP_WINDOW: Duration = Duration::from_secs(2);
 const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(250);
+const SLIDE: f32 = 8.0;
 const WIDTH: f32 = 312.0;
 const HEIGHT: f32 = 40.0;
 const DETAIL_HEIGHT: f32 = 18.0;
@@ -65,15 +66,41 @@ pub struct ToastItem {
     pub detail: Option<String>,
     pub created_at: Instant,
     pub ttl: Duration,
+    paused_at: Option<Instant>,
+    paused_for: Duration,
 }
 
 impl ToastItem {
-    fn opacity(&self, age: Duration) -> f32 {
-        let entering = age.as_secs_f32() / FADE_IN.as_secs_f32();
-        let leaving = self.ttl.saturating_sub(age).as_secs_f32() / FADE_OUT.as_secs_f32();
-        let t = entering.min(leaving).min(1.0);
-        t * t * (3.0 - 2.0 * t)
+    fn remaining(&self, now: Instant) -> Duration {
+        let age = self
+            .paused_at
+            .unwrap_or(now)
+            .saturating_duration_since(self.created_at);
+        self.ttl.saturating_sub(age.saturating_sub(self.paused_for))
     }
+
+    fn set_hovered(&mut self, now: Instant, hovered: bool) {
+        if hovered {
+            self.paused_at.get_or_insert(now);
+        } else if let Some(start) = self.paused_at.take() {
+            self.paused_for += now.saturating_duration_since(start);
+        }
+    }
+
+    // The entrance must finish even if the card appears under the cursor.
+    fn entrance(&self, now: Instant) -> f32 {
+        smoothstep(now.saturating_duration_since(self.created_at), FADE_IN)
+    }
+
+    fn opacity(&self, now: Instant) -> f32 {
+        self.entrance(now)
+            .min(smoothstep(self.remaining(now), FADE_OUT))
+    }
+}
+
+fn smoothstep(elapsed: Duration, duration: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[derive(Default)]
@@ -106,6 +133,8 @@ impl ToastManager {
             detail: detail.filter(|s| !s.trim().is_empty()),
             created_at: now,
             ttl: kind.ttl(),
+            paused_at: None,
+            paused_for: Duration::ZERO,
         });
         self.next_id = self.next_id.wrapping_add(1);
     }
@@ -130,8 +159,7 @@ impl ToastManager {
     }
 
     pub fn prune(&mut self, now: Instant) {
-        self.items
-            .retain(|item| now.saturating_duration_since(item.created_at) < item.ttl);
+        self.items.retain(|item| !item.remaining(now).is_zero());
         while self
             .recent
             .front()
@@ -165,11 +193,9 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
     let bounds = ctx.content_rect().shrink(8.0);
     if bounds.width() < 48.0 || bounds.height() < HEIGHT {
         // No readable pill fits. A resize will also trigger layout.
-        for item in &manager.items {
-            ctx.request_repaint_after(
-                item.ttl
-                    .saturating_sub(now.saturating_duration_since(item.created_at)),
-            );
+        for item in &mut manager.items {
+            item.set_hovered(now, false);
+            ctx.request_repaint_after(item.remaining(now));
         }
         return;
     }
@@ -177,10 +203,14 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
     let right = anchor.x.clamp(bounds.left() + width, bounds.right());
     let mut bottom = anchor.y.clamp(bounds.top() + HEIGHT, bounds.bottom());
     let mut dismissed = None;
-    for (slot, item) in manager.items.iter().rev().enumerate() {
+    let mut animating = false;
+    for (slot, item) in manager.items.iter_mut().rev().enumerate() {
         let available = bottom - bounds.top();
         if available < HEIGHT {
-            break;
+            // Even a previously hovered card can leave the stack on resize.
+            item.set_hovered(now, false);
+            ctx.request_repaint_after(item.remaining(now));
+            continue;
         }
         let show_detail = item.detail.is_some() && available >= HEIGHT + DETAIL_HEIGHT;
         let height = if show_detail {
@@ -188,8 +218,12 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
         } else {
             HEIGHT
         };
-        let rect = Rect::from_min_size(pos2(right - width, bottom - height), vec2(width, height));
-        let age = now.saturating_duration_since(item.created_at);
+        let entrance = item.entrance(now);
+        let slide = SLIDE * (1.0 - entrance);
+        let rect = Rect::from_min_size(
+            pos2(right - width + slide, bottom - height),
+            vec2(width, height),
+        );
 
         // Reuse just four area states, but bind clicks to the event, so a new
         // arrival between press and release cannot dismiss the wrong toast.
@@ -209,9 +243,20 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
                     dismissed = Some(item.id);
                     return;
                 }
+                // Response hit testing uses last frame's widget bounds. Follow
+                // the moving card and clear the pause immediately on pointer exit.
+                let hovered = ctx.pointer_hover_pos().is_some_and(|pos| {
+                    rect.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id())
+                });
+                item.set_hovered(now, hovered);
+                animating |= !hovered || entrance < 1.0;
                 let mut painter = ui.painter().clone();
-                painter.multiply_opacity(item.opacity(age));
-                paint_pill(&painter, rect, item, age, show_detail, response.hovered());
+                painter.multiply_opacity(item.opacity(now));
+                let remaining = item.remaining(now).as_secs_f32() / item.ttl.as_secs_f32();
+                let shortened = paint_pill(&painter, rect, item, remaining, show_detail, hovered);
+                if shortened && hovered {
+                    show_preview(&response, item, bounds);
+                }
             });
         bottom = rect.top() - GAP;
     }
@@ -219,19 +264,49 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
     if let Some(id) = dismissed {
         manager.items.retain(|item| item.id != id);
     }
-    if !manager.is_empty() {
+    if animating || dismissed.is_some() {
         ctx.request_repaint();
     }
 }
 
+fn show_preview(response: &egui::Response, item: &ToastItem, bounds: Rect) {
+    // Leave the card clickable even on short displays. Only paint whole rows
+    // in the larger of the two spaces above and below the card.
+    let card = response.rect;
+    let space = (card.top() - bounds.top()).max(bounds.bottom() - card.bottom());
+    let margin = egui::Frame::popup(&response.ctx.global_style()).total_margin();
+    let rows = ((space - margin.sum().y - GAP) / DETAIL_HEIGHT) as usize;
+    if rows == 0 {
+        return;
+    }
+    egui::Tooltip::for_widget(response)
+        .width(card.width())
+        .show(|ui| {
+            let message = match &item.detail {
+                Some(detail) => format!("{}\n{detail}", item.title),
+                None => item.title.clone(),
+            };
+            let mut job = LayoutJob::simple(
+                message,
+                FontId::proportional(13.0),
+                ui.visuals().text_color(),
+                ui.available_width(),
+            );
+            job.sections[0].format.line_height = Some(DETAIL_HEIGHT);
+            job.wrap.max_rows = rows;
+            ui.add(egui::Label::new(job).wrap().show_tooltip_when_elided(false));
+        });
+}
+
+/// Returns whether the complete message needs a hover preview.
 fn paint_pill(
     painter: &Painter,
     rect: Rect,
     item: &ToastItem,
-    age: Duration,
+    remaining: f32,
     show_detail: bool,
     hovered: bool,
-) {
+) -> bool {
     let accent = item.kind.color();
     for (drop, blur, alpha) in [(6, 20, 92), (2, 5, 68)] {
         let shadow = Shadow {
@@ -260,12 +335,14 @@ fn paint_pill(
     painter.rect_filled(bar, 2, accent);
 
     let left = rect.left() + 12.0;
-    let remaining = 1.0 - age.as_secs_f32() / item.ttl.as_secs_f32();
-    painter.hline(
-        left..=left + (rect.width() - 24.0) * remaining,
-        rect.bottom() - 1.5,
-        Stroke::new(1.0, accent.gamma_multiply(0.6)),
-    );
+    let end = left + (rect.width() - 24.0) * remaining;
+    for (width, intensity) in [(5.0, 0.10), (3.0, 0.22), (1.5, 1.0)] {
+        painter.hline(
+            left..=end,
+            rect.bottom() - 2.5,
+            Stroke::new(width, accent.gamma_multiply(intensity)),
+        );
+    }
 
     let title_y = rect.top() + HEIGHT * 0.5;
     let mut text_left = rect.left() + 21.0;
@@ -288,24 +365,28 @@ fn paint_pill(
         pos2(text_left, rect.top() + 3.0),
         rect.max - vec2(12.0, 3.0),
     );
-    let text = painter.with_clip_rect(text_rect);
+    // Leave room for side bearings and fractional-DPI pixel snapping.
+    let text = painter.with_clip_rect(text_rect.expand(2.0));
     let line = |value: &str, y: f32, size: f32, color: Color32| {
         let mut job =
             LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
         job.wrap = TextWrapping::truncate_at_width(text_rect.width());
         let galley = text.layout_job(job);
         let pos = pos2(text_rect.left(), y - galley.size().y * 0.5);
+        let elided = galley.elided;
         text.galley(pos, galley, color);
+        elided
     };
-    line(&item.title, title_y, 14.0, Color32::from_rgb(237, 243, 252));
+    let mut shortened = line(&item.title, title_y, 14.0, Color32::from_rgb(237, 243, 252));
     if show_detail && let Some(detail) = &item.detail {
-        line(
+        shortened |= line(
             detail,
             title_y + DETAIL_HEIGHT,
             12.0,
             Color32::from_rgb(158, 176, 198),
         );
     }
+    shortened || (!show_detail && item.detail.is_some())
 }
 
 #[cfg(test)]
@@ -327,6 +408,7 @@ mod tests {
         manager: ToastManager,
         now: Instant,
         screen: Rect,
+        scale: f32,
         anchor: Pos2,
         map_clicked: bool,
     }
@@ -338,17 +420,23 @@ mod tests {
                 manager: ToastManager::default(),
                 now: Instant::now(),
                 screen: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+                scale: 1.0,
                 anchor: pos2(764.0, 548.0),
                 map_clicked: false,
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> FullOutput {
-            let input = RawInput {
+            let mut input = RawInput {
                 screen_rect: Some(self.screen),
                 events,
                 ..Default::default()
             };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(self.scale);
             self.ctx.run_ui(input, |ui| {
                 self.map_clicked = ui
                     .interact(self.screen, Id::new("map"), Sense::click_and_drag())
@@ -515,15 +603,121 @@ mod tests {
             (4375, 0.5),
             (4500, 0.0),
         ] {
-            assert!((item.opacity(Duration::from_millis(ms)) - expected).abs() < 1e-5);
+            assert!(
+                (item.opacity(item.created_at + Duration::from_millis(ms)) - expected).abs() < 1e-5
+            );
         }
         h.settled();
         h.now = item.created_at + Duration::from_millis(2250);
         let output = h.frame(vec![]);
         let pill = pills(&output)[0];
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
-            Shape::LineSegment { points, stroke } if stroke.width == 1.0
-                && points[1].x == pill.center().x && points[1].y == pill.bottom() - 1.5)));
+            Shape::LineSegment { points, stroke } if stroke.width == 1.5
+                && points[1].x == pill.center().x && points[1].y == pill.bottom() - 2.5)));
+    }
+
+    #[test]
+    fn hovering_freezes_only_this_countdown_and_resumes_without_a_jump() {
+        let mut h = Harness::new();
+        let start = h.now;
+        for title in ["older", "paused"] {
+            h.manager
+                .push_at(start, ToastKind::Info, title.into(), None);
+        }
+        let card = pills(&h.settled())[1];
+        let progress = |output: &FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::LineSegment { points, stroke }
+                        if stroke.width == 1.5 && card.contains(points[0]) =>
+                    {
+                        Some(points[1].x - points[0].x)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let frozen = progress(&h.frame(vec![Event::PointerMoved(card.center())]));
+        h.now += Duration::from_secs(12);
+        h.manager.prune(h.now);
+        assert_eq!(h.manager.len(), 1);
+        assert_eq!(h.manager.items[0].title, "paused");
+        assert_eq!(progress(&h.frame(vec![])), frozen);
+        assert_eq!(progress(&h.frame(vec![Event::PointerGone])), frozen);
+        h.now += Duration::from_millis(1750);
+        assert!((progress(&h.frame(vec![])) - frozen * 0.5).abs() < 0.001);
+        h.now += Duration::from_millis(1750);
+        h.frame(vec![]);
+        assert!(h.manager.is_empty());
+    }
+
+    #[test]
+    fn hover_during_entrance_allows_the_slide_and_fade_in_to_finish() {
+        let mut h = Harness::new();
+        h.manager
+            .push_at(h.now, ToastKind::Info, "arrival".into(), None);
+        h.frame(vec![]);
+        h.now += FADE_IN / 2;
+        let midway = pills(&h.frame(vec![Event::PointerMoved(h.anchor - vec2(30.0, 20.0))]))[0];
+        assert_eq!(midway.right(), h.anchor.x + SLIDE * 0.5);
+        h.now += FADE_IN;
+        assert_eq!(pills(&h.frame(vec![]))[0].max, h.anchor);
+        let item = &h.manager.items[0];
+        assert_eq!(item.opacity(h.now), 1.0);
+        assert_eq!(item.remaining(h.now), item.ttl - FADE_IN / 2);
+    }
+
+    #[test]
+    fn toast_ink_stays_inside_card_and_clip_at_fractional_scales() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for width in [64.0, 138.0, 216.0, 800.0] {
+                let mut h = Harness::new();
+                h.scale = scale;
+                h.screen = Rect::from_min_size(pos2(10.0, 12.0), vec2(width, 600.0));
+                let title = "Updated radar observations at station KTLX, waiting for new volume";
+                let detail = "The forecast will refresh when the next scan is available.";
+                h.manager.push(ToastKind::Warn, title, Some(detail.into()));
+                let output = h.settled();
+                let pill = pills(&output)[0];
+                assert_eq!(output.pixels_per_point, scale);
+                let report = crate::visual_qa::audit_egui_output(&output, h.screen);
+                assert!(
+                    report.clipped_or_offscreen_texts.is_empty(),
+                    "{scale} {width} {report:?}"
+                );
+                assert!(
+                    report.local_clip_overhangs.is_empty(),
+                    "{scale} {width} {report:?}"
+                );
+                assert_eq!(report.negative_size_count, 0);
+                assert_eq!(report.non_finite_geometry_count, 0);
+                for shape in &output.shapes {
+                    if let Shape::Text(text) = &shape.shape {
+                        assert!(pill.contains_rect(text.visual_bounding_rect()));
+                    }
+                }
+                h.frame(vec![Event::PointerMoved(pill.center())]);
+                let preview = h.frame(vec![]);
+                let report = crate::visual_qa::audit_egui_output(&preview, h.screen);
+                assert!(
+                    report.clipped_or_offscreen_texts.is_empty(),
+                    "{scale} {width} {report:?}"
+                );
+                assert!(
+                    report.local_clip_overhangs.is_empty(),
+                    "{scale} {width} {report:?}"
+                );
+                if width >= 138.0 {
+                    let full = format!("{title}\n{detail}");
+                    assert!(preview.shapes.iter().any(|s| matches!(&s.shape,
+                        Shape::Text(t) if t.galley.text() == full && !t.galley.elided)));
+                }
+                h.click(pill.center());
+                assert!(h.manager.is_empty());
+            }
+        }
     }
 
     #[test]

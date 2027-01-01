@@ -23,13 +23,19 @@ pub fn composite_over(fg: Color32, bg: Color32) -> Color32 {
     bg.blend(fg)
 }
 
+/// Symmetric WCAG 2.1 contrast of two sRGB colors. For layered ink use
+/// [`wcag_contrast_ratio`] to composite the colors before comparing them.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    // Keep the offset and division in f64 so white on black rounds to exactly 21.
+    let a = f64::from(relative_luminance(a));
+    let b = f64::from(relative_luminance(b));
+    ((a.max(b) + 0.05) / (a.min(b) + 0.05)) as f32
+}
+
 /// WCAG 2.1 contrast after painting the background on the canvas and the ink on top.
 pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
     let surface = composite_over(bg, BG_CANVAS);
-    // Keep the offset and division in f64 so white on black rounds to exactly 21.
-    let a = f64::from(relative_luminance(composite_over(fg, surface)));
-    let b = f64::from(relative_luminance(surface));
-    ((a.max(b) + 0.05) / (a.min(b) + 0.05)) as f32
+    contrast_ratio(composite_over(fg, surface), surface)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,24 +43,30 @@ pub struct VisualQaReport {
     /// Includes group nodes and their children.
     pub shapes_checked: usize,
     pub text_shapes_checked: usize,
+    /// Any screen overflow or more than two points of local clipping.
     pub clipped_or_offscreen_texts: Vec<String>,
+    /// Small local overhangs from glyph bearings or pixel snapping, reported
+    /// separately so strict callers can check every edge.
+    pub local_clip_overhangs: Vec<String>,
     pub non_ascii_emoji_found: Vec<String>,
     /// One finding per invalid shape or clip rectangle.
     pub non_finite_geometry_count: usize,
+    /// One finding per inverted clip, shape, or text layout, including nested rows.
+    pub negative_size_count: usize,
     /// Lowest rendered glyph contrast against the reference glass, or zero for no ink.
     pub min_glass_text_contrast: f32,
 }
 
-/// Check the original bounds before clipping can hide overflow. Allow two points
-/// for glyph overhang and pixel snapping at the screen and local clip edges.
+/// Check the original ink bounds before screen or local clipping can hide overflow.
 pub fn audit_egui_output(output: &FullOutput, screen: Rect) -> VisualQaReport {
     let mut report = VisualQaReport::default();
     for clipped in &output.shapes {
         if !clipped.clip_rect.is_finite() {
             report.non_finite_geometry_count += 1;
+        } else if clipped.clip_rect.is_negative() {
+            report.negative_size_count += 1;
         }
-        let bounds = screen.intersect(clipped.clip_rect).expand(2.0);
-        report.check_shape(&clipped.shape, bounds);
+        report.check_shape(&clipped.shape, screen, clipped.clip_rect);
     }
     report
 }
@@ -69,18 +81,23 @@ fn finite_mesh(mesh: &Mesh) -> bool {
         .all(|v| v.pos.is_finite() && v.uv.is_finite())
 }
 
+fn finite_rect(rect: Rect) -> bool {
+    // Subtracting two finite endpoints can still overflow.
+    rect.is_finite() && rect.size().is_finite()
+}
+
 fn finite_text(text: &TextShape) -> bool {
     let galley = &text.galley;
     text.pos.is_finite()
         && text.angle.is_finite()
         && text.opacity_factor.is_finite()
         && text.underline.width.is_finite()
-        && galley.rect.is_finite()
+        && finite_rect(galley.rect)
         && galley.intrinsic_size().is_finite()
         && galley.pixels_per_point.is_finite()
         && galley.job.first_row_min_height.is_finite()
         // egui uses Rect::NOTHING for empty rows and whitespace-only galleys.
-        && (galley.mesh_bounds.is_finite()
+        && (finite_rect(galley.mesh_bounds)
             || (galley.num_vertices == 0 && galley.mesh_bounds == Rect::NOTHING))
         && galley.job.sections.iter().all(|section| {
             let format = &section.format;
@@ -96,7 +113,7 @@ fn finite_text(text: &TextShape) -> bool {
             let visuals = &row.visuals;
             row.pos.is_finite()
                 && row.size.is_finite()
-                && (visuals.mesh_bounds.is_finite()
+                && (finite_rect(visuals.mesh_bounds)
                     || (visuals.mesh.vertices.is_empty() && visuals.mesh_bounds == Rect::NOTHING))
                 && finite_mesh(&visuals.mesh)
                 && row.glyphs.iter().all(|g| {
@@ -113,14 +130,14 @@ fn finite_text(text: &TextShape) -> bool {
 }
 
 impl VisualQaReport {
-    fn check_shape(&mut self, shape: &Shape, bounds: Rect) {
+    fn check_shape(&mut self, shape: &Shape, screen: Rect, clip: Rect) {
         self.shapes_checked += 1;
         // Inspect inputs directly. Computing a bounding box can mask NaN control points.
         let finite = match shape {
             Shape::Noop => true,
             Shape::Vec(children) => {
                 for child in children {
-                    self.check_shape(child, bounds);
+                    self.check_shape(child, screen, clip);
                 }
                 return;
             }
@@ -139,6 +156,9 @@ impl VisualQaReport {
             Shape::CubicBezier(b) => finite_path(&b.points, b.stroke.width),
             Shape::Rect(r) => {
                 // CornerRadius stores four u8 values.
+                if r.rect.is_negative() {
+                    self.negative_size_count += 1;
+                }
                 r.rect.is_finite()
                     && r.angle.is_finite()
                     && r.blur_width.is_finite()
@@ -146,19 +166,29 @@ impl VisualQaReport {
                     && r.brush.as_ref().is_none_or(|brush| brush.uv.is_finite())
             }
             Shape::Mesh(mesh) => finite_mesh(mesh),
-            Shape::Callback(callback) => callback.rect.is_finite(),
-            Shape::Text(text) => self.check_text(text, bounds),
+            Shape::Callback(callback) => {
+                if callback.rect.is_negative() {
+                    self.negative_size_count += 1;
+                }
+                callback.rect.is_finite()
+            }
+            Shape::Text(text) => self.check_text(text, screen, clip),
         };
         if !finite {
             self.non_finite_geometry_count += 1;
         }
     }
 
-    fn check_text(&mut self, text: &TextShape, bounds: Rect) -> bool {
+    fn check_text(&mut self, text: &TextShape, screen: Rect, clip: Rect) -> bool {
         self.text_shapes_checked += 1;
         let label = text.galley.text();
         // Layout can insert its own overflow character when truncating a label.
-        let restricted = |c: char| matches!(c as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF);
+        let restricted = |c: char| {
+            matches!(c as u32,
+                0x2600..=0x27BF | 0x1F300..=0x1FAFF |
+                // Regional indicators, keycaps and explicit emoji presentation.
+                0x1F1E6..=0x1F1FF | 0x20E3 | 0xFE0F)
+        };
         if label.chars().any(restricted)
             || text
                 .galley
@@ -170,6 +200,23 @@ impl VisualQaReport {
         }
 
         let finite = finite_text(text);
+        let galley = &text.galley;
+        let inverted = |rect: Rect| rect != Rect::NOTHING && rect.is_negative();
+        if galley.rect.is_negative()
+            || inverted(galley.mesh_bounds)
+            || galley.intrinsic_size().min_elem() < 0.0
+            || galley.rows.iter().any(|row| {
+                row.size.min_elem() < 0.0
+                    || inverted(row.visuals.mesh_bounds)
+                    || row
+                        .glyphs
+                        .iter()
+                        .any(|g| g.size().min_elem() < 0.0 || g.uv_rect.size.min_elem() < 0.0)
+            })
+        {
+            self.negative_size_count += 1;
+            return finite;
+        }
         if !text.opacity_factor.is_finite() || text.opacity_factor <= 0.0 {
             return finite;
         }
@@ -201,11 +248,13 @@ impl VisualQaReport {
         }
         if finite && previous != Color32::TRANSPARENT {
             let rect = text.visual_bounding_rect();
-            if !rect.is_finite() {
+            if !finite_rect(rect) {
                 return false;
             }
-            if !bounds.contains_rect(rect) {
+            if !screen.contains_rect(rect) || !clip.expand(2.0).contains_rect(rect) {
                 self.clipped_or_offscreen_texts.push(label.to_owned());
+            } else if !clip.contains_rect(rect) {
+                self.local_clip_overhangs.push(label.to_owned());
             }
         }
         finite
@@ -239,6 +288,17 @@ mod tests {
     }
 
     #[test]
+    fn contrast_is_symmetric_and_primary_ink_clears_twelve_to_one() {
+        assert_eq!(contrast_ratio(Color32::BLACK, Color32::WHITE), 21.0);
+        assert_eq!(contrast_ratio(Color32::WHITE, Color32::BLACK), 21.0);
+        for color in [Color32::BLACK, TEXT_PRIMARY, GLASS_BASE, ACCENT_CYAN] {
+            assert_eq!(contrast_ratio(color, color), 1.0);
+        }
+        assert!(contrast_ratio(GLASS_BASE, TEXT_PRIMARY) >= 12.0);
+        assert!(wcag_contrast_ratio(TEXT_PRIMARY, GLASS_BASE) >= 12.0);
+    }
+
+    #[test]
     fn wcag_reference_values_and_glass_tokens() {
         assert_eq!(relative_luminance(Color32::BLACK), 0.0);
         assert_eq!(relative_luminance(Color32::WHITE), 1.0);
@@ -249,7 +309,6 @@ mod tests {
         assert_eq!(wcag_contrast_ratio(Color32::WHITE, Color32::BLACK), 21.0);
         assert_eq!(wcag_contrast_ratio(Color32::BLACK, Color32::WHITE), 21.0);
         assert_eq!(wcag_contrast_ratio(Color32::TRANSPARENT, GLASS_BASE), 1.0);
-        assert!(wcag_contrast_ratio(TEXT_PRIMARY, GLASS_BASE) >= 10.0);
         assert!(wcag_contrast_ratio(ACCENT_CYAN, GLASS_BASE) >= 7.0);
     }
 
@@ -324,20 +383,69 @@ mod tests {
             );
             ui.painter()
                 .add(label(ui, "opacity", pos2(20.0, 60.0)).with_opacity_factor(f32::NAN));
+            ui.painter()
+                .add(label(ui, "origin", pos2(f32::NAN, f32::INFINITY)));
         });
         let report = audit_egui_output(&output, SCREEN);
-        assert_eq!(report.text_shapes_checked, 3);
-        assert_eq!(report.non_finite_geometry_count, 3);
+        assert_eq!(report.text_shapes_checked, 4);
+        assert_eq!(report.non_finite_geometry_count, 4);
     }
 
     #[test]
-    fn reports_offscreen_rotated_and_locally_clipped_ink_with_two_point_tolerance() {
+    fn detects_inverted_layout_and_mesh_bounds_before_rotation() {
+        use std::sync::Arc;
+
+        let output = frame(|ui| {
+            let mut layout = label(ui, "layout", pos2(20.0, 20.0));
+            let galley = Arc::make_mut(&mut layout.galley);
+            galley.rect.max.x = galley.rect.min.x - 1.0;
+            ui.painter().add(layout);
+
+            let mut mesh = label(ui, "mesh", pos2(20.0, 40.0));
+            let galley = Arc::make_mut(&mut mesh.galley);
+            galley.mesh_bounds.max.y = galley.mesh_bounds.min.y - 1.0;
+            Arc::make_mut(&mut galley.rows[0].row).size.x = -1.0;
+            ui.painter().add(mesh);
+            ui.painter().add(label(ui, "   ", SCREEN.max));
+        });
+        let report = audit_egui_output(&output, SCREEN);
+        assert_eq!(report.negative_size_count, 2);
+        assert_eq!(report.non_finite_geometry_count, 0);
+        assert!(report.clipped_or_offscreen_texts.is_empty());
+    }
+
+    #[test]
+    fn detects_one_pixel_overflow_on_each_screen_edge() {
+        let output = frame(|ui| {
+            for name in ["left", "top", "right", "bottom", "flush"] {
+                let mut text = label(ui, name, SCREEN.center());
+                let ink = text.visual_bounding_rect();
+                match name {
+                    "left" => text.pos.x += SCREEN.left() - ink.left() - 1.0,
+                    "top" => text.pos.y += SCREEN.top() - ink.top() - 1.0,
+                    "right" => text.pos.x += SCREEN.right() - ink.right() + 1.0,
+                    "bottom" => text.pos.y += SCREEN.bottom() - ink.bottom() + 1.0,
+                    _ => text.pos.x += SCREEN.right() - ink.right(),
+                }
+                ui.painter().add(text);
+            }
+        });
+        let report = audit_egui_output(&output, SCREEN);
+        assert_eq!(
+            report.clipped_or_offscreen_texts,
+            ["left", "top", "right", "bottom"]
+        );
+    }
+
+    #[test]
+    fn reports_offscreen_rotated_and_locally_clipped_ink() {
         let output = frame(|ui| {
             let painter = ui.painter();
-            for (name, overflow) in [("allowed", 2.0), ("overrun", 2.5)] {
+            let local = SCREEN.shrink(20.0);
+            for (name, overflow) in [("overhang", 2.0), ("overrun", 2.5)] {
                 let mut text = label(ui, name, pos2(0.0, 24.0));
-                text.pos.x = SCREEN.right() + overflow - text.visual_bounding_rect().right();
-                painter.add(text);
+                text.pos.x = local.right() + overflow - text.visual_bounding_rect().right();
+                painter.with_clip_rect(local).add(text);
             }
             painter.add(label(ui, "outside", pos2(-200.0, 30.0)));
             painter.add(
@@ -351,6 +459,7 @@ mod tests {
         });
         let report = audit_egui_output(&output, SCREEN);
         assert_eq!(report.non_finite_geometry_count, 0);
+        assert_eq!(report.local_clip_overhangs, ["overhang"]);
         assert_eq!(
             report.clipped_or_offscreen_texts,
             ["overrun", "outside", "rotated", "clipped"]
@@ -359,7 +468,7 @@ mod tests {
 
     #[test]
     fn detects_both_restricted_ranges_without_rejecting_units() {
-        let codes = [0x2600, 0x27BF, 0x1F300, 0x1FAFF];
+        let codes = [0x2600, 0x27BF, 0x1F300, 0x1FAFF, 0x1F1E6, 0x20E3, 0xFE0F];
         let labels = codes.map(|code| format!("status {}", char::from_u32(code).unwrap()));
         let output = frame(|ui| {
             let mut children = vec![label(ui, "20 \u{b0}C / m\u{b2}", pos2(40.0, 40.0)).into()];
@@ -369,7 +478,7 @@ mod tests {
             ui.painter().add(Shape::Vec(children));
         });
         let report = audit_egui_output(&output, SCREEN);
-        assert_eq!(report.text_shapes_checked, 5);
+        assert_eq!(report.text_shapes_checked, labels.len() + 1);
         assert_eq!(report.non_ascii_emoji_found, labels);
     }
 
@@ -431,6 +540,7 @@ mod tests {
         assert!(report.shapes_checked > report.text_shapes_checked);
         assert!(report.text_shapes_checked >= 5, "{report:?}");
         assert_eq!(report.non_finite_geometry_count, 0);
+        assert_eq!(report.negative_size_count, 0);
         assert!(report.clipped_or_offscreen_texts.is_empty(), "{report:?}");
         assert!(report.non_ascii_emoji_found.is_empty(), "{report:?}");
         assert!(report.min_glass_text_contrast >= 4.5, "{report:?}");

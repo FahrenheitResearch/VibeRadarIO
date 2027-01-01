@@ -235,6 +235,15 @@ fn spawn_worker<E: Send + 'static>(
     }
 }
 
+fn valid_rgba(width: u32, height: u32, rgba: &[u8]) -> bool {
+    width > 0
+        && height > 0
+        && (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(rgba.len())
+}
+
 fn update_texture(
     ctx: &egui::Context,
     texture: &mut Option<egui::TextureHandle>,
@@ -243,13 +252,7 @@ fn update_texture(
     height: u32,
     rgba: &[u8],
 ) {
-    if width == 0
-        || height == 0
-        || (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-            != Some(rgba.len())
-    {
+    if !valid_rgba(width, height, rgba) {
         *texture = None;
         return;
     }
@@ -464,6 +467,8 @@ pub struct RadarEngine {
     pub last_vol3d_cuda: bool,
     rhi_texture: Option<egui::TextureHandle>,
     rhi_cache_key: Option<(u64, RenderMode, CrossSectionLine, CrossSectionParams)>,
+    last_rhi_rgba: Vec<u8>,
+    last_rhi_dims: (u32, u32),
     pub last_rhi_us: f64,
     pub last_rhi_cuda: bool,
     pub detections: Vec<DetectionMarker>,
@@ -674,6 +679,8 @@ impl RadarEngine {
             last_vol3d_cuda: false,
             rhi_texture: None,
             rhi_cache_key: None,
+            last_rhi_rgba: Vec::new(),
+            last_rhi_dims: (0, 0),
             last_rhi_us: 0.0,
             last_rhi_cuda: false,
             detections: Vec::new(),
@@ -993,8 +1000,7 @@ impl RadarEngine {
         }
         self.vol3d_cache_key = None;
         self.vol3d_texture = None;
-        self.rhi_cache_key = None;
-        self.rhi_texture = None;
+        self.clear_rhi();
         self.rotation_tracks.clear();
         self.track_key = None;
         self.detections.clear();
@@ -2181,7 +2187,7 @@ impl RadarEngine {
                     cuda.clear_vram_ring();
                     cuda.invalidate_3d();
                     self.vol3d_cache_key = None;
-                    self.rhi_cache_key = None;
+                    self.clear_rhi();
                     state.status_banner = "Cleared GPU VRAM polar sweep ring".to_owned();
                 } else {
                     state.status_banner = "CUDA VRAM ring is not active".to_owned();
@@ -2306,6 +2312,14 @@ impl RadarEngine {
     }
 
     fn refresh_science_overlays(&mut self, state: &mut UiState) {
+        // A closed dock keeps its baseline but stops requesting texture updates.
+        if let Some((id, _, line, _)) = self.rhi_cache_key
+            && (!state.rhi_open
+                || state.rhi_line != Some(line)
+                || self.focused_frame(state).is_none_or(|frame| frame.id != id))
+        {
+            self.clear_rhi();
+        }
         let frame = state
             .show_dualpol_badges
             .then(|| self.focused_frame(state))
@@ -2965,17 +2979,24 @@ impl RadarEngine {
         self.vol3d_texture.as_ref().map(egui::TextureHandle::id)
     }
 
+    fn clear_rhi(&mut self) {
+        self.rhi_cache_key = None;
+        self.rhi_texture = None;
+        self.last_rhi_rgba.clear();
+        self.last_rhi_dims = (0, 0);
+    }
+
     pub fn ensure_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
-        if guard_ui_pass("RHI slice", || self.render_rhi_texture(ctx, state, size)).is_none() {
-            self.rhi_cache_key = None;
-            self.rhi_texture = None;
+        if !state.rhi_open
+            || guard_ui_pass("RHI slice", || self.render_rhi_texture(ctx, state, size)).is_none()
+        {
+            self.clear_rhi();
         }
     }
 
     fn render_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
         let (Some(frame), Some(line)) = (self.focused_frame(state), state.rhi_line) else {
-            self.rhi_texture = None;
-            self.rhi_cache_key = None;
+            self.clear_rhi();
             return;
         };
         let (max_w, max_h) = Self::map_texture_limits(ctx, state);
@@ -2994,12 +3015,12 @@ impl RadarEngine {
             .as_ref()
             .filter(|_| mode == RenderMode::CudaPtx)
             .and_then(|cuda| {
-                cuda.render_cross_section(&frame, &line, &params, &mut self.reusable_rgba)
+                cuda.render_cross_section(&frame, &line, &params, &mut self.last_rhi_rgba)
                     .ok()
             });
         self.last_rhi_cuda = gpu_us.is_some();
         self.last_rhi_us = gpu_us.unwrap_or_else(|| {
-            rs_cpu::render_cross_section_cpu(&frame, &line, &params, &mut self.reusable_rgba)
+            rs_cpu::render_cross_section_cpu(&frame, &line, &params, &mut self.last_rhi_rgba)
         });
         update_texture(
             ctx,
@@ -3007,9 +3028,20 @@ impl RadarEngine {
             "vertical_slice",
             params.width,
             params.height,
-            &self.reusable_rgba,
+            &self.last_rhi_rgba,
         );
-        self.rhi_cache_key = self.rhi_texture.as_ref().map(|_| key);
+        if self.rhi_texture.is_some() {
+            self.rhi_cache_key = Some(key);
+            self.last_rhi_dims = (params.width, params.height);
+        } else {
+            self.clear_rhi();
+        }
+    }
+
+    /// Top-to-bottom straight RGBA8 pixels and dimensions of the displayed RHI.
+    pub fn rhi_pixel_buffer(&self) -> Option<(&[u8], u32, u32)> {
+        let (w, h) = self.last_rhi_dims;
+        valid_rgba(w, h, &self.last_rhi_rgba).then_some((&self.last_rhi_rgba, w, h))
     }
 
     pub fn rhi_texture_id(&self) -> Option<egui::TextureId> {
@@ -3953,50 +3985,61 @@ impl PaneExport {
         })
     }
 
+    fn caption(&self, index: usize) -> String {
+        let (frame, sweep) = &self.frames[index];
+        let mut site = frame.site_id.trim().to_ascii_uppercase();
+        site.retain(|c| c.is_ascii_graphic());
+        let product = self.params.product;
+        let code = product.short_code();
+        if self.delay_ms.is_some() {
+            return format!(
+                "VIBERADARIO | {site} | {code} | {} | F{:02}/{:02}",
+                frame.timestamp_utc.format("%H:%MZ"),
+                index + 1,
+                self.frames.len()
+            );
+        }
+        // Column products combine multiple sweeps and have no single elevation.
+        let tilt = if product.is_multi_tilt_derived() {
+            String::new()
+        } else {
+            format!(" {:.1} DEG", frame.sweeps[*sweep].elevation_deg)
+        };
+        format!(
+            "VIBERADARIO | {site} | {code}{tilt} | {}",
+            frame.timestamp_utc.format("%Y-%m-%d %H:%MZ")
+        )
+    }
+
     fn save(&self, directory: &Path) -> Result<(PathBuf, usize), String> {
         let stamp = Utc::now().format("%Y%m%d-%H%M%S-%fZ").to_string();
-        let RenderParams {
-            width,
-            height,
-            product,
-            ..
-        } = self.params;
-        let render = |(frame, idx): &(Arc<CompactFrame>, usize)| {
+        let RenderParams { width, height, .. } = self.params;
+        let render = |index: usize| {
+            let (frame, sweep) = &self.frames[index];
             let mut rgba = Vec::new();
-            render_pane_cpu(frame, *idx, &self.camera, &self.params, &mut rgba);
-            rgba
+            render_pane_cpu(frame, *sweep, &self.camera, &self.params, &mut rgba);
+            (rgba, self.caption(index))
         };
         if let Some(delay) = self.delay_ms {
             let path = directory.join(format!("Nowcast-{stamp}.apng"));
-            let rendered: Vec<_> = self
-                .frames
-                .iter()
-                .map(|entry| {
-                    let frame = &entry.0;
-                    let label = format!(
-                        "{} {} {} UTC",
-                        frame.site_id,
-                        product.short_code(),
-                        frame.timestamp_utc.format("%H:%M")
-                    );
-                    (render(entry), label)
-                })
-                .collect();
+            let rendered: Vec<_> = (0..self.frames.len()).map(render).collect();
             let frames: Vec<_> = rendered
                 .iter()
-                .map(|(rgba, label)| ExportFrame {
+                .map(|(rgba, caption)| ExportFrame {
                     width,
                     height,
                     rgba,
-                    label,
+                    label: caption,
                 })
                 .collect();
             let bytes = loop_export::write_nowcast_loop_apng(&path, &frames, delay)?;
             Ok((path, bytes))
         } else {
             let path = directory.join(format!("Snapshot-{stamp}.png"));
-            let bytes =
-                loop_export::write_snapshot_png(&path, width, height, &render(&self.frames[0]))?;
+            // The snapshot owns its pixels, so stamp in place without copying the footer.
+            let (mut rgba, caption) = render(0);
+            loop_export::stamp_export_badge(&mut rgba, width, height, &caption);
+            let bytes = loop_export::write_snapshot_png(&path, width, height, &rgba)?;
             Ok((path, bytes))
         }
     }
@@ -4617,6 +4660,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_stamps_the_selected_sweep_and_scan_time_in_the_lower_left() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        seed_test_scan(&mut engine);
+        state.target_tilt_deg = 0.6;
+        engine.ensure_pane_textures(&ctx, &state, &[(0, (240, 96))]);
+        let mut snapshot = PaneExport::capture(&engine, &state, false).unwrap();
+        let (frame, sweep) = &mut snapshot.frames[0];
+        let frame = Arc::make_mut(frame);
+        frame.site_id = "KOUN".into();
+        frame.timestamp_utc = "2013-05-20T20:10:00Z".parse().unwrap();
+        let mut expected = Vec::new();
+        render_pane_cpu(
+            frame,
+            *sweep,
+            &snapshot.camera,
+            &snapshot.params,
+            &mut expected,
+        );
+
+        let (path, _) = snapshot.save(&std::env::temp_dir()).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let image = eframe::icon_data::from_png_bytes(&png).unwrap();
+        let footer = ((image.height - 15) * image.width * 4) as usize;
+        assert!(image.rgba[..footer] == expected[..footer]);
+        assert!(image.rgba[footer..] != expected[footer..]);
+        loop_export::stamp_export_badge(
+            &mut expected,
+            image.width,
+            image.height,
+            "VIBERADARIO | KOUN | REF 0.5 DEG | 2013-05-20 20:10Z",
+        );
+        assert!(image.rgba == expected, "unexpected snapshot caption");
+    }
+
+    #[test]
     fn pane_export_writes_double_resolution_png_and_bounded_apng() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
@@ -4666,6 +4747,13 @@ mod tests {
         }
         let animation = PaneExport::capture(&engine, &state, true).unwrap();
         assert_eq!(animation.frames[0].0.id, engine.ring.get(2).unwrap().id);
+        assert_eq!(
+            animation.caption(2),
+            format!(
+                "VIBERADARIO | KTLX | REF | {} | F03/12",
+                (first.timestamp_utc + chrono::Duration::minutes(20)).format("%H:%MZ")
+            )
+        );
         let (path, size) = animation.save(&directory).unwrap();
         let apng = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -5603,6 +5691,44 @@ mod tests {
     }
 
     #[test]
+    fn rhi_pixels_follow_the_focused_frame_and_clear_on_close() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        seed_test_scan(&mut engine);
+        state.render_mode = RenderMode::CpuRayon;
+        state.rhi_open = true;
+        state.rhi_line = Some(CrossSectionLine {
+            start_lat: DEFAULT_SITE_LAT,
+            start_lon: DEFAULT_SITE_LON - 0.02,
+            end_lat: DEFAULT_SITE_LAT,
+            end_lon: DEFAULT_SITE_LON + 0.02,
+        });
+        assert!(engine.rhi_pixel_buffer().is_none());
+        engine.ensure_rhi_texture(&ctx, &state, (160, 96));
+        let (pixels, w, h) = engine.rhi_pixel_buffer().unwrap();
+        assert_eq!((w, h, pixels.len()), (160, 96, 160 * 96 * 4));
+        let original = pixels.to_vec();
+        engine.ensure_pane_textures(&ctx, &state, &[(0, (128, 96))]);
+        assert_eq!(engine.rhi_pixel_buffer(), Some((original.as_slice(), w, h)));
+
+        let mut next = (**engine.ring.get(0).unwrap()).clone();
+        next.id = rs_core::frame::next_frame_id();
+        next.timestamp_utc += chrono::Duration::minutes(5);
+        engine.ring.push_chronological(Arc::new(next));
+        engine.execute_command(UiCommand::JumpToFrame(1), &mut state, &ctx);
+        assert!(engine.rhi_pixel_buffer().is_none());
+        engine.ensure_rhi_texture(&ctx, &state, (128, 64));
+        assert_eq!(engine.rhi_pixel_buffer().unwrap().0.len(), 128 * 64 * 4);
+        state.close_rhi();
+        engine.poll_events(&mut state);
+        assert!(engine.rhi_pixel_buffer().is_none());
+        assert!(engine.rhi_texture_id().is_none());
+        assert!(engine.last_rhi_rgba.is_empty());
+        assert_eq!(engine.last_rhi_dims, (0, 0));
+    }
+
+    #[test]
     fn derived_volume_and_slice_caches_follow_render_inputs() {
         let ctx = egui::Context::default();
         let mut state = UiState::default();
@@ -5615,6 +5741,7 @@ mod tests {
             Product::Vil,
             Product::Mesh,
         ];
+        state.rhi_open = true;
         state.rhi_line = Some(CrossSectionLine {
             start_lat: 35.3,
             start_lon: -97.8,
@@ -5657,6 +5784,7 @@ mod tests {
         state.rhi_line = None;
         engine.ensure_rhi_texture(&ctx, &state, size);
         assert!(engine.rhi_texture_id().is_none());
+        assert!(engine.rhi_pixel_buffer().is_none());
     }
 
     #[test]

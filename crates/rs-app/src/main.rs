@@ -12,17 +12,26 @@ mod engine;
 mod layout_engine;
 mod loop_export;
 mod meso_overlay;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Only tests use the unbound draw_meso_toolbar entry point"
+    )
+)]
 mod meso_panel;
 mod meteogram;
 mod modals;
 mod onboarding;
 mod overlays;
+mod prefs;
 mod rhi_panel;
 mod sharppyrs_ui;
 mod sim_progress;
 mod state;
 mod tactical_overlays;
 mod theme;
+mod threats_banner;
 mod toasts;
 mod ui_kit;
 mod view3d;
@@ -36,19 +45,98 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rs_arwen::{RapidCycleConfig, TacticalRasterLayer};
+use rs_core::RenderMode;
 
 use crate::arwen_modal::ArwenStudioAction;
 use crate::chrome::ChromeContext;
 use crate::command_palette::{CommandPaletteState, PaletteAction, PaletteSelection};
 use crate::engine::RadarEngine;
 use crate::onboarding::HintShortcutAction;
+use crate::prefs::UserPrefs;
 use crate::sharppyrs_ui::SharpUiAction;
 use crate::state::{PaneLayout, UiAction, UiCommand, UiState, ViewMode};
+use crate::threats_banner::ThreatBannerAction;
 use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
 
 const RENDER_HISTORY_LEN: usize = 60;
 // The session key used by arwen_modal::rapid_cycle_config.
 const RAPID_SETTINGS: &str = "arwen_rapid_cycle";
+
+fn threat_banner_slot(
+    ctx: &egui::Context,
+    slots: &layout_engine::HudSlotRects,
+) -> Option<egui::Rect> {
+    // Match the banner's single row and minimum interactive width.
+    const HEIGHT: f32 = 32.0;
+    const MIN_WIDTH: f32 = 180.0;
+    const GAP: f32 = 10.0;
+
+    // Chrome can translate the simulation island after layout. Reserve the
+    // actual screen-space bounds of floating panels as well as their slots.
+    let (meso, sim, da, inspector, ribbon) = ctx.memory(|m| {
+        let area = |order, name| {
+            let layer = egui::LayerId::new(order, egui::Id::new(name));
+            let rect = m
+                .area_rect(layer.id)
+                .filter(|_| m.areas().is_visible(&layer))?;
+            Some(m.to_global.get(&layer).map_or(rect, |t| *t * rect))
+        };
+        use egui::Order::{Foreground, Middle};
+        (
+            area(Foreground, "meso_analysis_dock"),
+            area(Foreground, "sim_progress_island"),
+            area(Foreground, "flash_da_telemetry_card"),
+            area(Middle, "hud_inspector"),
+            area(Middle, "onboarding_hint_ribbon"),
+        )
+    });
+    let left = [Some(slots.product_rail), slots.meso_dock, meso]
+        .into_iter()
+        .flatten()
+        .map(|r| r.right())
+        .fold(slots.top_left_command.left(), f32::max)
+        + GAP;
+    let mut top = slots
+        .top_left_command
+        .bottom()
+        .max(slots.top_right_dock.bottom())
+        + GAP;
+    let bottom = slots
+        .bottom_timeline
+        .top()
+        .min(slots.scale_bar_rect().top())
+        - GAP;
+    let obstacles = [
+        slots.top_center_sim,
+        sim,
+        slots.verify_strip,
+        slots.right_inspector,
+        inspector,
+        ribbon,
+        da,
+        Some(slots.toast_region()),
+    ];
+    // Prefer a shorter row beside the center stack, then try below it.
+    while top + HEIGHT <= bottom {
+        let mut right = slots.top_right_dock.right();
+        let mut next = bottom;
+        for rect in obstacles.into_iter().flatten() {
+            let rect = rect.expand(GAP);
+            if rect.right() > left && rect.bottom() > top && rect.top() < top + HEIGHT {
+                right = right.min(rect.left());
+                next = next.min(rect.bottom());
+            }
+        }
+        if right - left >= MIN_WIDTH {
+            return Some(egui::Rect::from_min_max(
+                egui::pos2(left, top),
+                egui::pos2(right, top + HEIGHT),
+            ));
+        }
+        top = next;
+    }
+    None
+}
 
 fn publish_overlay<T: Clone + Send + Sync + 'static>(
     ctx: &egui::Context,
@@ -69,6 +157,7 @@ fn publish_overlay<T: Clone + Send + Sync + 'static>(
 
 struct RecastScopeApp {
     state: UiState,
+    last_saved_prefs: UserPrefs,
     engine: RadarEngine,
     tile_cache: TileTextureCache,
     render_latency_ms: VecDeque<f32>,
@@ -115,9 +204,16 @@ impl RecastScopeApp {
         theme::apply_radarscope_theme(&cc.egui_ctx);
         let mut state = UiState::default();
         let mut engine = RadarEngine::new(&mut state, cc.egui_ctx.clone());
+        let last_saved_prefs = if cfg!(test) {
+            UserPrefs::default()
+        } else {
+            prefs::load_prefs()
+        };
+        Self::apply_prefs(&mut state, &last_saved_prefs);
         engine.start_startup_showcase(&mut state, &cc.egui_ctx, cache);
         Self {
             state,
+            last_saved_prefs,
             engine,
             tile_cache: TileTextureCache::new(),
             render_latency_ms: VecDeque::with_capacity(RENDER_HISTORY_LEN),
@@ -126,6 +222,40 @@ impl RecastScopeApp {
             startup_cleanup_pending: true,
             toasts: toasts::ToastManager::default(),
             commands: Vec::with_capacity(16),
+        }
+    }
+
+    fn apply_prefs(state: &mut UiState, prefs: &UserPrefs) {
+        state.onboarding.hint_dismissed = prefs.onboarding_dismissed;
+        state.cursor_probe_enabled = prefs.show_cursor_probe;
+        state.show_storm_cones = prefs.show_storm_cones;
+        state.show_boundaries = prefs.show_boundaries;
+        state.show_dualpol_badges = prefs.show_dualpol_badges;
+        // The engine starts on CPU and otherwise switches when CUDA finishes initializing.
+        state.renderer_user_selected = !prefs.use_cuda;
+        state.render_mode = if prefs.use_cuda {
+            RenderMode::CudaPtx
+        } else {
+            RenderMode::CpuRayon
+        };
+    }
+
+    fn save_changed_prefs(&mut self) {
+        let current = UserPrefs {
+            // The startup showcase selects its own radar independently of the user.
+            last_site_id: self.last_saved_prefs.last_site_id.clone(),
+            onboarding_dismissed: self.state.onboarding.hint_dismissed,
+            show_cursor_probe: self.state.cursor_probe_enabled,
+            show_storm_cones: self.state.show_storm_cones,
+            show_boundaries: self.state.show_boundaries,
+            show_dualpol_badges: self.state.show_dualpol_badges,
+            use_cuda: self.state.render_mode == RenderMode::CudaPtx,
+        };
+        if current != self.last_saved_prefs {
+            if !cfg!(test) {
+                let _ = prefs::save_prefs(&current);
+            }
+            self.last_saved_prefs = current;
         }
     }
 
@@ -588,13 +718,22 @@ impl eframe::App for RecastScopeApp {
         let screen = ctx.content_rect();
         let before_rhi = ui.available_rect_before_wrap();
         let rhi = self.state.rhi_open.then(|| {
-            let action = rhi_panel::draw_rhi_dock(
+            let action = rhi_panel::draw_rhi_dock_with_context(
                 ui,
                 self.state.rhi_line,
                 &mut self.state.rhi_params,
                 self.engine.rhi_texture_id(),
                 self.engine.last_rhi_us,
                 self.engine.last_rhi_cuda,
+                rhi_panel::RhiLiveContext {
+                    freezing_level_km: self
+                        .state
+                        .active_sharp_analysis
+                        .as_ref()
+                        .map(|a| a.freezing_level_m / 1000.0)
+                        .filter(|h| h.is_finite() && *h > 0.2),
+                    rgba_pixels: self.engine.rhi_pixel_buffer(),
+                },
             );
             if action.close_requested {
                 self.state.close_rhi();
@@ -818,13 +957,17 @@ impl eframe::App for RecastScopeApp {
             if self.state.meso_bar_open || cctx.meso_ready {
                 let has_analysis = grid.is_some();
                 let sounding = self.state.meso.sounding_click_mode;
-                let action = meso_panel::draw_meso_toolbar(
+                let action = meso_panel::draw_meso_toolbar_with_tracking(
                     ui,
                     &mut self.state.meso,
                     grid,
                     self.state.active_sounding.is_some(),
                     self.state.barnes_status.as_deref(),
+                    &mut self.state.show_storm_cones,
                 );
+                if action.show_storm_cones.is_some() {
+                    ctx.request_repaint();
+                }
                 if sounding != self.state.meso.sounding_click_mode {
                     self.state.set_sounding_mode(!sounding);
                 }
@@ -897,6 +1040,35 @@ impl eframe::App for RecastScopeApp {
             Some(None) => {}
             None => self.state.onboarding.hint_dismissed = true,
         }
+
+        crash_guard::guard_ui_pass("threats_banner", || {
+            let threats = threats_banner::collect_active_threats(
+                &self.state.dualpol_report,
+                &self.state.tracked_cells,
+                self.state.active_sharp_analysis.as_ref(),
+            );
+            if threats.is_empty() {
+                return;
+            }
+            let Some(slot) = threat_banner_slot(&ctx, &slots) else {
+                return;
+            };
+            match threats_banner::draw_active_threats_banner(&ctx, &threats, slot.min, slot.width())
+            {
+                Some(ThreatBannerAction::FocusLatLon { lat, lon, label }) => {
+                    viewport::request_camera_fly_to(
+                        &ctx,
+                        lat,
+                        lon,
+                        self.state.camera.zoom.max(9.2),
+                    );
+                    self.toasts
+                        .push(toasts::ToastKind::Info, "Focused Threat", Some(label));
+                }
+                Some(ThreatBannerAction::OpenSharpPyRs) => self.state.sharppyrs_open = true,
+                None => {}
+            }
+        });
 
         crash_guard::set_ui_breadcrumb("modals");
         if crash_guard::guard_ui_pass("site_picker", || {
@@ -1049,6 +1221,7 @@ impl eframe::App for RecastScopeApp {
             }
             self.engine.execute_command(cmd, &mut self.state, &ctx);
         }
+        self.save_changed_prefs();
 
         // Keep UI smooth while tiles or frames are streaming in.
         if self.engine.arwen_status.running {
@@ -1131,11 +1304,14 @@ mod tests {
         theme::apply_radarscope_theme(ctx);
         let mut state = UiState::default();
         let engine = RadarEngine::new(&mut state, ctx.clone());
+        let last_saved_prefs = UserPrefs::default();
+        RecastScopeApp::apply_prefs(&mut state, &last_saved_prefs);
         state.overlays.show_basemap = false;
         state.show_right_drawer = false;
         RecastScopeApp {
             engine,
             state,
+            last_saved_prefs,
             tile_cache: TileTextureCache::new(),
             render_latency_ms: VecDeque::with_capacity(RENDER_HISTORY_LEN),
             last_step_at: Instant::now(),
@@ -1144,6 +1320,40 @@ mod tests {
             toasts: toasts::ToastManager::default(),
             commands: Vec::new(),
         }
+    }
+
+    #[test]
+    fn preferences_round_trip_without_changing_the_showcase_site() {
+        let mut app = test_app(&egui::Context::default());
+        let saved = UserPrefs {
+            last_site_id: "KFWS".into(),
+            onboarding_dismissed: true,
+            show_cursor_probe: false,
+            show_storm_cones: false,
+            show_boundaries: false,
+            show_dualpol_badges: false,
+            use_cuda: false,
+        };
+        let site = app.state.current_site_id.clone();
+        RecastScopeApp::apply_prefs(&mut app.state, &saved);
+        assert_eq!(app.state.current_site_id, site);
+        assert!(app.state.renderer_user_selected);
+        app.last_saved_prefs
+            .last_site_id
+            .clone_from(&saved.last_site_id);
+        app.save_changed_prefs();
+        assert_eq!(app.last_saved_prefs, saved);
+        app.state.toggle_renderer();
+        app.state.show_storm_cones = true;
+        app.save_changed_prefs();
+        assert_eq!(
+            app.last_saved_prefs,
+            UserPrefs {
+                use_cuda: true,
+                show_storm_cones: true,
+                ..saved
+            }
+        );
     }
 
     #[cfg(windows)]
@@ -1354,8 +1564,80 @@ mod tests {
     }
 
     #[test]
+    fn threat_clicks_move_the_map_and_open_the_active_sounding() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        engine::seed_test_scan(&mut app.engine);
+        app.state.active_sharp_analysis = Some(rs_core::SharpSoundingAnalysis {
+            hazard: rs_core::SharpHazardType::Tor,
+            ..Default::default()
+        });
+        // Let the engine select the scan before supplying a radar signature.
+        tick(&ctx, &mut app, vec![]);
+        let camera = app.state.camera;
+        app.state
+            .dualpol_report
+            .zdr_columns
+            .push(rs_arwen::ZdrColumnSignature {
+                lat: camera.center_lat + 0.1,
+                lon: camera.center_lon,
+                max_height_above_0c_km: 1.5,
+                peak_zdr_db: 3.0,
+                area_km2: 10.0,
+                tilts_detected: 3,
+            });
+        let click = |app: &mut RecastScopeApp, label: &str| {
+            tick(&ctx, app, vec![]);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
+                ..Default::default()
+            };
+            let output = render_at(&ctx, app, input);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("visible threat");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            tick(&ctx, app, vec![Event::PointerMoved(pos), button(true)]);
+            tick(&ctx, app, vec![button(false)]);
+        };
+        click(&mut app, "ZDR +3.0dB");
+        assert_eq!(app.toasts.len(), 1);
+        tick(&ctx, &mut app, vec![]);
+        assert!(app.state.camera.center_lat > camera.center_lat);
+        assert!(app.state.camera.zoom > camera.zoom);
+        click(&mut app, "TOR ENV");
+        assert!(app.state.sharppyrs_open);
+    }
+
+    #[test]
     fn full_app_passes_visual_qa_and_zero_hud_overlaps() {
         let uhd = vec2(3840.0, 2160.0);
+        // Keep the inspector's warning rows stable across passes and resolutions.
+        let alerts = Arc::new(rs_map::AlertManager::from_alerts(vec![
+            rs_map::WeatherAlert {
+                id: "qa-warning".into(),
+                kind: rs_map::AlertKind::SevereThunderstormWarning,
+                event: "Severe Thunderstorm Warning".into(),
+                headline: "Severe Thunderstorm Warning".into(),
+                area_desc: "Cleveland County".into(),
+                description: String::new(),
+                expires_utc: None,
+                polygons: vec![],
+                bbox: (0.0, 0.0, 0.0, 0.0),
+            },
+        ]));
         for (size, scale) in [
             (vec2(1280.0, 720.0), 1.0),
             (vec2(1920.0, 1080.0), 1.0),
@@ -1368,6 +1650,7 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             let mut app = test_app(&ctx);
+            app.engine.alert_manager = Arc::clone(&alerts);
             let screen = Rect::from_min_size(Pos2::ZERO, size);
             let mut input = egui::RawInput {
                 screen_rect: Some(screen),
@@ -1383,6 +1666,10 @@ mod tests {
             // Hold geographic bounds constant as the 16:9 viewport grows.
             // Otherwise different map labels enter at the screen edges.
             app.state.camera.zoom += (f64::from(size.x) / 1280.0).log2();
+            app.state.active_sharp_analysis = Some(rs_core::SharpSoundingAnalysis {
+                hazard: rs_core::SharpHazardType::Tor,
+                ..Default::default()
+            });
             for (da_open, stress) in [(false, false), (true, false), (true, true)] {
                 // At 720p the inspector scrolls through partially visible rows.
                 if stress && size.y < 1080.0 {
@@ -1422,6 +1709,34 @@ mod tests {
                 assert!(overlaps.is_ok(), "{case}: {overlaps:?}");
                 assert_eq!(slots.right_inspector.is_some(), stress, "{case}");
                 assert_eq!(slots.meso_dock.is_some(), stress, "{case}");
+                let banner = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("active_storm_threats")))
+                    .expect("active sounding hazard should show the banner");
+                assert!(
+                    banner.is_positive() && screen.contains_rect(banner),
+                    "{case}"
+                );
+                for slot in [
+                    Some(slots.top_left_command),
+                    slots.top_center_sim,
+                    Some(slots.top_right_dock),
+                    Some(slots.product_rail),
+                    slots.meso_dock,
+                    slots.verify_strip,
+                    slots.right_inspector,
+                    Some(slots.bottom_timeline),
+                    Some(slots.scale_bar_rect()),
+                    Some(slots.zoom_pill_rect()),
+                    Some(slots.toast_region()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    assert!(
+                        !banner.intersects(slot),
+                        "{case}: {banner:?} overlaps {slot:?}"
+                    );
+                }
                 // The floating DA card is positioned outside the slot solver.
                 if da_open {
                     let area = |name: &str| {
@@ -1435,6 +1750,13 @@ mod tests {
                         rect
                     };
                     let card = area("flash_da_telemetry_card");
+                    assert!(
+                        !banner.intersects(card),
+                        "{case}: {banner:?} overlaps {card:?}"
+                    );
+                    if stress {
+                        assert!(!banner.intersects(area("meso_analysis_dock")), "{case}");
+                    }
                     for slot in [
                         stress.then(|| area("meso_analysis_dock")),
                         stress.then(|| area("hud_inspector")),

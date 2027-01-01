@@ -27,11 +27,24 @@ pub struct Tds3DBadge {
 
 const VIOLET: Color32 = Color32::from_rgb(168, 85, 247);
 const AMBER: Color32 = Color32::from_rgb(255, 187, 55);
-const CRIMSON: Color32 = Color32::from_rgb(244, 63, 94);
+const AMBER_RED: Color32 = Color32::from_rgb(255, 143, 49);
+const VERMILION: Color32 = Color32::from_rgb(255, 80, 48);
+const CRIMSON: Color32 = Color32::from_rgb(255, 38, 78);
 const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
 const GLASS: Color32 = Color32::from_rgba_unmultiplied_const(9, 13, 22, 228);
 const HALO: Color32 = Color32::from_black_alpha(190);
 const PULSE_SECONDS: f64 = 1.5;
+const MARKER_RADIUS: f32 = 20.0;
+
+fn loft_color(km_agl: f32) -> Color32 {
+    if km_agl >= 4.0 {
+        CRIMSON
+    } else if km_agl >= 2.0 {
+        VERMILION
+    } else {
+        AMBER_RED
+    }
+}
 
 fn draw_column(painter: &Painter, p: Pos2) {
     let x = vec2(10.0, 0.0);
@@ -50,6 +63,17 @@ fn draw_column(painter: &Painter, p: Pos2) {
         diamond.to_vec(),
         Stroke::new(2.0, VIOLET),
     ));
+    let scale = painter.pixels_per_point();
+    for axis in [x, -x, y, -y] {
+        let dir = axis.normalized();
+        let tick =
+            [p + axis + dir * 2.0, p + axis + dir * 7.0].map(|point| point.round_to_pixels(scale));
+        painter.line_segment(tick, Stroke::new(4.0 / scale, HALO));
+        painter.line_segment(
+            tick,
+            Stroke::new(2.0 / scale, VIOLET.lerp_to_gamma(TEXT, 0.45)),
+        );
+    }
     let tip = p - vec2(0.0, 4.0);
     let ink = Stroke::new(2.0, AMBER);
     painter.line_segment([p + vec2(0.0, 5.0), tip], ink);
@@ -59,26 +83,40 @@ fn draw_column(painter: &Painter, p: Pos2) {
     ));
 }
 
-fn draw_debris(painter: &Painter, p: Pos2, pulse: f32) {
-    let outer = 11.0 + 4.0 * pulse;
-    let glow = CRIMSON.gamma_multiply(0.22 + 0.2 * pulse);
-    painter.circle_stroke(p, outer, Stroke::new(7.0, glow));
-    painter.circle_stroke(p, outer, Stroke::new(3.5, HALO));
-    painter.circle_stroke(p, outer, Stroke::new(1.5, CRIMSON));
-    painter.circle(p, 7.0, GLASS, Stroke::new(2.0, CRIMSON));
-    painter.circle_filled(p, 3.0, CRIMSON.lerp_to_gamma(TEXT, 0.4 + 0.4 * pulse));
+fn draw_debris(painter: &Painter, p: Pos2, phase: f32, accent: Color32) {
+    // Each ping fades to zero with zero slope before its radius resets.
+    for t in [phase, (phase + 0.5).fract()] {
+        let radius = 9.0 + 10.0 * t;
+        let envelope = (std::f32::consts::PI * t).sin().powi(2);
+        painter.circle_stroke(
+            p,
+            radius,
+            Stroke::new(3.5, CRIMSON.gamma_multiply(0.14 * envelope)),
+        );
+        painter.circle_stroke(
+            p,
+            radius,
+            Stroke::new(1.25, CRIMSON.gamma_multiply(0.85 * envelope)),
+        );
+    }
+    painter.circle(p, 7.0, GLASS, Stroke::new(2.0, accent));
+    painter.circle_filled(p, 3.0, accent.lerp_to_gamma(TEXT, 0.55));
 }
 
 // Try the nearest side slots, then fan out above and below the fix. Clamping
 // each candidate keeps labels near pane corners without moving the detection.
-fn label_rect(painter: &Painter, p: Pos2, size: Vec2, occupied: &[Rect]) -> Option<Rect> {
-    let clip = painter.clip_rect();
-    let safe = clip.shrink2(size * 0.5 + Vec2::splat(2.0));
-    if !safe.is_positive() {
+fn label_rect(painter: &Painter, p: Pos2, size: Vec2, placed_rects: &[Rect]) -> Option<Rect> {
+    // Include the one-pixel outside keyline in the four-point inset.
+    let bounds = painter
+        .clip_rect()
+        .shrink(4.0 + painter.pixels_per_point().recip());
+    let safe = bounds.shrink2(size * 0.5);
+    if safe.is_negative() {
         return None;
     }
-    let dx = size.x * 0.5 + 24.0;
-    let dy = size.y * 0.5 + 24.0;
+    let dx = size.x * 0.5 + MARKER_RADIUS + 5.0;
+    let dy = size.y * 0.5 + MARKER_RADIUS + 5.0;
+    let next_row = dy + size.y + 6.0;
     for offset in [
         vec2(dx, 0.0),
         vec2(-dx, 0.0),
@@ -88,11 +126,15 @@ fn label_rect(painter: &Painter, p: Pos2, size: Vec2, occupied: &[Rect]) -> Opti
         vec2(-dx, dy),
         vec2(0.0, -dy),
         vec2(0.0, dy),
+        vec2(0.0, -next_row),
+        vec2(0.0, next_row),
     ] {
+        // Pixel snapping can extend an edge by half a pixel at fractional DPI.
         let candidate = Rect::from_center_size(safe.clamp(p + offset), size)
-            .round_to_pixels(painter.pixels_per_point());
+            .round_to_pixels(painter.pixels_per_point())
+            .intersect(bounds);
         let padded = candidate.expand(3.0);
-        if clip.contains_rect(candidate) && !occupied.iter().rev().any(|r| r.intersects(padded)) {
+        if !placed_rects.iter().rev().any(|r| r.intersects(padded)) {
             return Some(candidate);
         }
     }
@@ -117,10 +159,10 @@ fn draw_glass(painter: &Painter, rect: Rect, accent: Color32, alert: bool) {
     if alert {
         let bar = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(3.0, rect.height() - 10.0));
         painter.add(
-            RectShape::filled(bar.expand(1.5), 3, CRIMSON.gamma_multiply_u8(135))
+            RectShape::filled(bar.expand(1.5), 3, accent.gamma_multiply_u8(135))
                 .with_blur_width(7.0),
         );
-        painter.rect_filled(bar, 2, CRIMSON);
+        painter.rect_filled(bar, 2, accent);
     }
 }
 
@@ -168,22 +210,17 @@ pub fn draw_dualpol_map_badges(
 
     // Reserve every fix before placing any label. The maximum ring excursion
     // stays reserved throughout the pulse so the text never jumps.
-    let mut occupied: Vec<_> = debris
+    let mut placed_rects: Vec<_> = debris
         .iter()
-        .map(|(p, _)| Rect::from_center_size(*p, Vec2::splat(38.0)))
-        .chain(
-            columns
-                .iter()
-                .map(|(p, _)| Rect::from_center_size(*p, Vec2::splat(32.0))),
-        )
+        .map(|(p, _)| *p)
+        .chain(columns.iter().map(|(p, _)| *p))
+        .map(|p| Rect::from_center_size(p, Vec2::splat(2.0 * MARKER_RADIUS)))
         .collect();
     let mut labels = Vec::new();
-    let mut place = |p: Pos2, alert: bool, values: String| {
-        let (name, accent) = if alert {
-            ("TDS ", CRIMSON)
-        } else {
-            ("ZDR COL ", VIOLET)
-        };
+    let mut place = |p: Pos2, loft: Option<f32>, values: String| {
+        let alert = loft.is_some();
+        let name = if alert { "TDS " } else { "ZDR COL " };
+        let accent = loft.map_or(VIOLET, loft_color);
         let font = FontId::monospace(12.0);
         let mut job = LayoutJob::simple_singleline(
             name.into(),
@@ -193,8 +230,8 @@ pub fn draw_dualpol_map_badges(
         job.append(&values, 0.0, TextFormat::simple(font, TEXT));
         let galley = painter.layout_job(job);
         let size = galley.size() + vec2(if alert { 25.0 } else { 20.0 }, 9.0);
-        if let Some(rect) = label_rect(&painter, p, size, &occupied) {
-            occupied.push(rect);
+        if let Some(rect) = label_rect(&painter, p, size, &placed_rects) {
+            placed_rects.push(rect);
             // Lay down all leaders beneath both the symbols and the glass.
             let line = [p, rect.shrink(6.0).clamp(p)];
             painter.line_segment(line, Stroke::new(3.0, HALO));
@@ -205,14 +242,14 @@ pub fn draw_dualpol_map_badges(
     for &(p, d) in &debris {
         place(
             p,
-            true,
+            Some(d.debris_top_km),
             format!("{:.1}km LOFT · CC {:.2}", d.debris_top_km, d.min_cc),
         );
     }
     for &(p, c) in &columns {
         place(
             p,
-            false,
+            None,
             format!("{:+.1}km · {:.1}dB", c.depth_above_0c_km, c.peak_zdr_db),
         );
     }
@@ -220,15 +257,14 @@ pub fn draw_dualpol_map_badges(
         draw_column(&painter, p);
     }
     if !debris.is_empty() {
-        let pulse = if time_sec.is_finite() {
+        let phase = if time_sec.is_finite() {
             painter.ctx().request_repaint_after_secs(1.0 / 30.0);
-            let phase = time_sec.rem_euclid(PULSE_SECONDS) / PULSE_SECONDS;
-            (0.5 - 0.5 * (phase * std::f64::consts::TAU).cos()) as f32
+            (time_sec.rem_euclid(PULSE_SECONDS) / PULSE_SECONDS) as f32
         } else {
             0.0
         };
-        for (p, _) in debris {
-            draw_debris(&painter, p, pulse);
+        for (p, d) in debris {
+            draw_debris(&painter, p, phase, loft_color(d.debris_top_km));
         }
     }
     for (rect, galley, accent, alert) in labels {
@@ -311,7 +347,12 @@ mod tests {
             .collect();
         assert_eq!(faces.len(), ink.len());
         for (i, face) in faces.iter().enumerate() {
-            assert!(pane().intersect(clip).contains_rect(*face));
+            assert!(
+                pane()
+                    .intersect(clip)
+                    .shrink(4.0)
+                    .contains_rect(face.expand(1.0 / out.pixels_per_point))
+            );
             assert!(face.shrink(1.0).contains_rect(ink[i]));
             assert!(
                 faces[..i]
@@ -381,37 +422,101 @@ mod tests {
                 .any(|s| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == AMBER))
         );
         assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
-            if r.fill == CRIMSON && faces[0].contains_rect(r.rect)
+            if r.fill == VERMILION && faces[0].contains_rect(r.rect)
                 && r.rect.right() < faces[0].left() + 10.0)));
         assert!(shapes.iter().any(|s| matches!(s, Shape::Rect(r)
             if r.blur_width > 0.0 && faces[0].contains_rect(r.rect))));
+        assert_eq!(
+            shapes
+                .iter()
+                .filter(|s| matches!(s, Shape::LineSegment { points, stroke }
+            if stroke.color == VIOLET.lerp_to_gamma(TEXT, 0.45)
+                && points[0].distance(center) < points[1].distance(center)))
+                .count(),
+            4
+        );
     }
 
     #[test]
-    fn pulse_expands_only_outer_ring_and_repeats_without_label_jitter() {
+    fn loft_tiers_match_beacon_and_label_bar_at_thresholds() {
+        for (km, color) in [
+            (1.99, AMBER_RED),
+            (2.0, VERMILION),
+            (3.99, VERMILION),
+            (4.0, CRIMSON),
+        ] {
+            let mut d = debris(400.0, 250.0);
+            d.debris_top_km = km;
+            let shapes = render(pane(), &[], &[d], 0.0);
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Circle(c)
+                if c.radius == 7.0 && c.stroke.color == color)));
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::Rect(r) if r.fill == color))
+            );
+        }
+    }
+
+    #[test]
+    fn concentric_pings_expand_and_fade_without_label_jitter() {
         let frame = |time| {
-            let shapes = render(pane(), &[], &[debris(400.0, 250.0)], time);
-            let mut radii = Vec::new();
+            let shapes = render(
+                pane(),
+                &[column(400.0, 250.0)],
+                &[debris(400.0, 250.0)],
+                time,
+            );
+            let mut rings = Vec::new();
             for shape in &shapes {
                 if let Shape::Circle(c) = shape
-                    && c.stroke.color == CRIMSON
+                    && c.stroke.width == 1.25
                 {
                     assert!(c.center.distance(pane().center()) < 0.01);
-                    radii.push(c.radius);
+                    rings.push((c.radius, c.stroke.color.a()));
                 }
             }
-            radii.sort_by(f32::total_cmp);
-            (radii, pills(&shapes))
+            (rings, pills(&shapes))
         };
         let rest = frame(0.0);
-        let peak = frame(PULSE_SECONDS * 0.5);
-        assert_eq!(rest.0.len(), 2);
-        assert_eq!(rest.0[0], peak.0[0]);
-        assert!(peak.0[1] > rest.0[1]);
-        assert_eq!(rest.1.len(), 1);
-        assert_eq!(rest.1, peak.1);
+        let (rings, faces) = frame(PULSE_SECONDS * 0.25);
+        let [(inner, a), (outer, b)] = rings[..] else {
+            panic!("expected two concentric pings, got {rings:?}")
+        };
+        assert!(inner > rest.0[0].0 && outer > rest.0[1].0 && inner < outer);
+        assert!(a > rest.0[0].1 && b < rest.0[1].1 && b > 0);
+        assert_eq!(faces.len(), 2);
+        assert_eq!(rest.1, faces);
         assert_eq!(rest, frame(PULSE_SECONDS));
         assert_eq!(rest, frame(f64::NAN));
+    }
+
+    #[test]
+    fn coincident_column_and_debris_keep_separate_leaders_and_inset_pills() {
+        let clip = pane().shrink(17.25);
+        for (x, y) in [
+            (400., 250.),
+            (18., 18.),
+            (782., 18.),
+            (18., 482.),
+            (782., 482.),
+        ] {
+            let shapes = render(clip, &[column(x, y)], &[debris(x, y)], 0.3);
+            let faces = pills(&shapes);
+            assert_eq!(faces.len(), 2);
+            assert!(!faces[0].expand(3.0).intersects(faces[1]));
+            let fix = pane().min + vec2(x as f32, y as f32);
+            for (face, color) in faces.iter().zip([VERMILION, VIOLET]) {
+                assert!(clip.shrink(4.0).contains_rect(*face));
+                assert!(
+                    shapes
+                        .iter()
+                        .any(|s| matches!(s, Shape::LineSegment { points, stroke }
+                    if stroke.color == color && points[0].distance(fix) < 0.01
+                        && face.contains(points[1])))
+                );
+            }
+        }
     }
 
     #[test]

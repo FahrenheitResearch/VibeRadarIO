@@ -2,7 +2,7 @@
 //! The view models borrow the analysis geometry so repainting need not copy the tracks.
 
 use egui::emath::GuiRounding;
-use egui::epaint::RectShape;
+use egui::epaint::{Mesh, RectShape};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 use rs_core::{MercatorCamera, destination_lat_lon};
@@ -19,6 +19,7 @@ const SPECULAR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 5
 const BADGE_GLASS: Color32 = Color32::from_rgba_unmultiplied_const(14, 21, 36, 224);
 const HALO: Color32 = Color32::from_rgba_unmultiplied_const(3, 7, 15, 210);
 const COLD_FRONT_WIDTH: f32 = 2.5;
+const BADGE_INSET: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundaryStyle {
@@ -66,6 +67,12 @@ pub struct StormConeOverlayItem<'a> {
     pub cone_polygon_lat_lon: &'a [(f64, f64)],
     /// Increasing lead time, normally 15, 30, 45 and 60 minutes.
     pub forecast_rings: Vec<StormConeRing>,
+}
+
+impl StormConeOverlayItem<'_> {
+    fn is_severe(&self) -> bool {
+        self.max_dbz >= 60.0 || self.trend == StormTrendArrow::Intensifying
+    }
 }
 
 fn project(rect: Rect, camera: &MercatorCamera, (lat, lon): (f64, f64)) -> Option<Pos2> {
@@ -293,7 +300,13 @@ fn intensity(dbz: f32) -> Color32 {
     }
 }
 
-fn draw_cone(painter: &Painter, mut polygon: Vec<Pos2>, color: Color32) {
+fn draw_cone(
+    painter: &Painter,
+    mut polygon: Vec<Pos2>,
+    center: Pos2,
+    motion: Vec2,
+    color: Color32,
+) {
     polygon.dedup();
     if polygon.first() == polygon.last() {
         polygon.pop();
@@ -305,11 +318,24 @@ fn draw_cone(painter: &Painter, mut polygon: Vec<Pos2>, color: Color32) {
     let px = painter.pixels_per_point().recip();
     let perimeter = polygon.iter().chain(polygon.first()).copied().map(Some);
     let edges = visible_runs(clip, perimeter);
-    painter.add(Shape::convex_polygon(
-        polygon,
-        color.gamma_multiply_u8(26),
-        Stroke::NONE,
-    ));
+    // A single triangle fan interpolates opacity down the convex envelope
+    // without stacking translucent seams between forecast intervals.
+    let mut fill = Mesh::default();
+    let length_sq = motion.length_sq();
+    for (i, p) in polygon.into_iter().enumerate() {
+        let progress = if length_sq > 1.0 {
+            ((p - center).dot(motion) / length_sq).clamp(0.0, 1.0)
+        } else {
+            // A stationary cell's expanding rings supply the radial fade.
+            0.75
+        };
+        let alpha = (24.0 - 19.0 * progress).round() as u8;
+        fill.colored_vertex(p, color.gamma_multiply_u8(alpha));
+        if i >= 2 {
+            fill.add_triangle(0, i as u32 - 1, i as u32);
+        }
+    }
+    painter.add(Shape::mesh(fill));
     for edge in edges {
         let mut dashes = Vec::new();
         for stroke in [
@@ -329,6 +355,28 @@ struct LeadBadge {
     color: Color32,
 }
 
+fn motion_chevron(painter: &Painter, path: &[Pos2], color: Color32) -> Option<Rect> {
+    let start = *path.first()?;
+    let delta = point_on_path(path, 28.0).unwrap_or(*path.last()?) - start;
+    if delta == Vec2::ZERO {
+        return None;
+    }
+    let along = delta.normalized();
+    // Keep the glyph clear of the centroid when zoomed out to a short track.
+    let tip = start + along * delta.length().max(17.0);
+    let wing = vec2(-along.y, along.x) * 5.0;
+    let base = tip - along * 8.0;
+    let points = [base + wing, tip, base - wing];
+    for stroke in [
+        Stroke::new(8.0, color.gamma_multiply_u8(58)),
+        Stroke::new(4.0, HALO),
+        Stroke::new(2.0, color.lerp_to_gamma(TEXT, 0.55)),
+    ] {
+        painter.add(Shape::line(points.to_vec(), stroke));
+    }
+    Some(Rect::from_points(&points).expand(3.0))
+}
+
 fn draw_track(
     painter: &Painter,
     rect: Rect,
@@ -336,6 +384,7 @@ fn draw_track(
     cell: &StormConeOverlayItem<'_>,
     center: Pos2,
     badges: &mut Vec<LeadBadge>,
+    occupied: &mut Vec<Rect>,
 ) {
     let clip = painter.clip_rect();
     let px = painter.pixels_per_point().recip();
@@ -362,7 +411,8 @@ fn draw_track(
         .map(|ring| project(rect, camera, (ring.lat, ring.lon)))
         .collect();
     let spine = std::iter::once(Some(center)).chain(forecast.iter().copied());
-    for path in visible_runs(clip, spine) {
+    let paths = visible_runs(clip, spine);
+    for path in &paths {
         painter.add(Shape::line(
             path.clone(),
             Stroke::new(8.0, color.gamma_multiply_u8(32)),
@@ -372,7 +422,7 @@ fn draw_track(
             Stroke::new(4.0, color.gamma_multiply_u8(76)),
         ));
         painter.add(Shape::line(
-            path,
+            path.clone(),
             Stroke::new(1.5, color.lerp_to_gamma(TEXT, 0.35)),
         ));
     }
@@ -388,8 +438,21 @@ fn draw_track(
             continue;
         };
         let radius = (rim.y - p.y).abs().max(3.0);
+        // Keep the individual tiers faint even when all four coincide.
+        let alpha = match ring.lead_minutes {
+            15 => 10,
+            30 => 8,
+            45 => 6,
+            60 => 4,
+            _ => 0,
+        };
         if clip.expand(radius + px).contains(p) {
-            painter.circle_stroke(p, radius, Stroke::new(px, color));
+            painter.circle(
+                p,
+                radius,
+                color.gamma_multiply_u8(alpha),
+                Stroke::new(px, color),
+            );
         }
         if clip.contains(p) {
             painter.circle(
@@ -398,7 +461,7 @@ fn draw_track(
                 color.lerp_to_gamma(TEXT, 0.55),
                 Stroke::new(px, HALO),
             );
-            if matches!(ring.lead_minutes, 15 | 30 | 60) {
+            if alpha > 0 {
                 let delta = p - center;
                 badges.push(LeadBadge {
                     fix: p,
@@ -412,6 +475,12 @@ fn draw_track(
                 });
             }
         }
+    }
+    if cell.is_severe()
+        && let Some(path) = paths.first()
+        && let Some(bounds) = motion_chevron(painter, path, color)
+    {
+        occupied.push(bounds);
     }
 }
 
@@ -449,6 +518,25 @@ fn storm_tag(cell: &StormConeOverlayItem<'_>) -> LayoutJob {
     job
 }
 
+// Intersect after snapping so fractional scale factors preserve the inset.
+fn storm_badge_rect(
+    painter: &Painter,
+    preferred: Pos2,
+    size: Vec2,
+    occupied: &[Rect],
+) -> Option<Rect> {
+    let bounds = painter.clip_rect().shrink(BADGE_INSET);
+    let safe = bounds.shrink2(size * 0.5);
+    if safe.is_negative() {
+        return None;
+    }
+    let badge = Rect::from_center_size(safe.clamp(preferred), size)
+        .round_to_pixels(painter.pixels_per_point())
+        .intersect(bounds);
+    let padded = badge.expand(2.0);
+    (!occupied.iter().any(|r| r.intersects(padded))).then_some(badge)
+}
+
 // Search both sides of the fix, then adjacent rows. Keep every tag inside
 // the pane and clear of all centroids, including cells yet to be labeled.
 fn tag_position(
@@ -458,22 +546,20 @@ fn tag_position(
     toward_east: bool,
     occupied: &[Rect],
 ) -> Option<Rect> {
-    let clip = painter.clip_rect();
-    let side = if toward_east { -1.0 } else { 1.0 };
-    let offset = size.x * 0.5 + 10.0;
-    let safe = clip.shrink2(size * 0.5 + Vec2::splat(1.0));
-    if !safe.is_positive() {
+    // Step from the first usable row, even at the edge. Otherwise clamping
+    // can collapse two rows and leave no space for times along the track.
+    let safe = painter.clip_rect().shrink(BADGE_INSET).shrink2(size * 0.5);
+    if safe.is_negative() {
         return None;
     }
+    let anchor = Pos2::new(center.x, safe.clamp(center).y);
+    let side = if toward_east { -1.0 } else { 1.0 };
+    let offset = size.x * 0.5 + 10.0;
     for row in 0..=12 {
         let y = row as f32 * (size.y + 4.0);
         for dy in [-y, y] {
             for dx in [side * offset, -side * offset, 0.0] {
-                let p = safe.clamp(center + vec2(dx, dy));
-                let tag =
-                    Rect::from_center_size(p, size).round_to_pixels(painter.pixels_per_point());
-                if clip.contains_rect(tag)
-                    && !occupied.iter().any(|r| r.expand(2.0).intersects(tag))
+                if let Some(tag) = storm_badge_rect(painter, anchor + vec2(dx, dy), size, occupied)
                 {
                     return Some(tag);
                 }
@@ -483,7 +569,7 @@ fn tag_position(
     None
 }
 
-fn draw_tag_face(painter: &Painter, rect: Rect, accent: Color32) {
+fn draw_tag_face(painter: &Painter, rect: Rect, accent: Color32, severe: bool) {
     let px = painter.pixels_per_point().recip();
     painter.rect(
         rect,
@@ -492,6 +578,13 @@ fn draw_tag_face(painter: &Painter, rect: Rect, accent: Color32) {
         Stroke::new(px, SPECULAR),
         StrokeKind::Inside,
     );
+    if severe {
+        painter.hline(
+            rect.left() + 7.0..=rect.right() - 7.0,
+            rect.top() + 1.5 * px,
+            Stroke::new(px, Color32::from_white_alpha(68)),
+        );
+    }
     let bar = Rect::from_min_size(
         rect.min + vec2(5.0, 4.0),
         vec2(3.0 * px, rect.height() - 8.0),
@@ -531,14 +624,27 @@ pub fn draw_storm_forecast_cones(
             .map(|&ll| project(rect, camera, ll))
             .collect::<Option<Vec<_>>>()
         {
-            draw_cone(&painter, polygon, intensity(cell.max_dbz));
+            let motion = cell
+                .forecast_rings
+                .last()
+                .and_then(|ring| project(rect, camera, (ring.lat, ring.lon)))
+                .map_or(Vec2::ZERO, |end| end - center);
+            draw_cone(&painter, polygon, center, motion, intensity(cell.max_dbz));
         }
         tracks.push((cell, center));
     }
     let mut badges = Vec::new();
     let mut occupied = Vec::new();
     for &(cell, center) in &tracks {
-        draw_track(&painter, rect, camera, cell, center, &mut badges);
+        draw_track(
+            &painter,
+            rect,
+            camera,
+            cell,
+            center,
+            &mut badges,
+            &mut occupied,
+        );
         if clip.contains(center) {
             occupied.push(Rect::from_center_size(center, Vec2::splat(12.0)));
         }
@@ -552,7 +658,8 @@ pub fn draw_storm_forecast_cones(
     for &(cell, center) in &tracks {
         let text = painter.layout_job(storm_tag(cell));
         // Leave 13 points before the readout for the severity bar and 7 after.
-        let size = text.size() + vec2(20.0, 8.0);
+        let padding = (clip.shrink(BADGE_INSET).height() - text.size().y).clamp(5.0, 8.0);
+        let size = text.size() + vec2(20.0, padding);
         let east = cell.motion_dir_deg.to_radians().sin() > 0.0;
         if let Some(tag) = tag_position(&painter, center, size, east, &occupied) {
             let line = [center, tag.clamp(center)];
@@ -560,14 +667,14 @@ pub fn draw_storm_forecast_cones(
             painter.line_segment(line, Stroke::new(3.0 * px, HALO));
             painter.line_segment(line, Stroke::new(px, color));
             occupied.push(tag);
-            tags.push((tag, text, color));
+            tags.push((tag, text, color, cell.is_severe()));
         }
     }
     for (cell, center) in tracks.into_iter().rev() {
         painter.circle(center, 4.0, intensity(cell.max_dbz), Stroke::new(1.5, HALO));
     }
-    for (tag, text, color) in tags {
-        draw_tag_face(&painter, tag, color);
+    for (tag, text, color, severe) in tags {
+        draw_tag_face(&painter, tag, color, severe);
         painter.galley(
             tag.center() + vec2(3.0, 0.0) - text.size() * 0.5,
             text,
@@ -578,8 +685,6 @@ pub fn draw_storm_forecast_cones(
 }
 
 fn draw_lead_badges(painter: &Painter, badges: Vec<LeadBadge>, occupied: &mut Vec<Rect>) {
-    let clip = painter.clip_rect();
-    let scale = painter.pixels_per_point();
     let mut labeled_fixes: Vec<(Pos2, u32)> = Vec::new();
     for LeadBadge {
         fix,
@@ -606,8 +711,8 @@ fn draw_lead_badges(painter: &Painter, badges: Vec<LeadBadge>, occupied: &mut Ve
         let x = Vec2::RIGHT * (size.x * 0.5 + 5.0);
         let y = Vec2::UP * (size.y * 0.5 + 5.0);
         for offset in [side, -side, y, -y, x, -x, x + y, y - x, x - y, -x - y] {
-            let tick = Rect::from_center_size(fix + offset, size).round_to_pixels(scale);
-            if clip.contains_rect(tick) && !occupied.iter().any(|r| r.expand(1.0).intersects(tick))
+            if let Some(tick) = storm_badge_rect(painter, fix + offset, size, occupied)
+                && !tick.expand(3.0).contains(fix)
             {
                 occupied.push(tick);
                 labeled_fixes.push((fix, minutes));
@@ -929,11 +1034,16 @@ mod tests {
                 draw_storm_forecast_cones(p, pane(), &cam, std::slice::from_ref(&storm))
             });
             let tag = format!("A1 · {dbz:.0} dBZ · NE 34kt {arrow}");
-            assert_eq!(labels(&shapes), [tag.as_str(), "+15m", "+30m", "+60m"]);
+            assert_eq!(
+                labels(&shapes),
+                [tag.as_str(), "+15m", "+30m", "+45m", "+60m"]
+            );
             assert!(shapes.iter().any(|s| matches!(s, Shape::Text(t)
                 if t.galley.text() == tag && t.galley.job.sections.last().unwrap().format.color == arrow_color.lerp_to_gamma(TEXT, 0.3))));
-            assert!(shapes.iter().any(|s| matches!(s, Shape::Path(path)
-                if path.fill == color.gamma_multiply_u8(26) && path.points.len() == 3)));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(fill)
+                if fill.vertices.len() == 3
+                    && fill.vertices[0].color == color.gamma_multiply_u8(24)
+                    && fill.vertices[1..].iter().all(|v| v.color.a() < 8))));
             let spine: Vec<_> = shapes
                 .iter()
                 .filter_map(|s| match s {
@@ -953,12 +1063,15 @@ mod tests {
             let rings: Vec<_> = shapes
                 .iter()
                 .filter_map(|s| match s {
-                    Shape::Circle(c) if c.stroke == Stroke::new(0.5, color) => Some(c.radius),
+                    Shape::Circle(c) if c.stroke == Stroke::new(0.5, color) => {
+                        Some((c.radius, c.fill.a()))
+                    }
                     _ => None,
                 })
                 .collect();
             assert_eq!(rings.len(), 4);
-            assert!(rings.windows(2).all(|r| r[0] < r[1]));
+            assert!(rings.windows(2).all(|r| r[0].0 < r[1].0 && r[0].1 > r[1].1));
+            assert!(rings.iter().all(|&(_, alpha)| (1..=10).contains(&alpha)));
             assert_eq!(
                 shapes
                     .iter()
@@ -996,8 +1109,95 @@ mod tests {
                 if r.fill == BADGE_GLASS && r.corner_radius == egui::CornerRadius::same(5)
                 && r.stroke.width == 0.5 && !r.rect.intersects(face.rect)))
                     .count(),
-                3
+                4
             );
+        }
+    }
+
+    #[test]
+    fn severe_and_intensifying_tracks_get_a_forward_chevron_and_specular_edge() {
+        for (dbz, trend, expected) in [
+            (60.0, StormTrendArrow::Steady, true),
+            (48.0, StormTrendArrow::Intensifying, true),
+            (59.9, StormTrendArrow::Steady, false),
+        ] {
+            let storm = StormConeOverlayItem {
+                max_dbz: dbz,
+                trend,
+                ..cell("A1")
+            };
+            let shapes = render(pane(), 1.25, |p| {
+                draw_storm_forecast_cones(
+                    p,
+                    pane(),
+                    &MercatorCamera::default(),
+                    std::slice::from_ref(&storm),
+                )
+            });
+            let wings: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Path(path) if path.points.len() == 3 && !path.closed => Some(path),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(wings.len(), if expected { 3 } else { 0 });
+            for path in wings {
+                let base = path.points[0].lerp(path.points[2], 0.5);
+                let direction = (path.points[1] - base).normalized();
+                assert!(direction.dot(vec2(0.8, -0.6)) > 0.999);
+            }
+            assert_eq!(
+                shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::LineSegment { stroke, .. }
+                if stroke.color == Color32::from_white_alpha(68))),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn coincident_storm_tags_and_leads_stay_inset_and_disjoint_near_corners() {
+        let clip = pane().shrink(17.25);
+        for (x, y) in [(18., 18.), (782., 18.), (18., 482.), (782., 482.)] {
+            let mut cells = [cell("A1"), cell("B2")];
+            for storm in &mut cells {
+                (storm.lat, storm.lon) = ll(x, y);
+                for ring in &mut storm.forecast_rings {
+                    let dx = 4.0 * f64::from(ring.lead_minutes);
+                    (ring.lat, ring.lon) = ll(if x < 400.0 { x + dx } else { x - dx }, y);
+                }
+            }
+            for scale in [1.0, 1.25, 2.0] {
+                let shapes = render(clip, scale, |p| {
+                    draw_storm_forecast_cones(
+                        &p.with_clip_rect(clip),
+                        pane(),
+                        &MercatorCamera::default(),
+                        &cells,
+                    )
+                });
+                let mut faces = Vec::new();
+                for shape in &shapes {
+                    if let Shape::Rect(r) = shape
+                        && (r.fill == OBSIDIAN || r.fill == BADGE_GLASS)
+                    {
+                        assert!(clip.shrink(4.0).contains_rect(r.rect));
+                        assert!(
+                            faces
+                                .iter()
+                                .all(|other| !r.rect.expand(2.0).intersects(*other))
+                        );
+                        faces.push(r.rect);
+                    }
+                    if let Shape::Text(t) = shape {
+                        assert!(clip.contains_rect(t.visual_bounding_rect()));
+                    }
+                }
+                assert_eq!(faces.len(), 6);
+                assert_eq!(labels(&shapes).len(), faces.len());
+            }
         }
     }
 
@@ -1028,7 +1228,7 @@ mod tests {
                 }
             }
             assert_eq!(tags.len(), 2);
-            assert_eq!(leads.len(), 3);
+            assert_eq!(leads.len(), 4);
             let spine_x = pane().center().x;
             assert!(leads[0].left() > spine_x);
             assert!(leads[1..].iter().all(|r| r.right() < spine_x));
@@ -1109,7 +1309,7 @@ mod tests {
             }
         }
         assert_eq!(tags.len(), 20);
-        for time in ["+15m", "+30m", "+60m"] {
+        for time in ["+15m", "+30m", "+45m", "+60m"] {
             assert!(labels(&shapes).iter().filter(|&&s| s == time).count() <= 1);
         }
         for id in ids {

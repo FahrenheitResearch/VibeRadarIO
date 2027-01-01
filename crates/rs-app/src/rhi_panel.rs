@@ -17,6 +17,15 @@ use crate::ui_kit::{badge_pill, glass_frame, paint_glass_panel, pill_button, seg
 
 const FEET_PER_KM: f32 = 1000.0 / 0.3048;
 const PROMPT: &str = "Press X or select Redraw line, then drag across the storm on the map.";
+const VCP_LABEL: &str = "0.5°-19.5° VCP";
+
+/// Sounding and rendered slice for this frame. RGBA is unmultiplied, packed
+/// left to right from the ceiling down, with its actual texture dimensions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RhiLiveContext<'a> {
+    pub freezing_level_km: Option<f32>,
+    pub rgba_pixels: Option<(&'a [u8], u32, u32)>,
+}
 
 #[derive(Debug, Default)]
 pub struct RhiPanelAction {
@@ -79,6 +88,10 @@ impl<'a> From<&'a mut crate::state::UiState> for RhiInputs<'a> {
 }
 
 /// Draw before the map's central panel. The caller owns line selection and texture rendering.
+#[allow(
+    dead_code,
+    reason = "Compatibility entry point for callers without live data"
+)]
 pub fn draw_rhi_dock<'a>(
     ui: &mut egui::Ui,
     line: Option<CrossSectionLine>,
@@ -87,13 +100,34 @@ pub fn draw_rhi_dock<'a>(
     render_us: f64,
     using_cuda: bool,
 ) -> RhiPanelAction {
+    draw_rhi_dock_with_context(
+        ui,
+        line,
+        inputs,
+        texture,
+        render_us,
+        using_cuda,
+        RhiLiveContext::default(),
+    )
+}
+
+/// Draw the dock with optional live sounding and pixel data borrowed for this pass.
+pub fn draw_rhi_dock_with_context<'a>(
+    ui: &mut egui::Ui,
+    line: Option<CrossSectionLine>,
+    inputs: impl Into<RhiInputs<'a>>,
+    texture: Option<egui::TextureId>,
+    render_us: f64,
+    using_cuda: bool,
+    live: RhiLiveContext<'_>,
+) -> RhiPanelAction {
     let RhiInputs {
         params,
         freezing_km,
         grid,
     } = inputs.into();
     // The engine uploads the slice after layout, including on the first frame.
-    if ui.ctx().plugin_opt::<SliceTexture>().is_none() {
+    if live.rgba_pixels.is_none() && ui.ctx().plugin_opt::<SliceTexture>().is_none() {
         ui.ctx().add_plugin(SliceTexture {
             manager: ui.ctx().tex_manager(),
             image: None,
@@ -113,10 +147,16 @@ pub fn draw_rhi_dock<'a>(
             let before = *params;
 
             ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
-            let wide = ui.available_width() >= 1200.0;
+            let wide = ui.available_width() >= 1320.0;
             ui.horizontal(|ui| {
                 let (title, _) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::hover());
                 badge_pill(ui.painter(), title.left_center(), "RHI", ACCENT_CYAN);
+                if ui.available_width() >= 300.0 {
+                    let (slot, response) =
+                        ui.allocate_exact_size(vec2(116.0, 22.0), Sense::hover());
+                    badge_pill(ui.painter(), slot.left_center(), VCP_LABEL, TEXT_SECONDARY);
+                    response.on_hover_text("Nominal elevation sweep range");
+                }
                 if ui.available_width() >= 615.0 {
                     ui.label(
                         egui::RichText::new("Vertical cross-section")
@@ -219,11 +259,19 @@ pub fn draw_rhi_dock<'a>(
             draw_altitudes(&painter, plot, ceiling);
             draw_distances(&painter, plot, km);
             let painter = painter.with_clip_rect(plot);
-            draw_levels(&painter, plot, ceiling, freezing_km);
+            draw_levels(
+                &painter,
+                plot,
+                ceiling,
+                live.freezing_level_km.or(freezing_km),
+            );
             if let Some(pos) = response.hover_pos().filter(|p| plot.contains(*p)) {
                 response.on_hover_cursor(egui::CursorIcon::Crosshair);
                 let sample = if action.params_changed {
                     None
+                } else if let Some((pixels, w, h)) = live.rgba_pixels {
+                    rgba_at(pixels, w, h, plot, pos)
+                        .and_then(|rgba| pixel_reading(params.product, rgba))
                 } else if let Some(grid) = &grid {
                     grid.sample(plot, pos).map(Reading::Measured)
                 } else {
@@ -234,8 +282,9 @@ pub fn draw_rhi_dock<'a>(
                                 .lock()
                                 .pixel(id, plot, pos)
                         })
-                        .and_then(|color| palette_estimate(params.product, color))
-                        .map(Reading::Estimated)
+                        .and_then(|color| {
+                            pixel_reading(params.product, color.to_srgba_unmultiplied())
+                        })
                 };
                 draw_probe(&painter, plot, pos, km, ceiling, params.product, sample);
             }
@@ -298,20 +347,20 @@ fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
     let pixel = 1.0 / painter.pixels_per_point();
     let axis = Stroke::new(pixel, GLASS_SPECULAR);
     let compact = plot.left() - painter.clip_rect().left() < 110.0;
-    let tight = plot.height() * 5.0 / ceiling < 15.0;
-    for km in [0.0, 5.0, 10.0, 15.0, 20.0] {
-        if km > ceiling {
-            break;
-        }
-        let y = y_at(km);
-        painter.hline(
-            plot.x_range(),
-            y,
-            Stroke::new(pixel, TEXT_MUTED.gamma_multiply(0.25)),
-        );
-        if tight && km != 0.0 && km != ceiling {
+    let grid = Stroke::new(pixel, TEXT_MUTED.gamma_multiply(0.22));
+    let levels = [0.0, 3.0, 6.0, 9.0, 12.0, 15.0]
+        .into_iter()
+        .take_while(|&km| km < ceiling)
+        .chain([ceiling]);
+    let mut last_label = f32::INFINITY;
+    for km in levels {
+        let y = painter.round_to_pixel_center(y_at(km));
+        painter.hline(plot.x_range(), y, grid);
+        // Preserve every reference line even when a short dock needs fewer labels.
+        if km != 0.0 && km != ceiling && (last_label - y < 14.0 || y - plot.top() < 14.0) {
             continue;
         }
+        last_label = y;
         painter.hline(plot.left() - 5.0..=plot.left(), y, axis);
         painter.text(
             pos2(plot.left() - 9.0, y),
@@ -327,20 +376,19 @@ fn draw_altitudes(painter: &Painter, plot: Rect, ceiling: f32) {
     }
 }
 
-fn freezing_level(km: Option<f32>, ceiling: f32) -> (f32, bool) {
+fn freezing_level(km: Option<f32>, ceiling: f32) -> (f32, &'static str) {
     match km {
-        Some(km) if km.is_finite() && km > 0.0 && km <= ceiling => (km, false),
-        _ => (3.8, true),
+        Some(km) if km.is_finite() && (0.2..=ceiling).contains(&km) => (km, "RAOB"),
+        _ => (3.8, "STD"),
     }
 }
 
 fn draw_levels(painter: &Painter, plot: Rect, ceiling: f32, freezing_km: Option<f32>) {
-    let (frz, fallback) = freezing_level(freezing_km, ceiling);
-    let prefix = if fallback { "~" } else { "" };
+    let (frz, source) = freezing_level(freezing_km, ceiling);
     let pixel = painter.pixels_per_point().recip();
     let mut freezing_tag = Rect::NOTHING;
     for (km, label, color) in [
-        (frz, format!("0 C FRZ  {prefix}{frz:.2} km"), ACCENT_CYAN),
+        (frz, format!("0 C FRZ {frz:.1} km ({source})"), ACCENT_CYAN),
         (
             6.5,
             "-20°C Hail Growth Zone  ~6.5 km".into(),
@@ -497,34 +545,49 @@ fn grid_cell([w, h]: [usize; 2], plot: Rect, pos: Pos2) -> Option<[usize; 2]> {
     ])
 }
 
-// The displayed palette is quantized. Mark estimates explicitly and reject
-// transparent or unmatched pixels instead of interpreting them as weak echoes.
-fn palette_estimate(product: Product, pixel: Color32) -> Option<f32> {
-    if pixel.a() == 0 {
+fn rgba_at(pixels: &[u8], w: u32, h: u32, plot: Rect, pos: Pos2) -> Option<[u8; 4]> {
+    let (w, h) = (w as usize, h as usize);
+    let (pixels, remainder) = pixels.as_chunks::<4>();
+    if !remainder.is_empty() || w.checked_mul(h)? != pixels.len() {
         return None;
     }
-    let color_at = |value, model| {
-        let [r, g, b, a] = sample_stops_with_palette(product, value, model);
-        Color32::from_rgba_unmultiplied(r, g, b, a)
-    };
+    let [x, y] = grid_cell([w, h], plot, pos)?;
+    pixels.get(y * w + x).copied()
+}
+
+fn pixel_reading(product: Product, rgba: [u8; 4]) -> Option<Reading> {
+    if rgba[3] < 16 {
+        return Some(Reading::NoEcho);
+    }
+    palette_estimate(product, rgba).map(Reading::Estimated)
+}
+
+// The displayed palette is quantized. Reject unmatched pixels rather than
+// assigning an arbitrary value to a color outside the active product ramp.
+fn palette_estimate(product: Product, pixel: [u8; 4]) -> Option<f32> {
     if product == Product::Reflectivity {
         // Model reflectivity uses discrete 2.5 dBZ bins.
         for bin in 0..=26 {
             let value = 5.0 + bin as f32 * 2.5;
-            if color_at(value, true) == pixel {
+            if sample_stops_with_palette(product, value, true) == pixel {
                 return Some(value);
             }
         }
     }
     let (lo, hi) = product.value_range();
-    let (error, value) = (0..=1024)
+    let steps = match product {
+        Product::Reflectivity => 1000,             // 0.1 dBZ
+        Product::Velocity => 1280,                 // 0.1 m/s
+        Product::CorrelationCoefficient => 1700,   // 0.0005 through the steep ramp near 0.99
+        Product::DifferentialReflectivity => 1200, // 0.01 dB
+        _ => 1024,
+    };
+    let (error, value) = (0..=steps)
         .map(|i| {
-            let value = lo + (hi - lo) * i as f32 / 1024.0;
-            let color = color_at(value, false);
-            let error = color
-                .to_array()
+            let value = lo + (hi - lo) * i as f32 / steps as f32;
+            let error = sample_stops_with_palette(product, value, false)
                 .into_iter()
-                .zip(pixel.to_array())
+                .zip(pixel)
                 .map(|(a, b)| a.abs_diff(b))
                 .max()
                 .unwrap_or_default();
@@ -535,8 +598,27 @@ fn palette_estimate(product: Product, pixel: Color32) -> Option<f32> {
 }
 
 enum Reading {
+    NoEcho,
     Measured(f32),
     Estimated(f32),
+}
+
+fn product_readout(product: Product, sample: Option<Reading>) -> String {
+    let code = product.short_code();
+    let value = match sample {
+        Some(Reading::NoEcho) => return format!("{code} NO ECHO"),
+        Some(Reading::Measured(v)) => format!("{v:.2}"),
+        Some(Reading::Estimated(v)) => match product {
+            Product::CorrelationCoefficient => format!("~{v:.3}"),
+            Product::DifferentialReflectivity => format!("~{v:.2}"),
+            _ => format!("~{v:.1}"),
+        },
+        None => return format!("{code} --"),
+    };
+    match product.unit() {
+        "" => format!("{code} {value}"),
+        unit => format!("{code} {value} {unit}"),
+    }
 }
 
 fn probe_card(plot: Rect, pos: Pos2, size: egui::Vec2) -> Rect {
@@ -575,19 +657,11 @@ fn draw_probe(
     painter.hline(plot.x_range(), pos.y, stroke);
     painter.circle(pos, 3.0, BG_CANVAS, stroke);
 
-    let value = match sample {
-        Some(Reading::Measured(v)) => format!("{v:.2}"),
-        Some(Reading::Estimated(v)) if product == Product::CorrelationCoefficient => {
-            format!("~{v:.2}")
-        }
-        Some(Reading::Estimated(v)) => format!("~{v:.1}"),
-        None => "--".to_owned(),
-    };
     let kft = altitude * FEET_PER_KM / 1000.0;
     let fields = [
         format!("Height {altitude:.2} km AGL ({kft:.2} kft)"),
         format!("Range {distance:.2} km"),
-        format!("{} {value} {}", product.short_code(), product.unit()),
+        product_readout(product, sample),
     ];
     let font = FontId::monospace(11.5);
     let pad = vec2(8.0, 5.0);
@@ -665,16 +739,26 @@ mod tests {
             ..Default::default()
         });
         let km = RhiInputs::from(&mut state).freezing_km;
-        assert_eq!(freezing_level(km, 15.0), (4.25, false));
-        for bad in [None, Some(f32::NAN), Some(0.0), Some(-1.0), Some(15.1)] {
-            assert_eq!(freezing_level(bad, 15.0), (3.8, true));
+        assert_eq!(freezing_level(km, 15.0), (4.25, "RAOB"));
+        for valid in [0.2, 15.0] {
+            assert_eq!(freezing_level(Some(valid), 15.0), (valid, "RAOB"));
+        }
+        for bad in [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(0.19),
+            Some(-1.0),
+            Some(15.1),
+        ] {
+            assert_eq!(freezing_level(bad, 15.0), (3.8, "STD"));
         }
         let ctx = egui::Context::default();
         let plot = Rect::from_min_size(pos2(12.0, 20.0), vec2(640.0, 150.0));
         let out = ctx.run_ui(RawInput::default(), |ui| {
             draw_levels(&ui.painter_at(plot), plot, 15.0, km);
         });
-        assert!(has_text(&out, "0 C FRZ  4.25 km"));
+        assert!(has_text(&out, "0 C FRZ 4.2 km (RAOB)"));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::LineSegment { points, .. } if points[0] == pos2(plot.left(), 127.5)
                 && points[1].y == 127.5 && points[1].x < plot.right()
@@ -709,10 +793,12 @@ mod tests {
             probe
                 .lock()
                 .pixel(texture.id(), plot, pos)
-                .and_then(|pixel| palette_estimate(Product::Reflectivity, pixel))
+                .and_then(|pixel| {
+                    pixel_reading(Product::Reflectivity, pixel.to_srgba_unmultiplied())
+                })
         };
-        assert_eq!(sample(plot.min), None);
-        assert!((sample(plot.max).unwrap() - 50.0).abs() < 0.1);
+        assert!(matches!(sample(plot.min), Some(Reading::NoEcho)));
+        assert!(matches!(sample(plot.max), Some(Reading::Estimated(v)) if (v - 50.0).abs() < 0.1));
         assert_eq!(probe.lock().pixel(TextureId::User(7), plot, plot.max), None);
         drop(texture);
         let _ = ctx.run_ui(RawInput::default(), |_| {});
@@ -721,20 +807,26 @@ mod tests {
 
     #[test]
     fn probe_distinguishes_model_bins_and_radar_units() {
-        for (product, value, model) in [
-            (Product::Reflectivity, 52.5, true),
-            (Product::Reflectivity, 10.0, false),
-            (Product::Velocity, -18.0, false),
-            (Product::CorrelationCoefficient, 0.95, false),
-            (Product::DifferentialReflectivity, 2.5, false),
+        for (product, value, model, expected) in [
+            (Product::Reflectivity, 52.5, true, "REF ~52.5 dBZ"),
+            (Product::Reflectivity, 10.0, false, "REF ~10.0 dBZ"),
+            (Product::Velocity, -18.0, false, "VEL ~-18.0 m/s"),
+            (Product::CorrelationCoefficient, 0.95, false, "CC ~0.950"),
+            (
+                Product::DifferentialReflectivity,
+                2.5,
+                false,
+                "ZDR ~2.50 dB",
+            ),
         ] {
-            let [r, g, b, a] = sample_stops_with_palette(product, value, model);
-            let pixel = Color32::from_rgba_unmultiplied(r, g, b, a);
-            let estimate = palette_estimate(product, pixel).unwrap();
-            assert!((estimate - value).abs() < 0.1, "{product:?} {estimate}");
+            let pixel = sample_stops_with_palette(product, value, model);
+            assert_eq!(
+                product_readout(product, pixel_reading(product, pixel)),
+                expected
+            );
         }
         assert_eq!(
-            palette_estimate(Product::Reflectivity, Color32::BLACK),
+            palette_estimate(Product::Reflectivity, Color32::BLACK.to_array()),
             None
         );
     }
@@ -744,6 +836,94 @@ mod tests {
             .shapes
             .iter()
             .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(needle)))
+    }
+
+    fn texture_plot(output: &FullOutput, texture: TextureId) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("slice texture")
+    }
+
+    #[test]
+    fn live_context_draws_sounding_grid_and_hovered_rgba_cell() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let texture = TextureId::User(7);
+        let line = CrossSectionLine {
+            start_lat: 0.0,
+            start_lon: 0.0,
+            end_lat: 0.0,
+            end_lon: 1.0,
+        };
+        let rgba = [
+            [235, 22, 12, 15],
+            sample_stops_with_palette(Product::Reflectivity, 10.0, false),
+            [0; 4],
+            sample_stops_with_palette(Product::Reflectivity, 50.0, false),
+        ];
+        let draw = |pointer: Option<Pos2>, freezing_level_km| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 720.0))),
+                events: pointer.into_iter().map(Event::PointerMoved).collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                draw_rhi_dock_with_context(
+                    ui,
+                    Some(line),
+                    &mut CrossSectionParams::default(),
+                    Some(texture),
+                    210.0,
+                    true,
+                    RhiLiveContext {
+                        freezing_level_km,
+                        rgba_pixels: Some((rgba.as_flattened(), 2, 2)),
+                    },
+                );
+            })
+        };
+        let out = draw(None, Some(3.9));
+        let plot = texture_plot(&out, texture);
+        assert!(has_text(&out, "0.5°-19.5° VCP"));
+        assert!(has_text(&out, "0 C FRZ 3.9 km (RAOB)"));
+        for km in [3, 6, 9, 12, 15] {
+            assert!(has_text(&out, &format!("{km} km")));
+            let y = plot.bottom() - plot.height() * km as f32 / 20.0;
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::LineSegment { points, stroke }
+                    if points[0].x == plot.left() && points[1].x == plot.right()
+                    && points[0].y == points[1].y && (points[0].y - y).abs() <= 0.5
+                    && stroke.width * out.pixels_per_point == 1.0
+            )));
+        }
+        let hover = |x, y| draw(Some(plot.lerp_inside(vec2(x, y))), Some(0.1));
+        let clear = hover(0.25, 0.25);
+        assert!(has_text(&clear, "0 C FRZ 3.8 km (STD)"));
+        assert!(has_text(&clear, "REF NO ECHO"));
+        assert!(has_text(&hover(0.75, 0.25), "REF ~10.0 dBZ"));
+        assert!(has_text(&hover(0.25, 0.75), "REF NO ECHO"));
+        assert!(has_text(&hover(0.75, 0.75), "REF ~50.0 dBZ"));
+    }
+
+    #[test]
+    fn live_pixels_validate_dimensions_and_alpha_threshold() {
+        let plot = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 80.0));
+        let pixel = sample_stops_with_palette(Product::Reflectivity, -4.1, false);
+        assert_eq!(pixel[3], 16);
+        assert!(matches!(
+            pixel_reading(Product::Reflectivity, pixel),
+            Some(Reading::Estimated(_))
+        ));
+        assert_eq!(rgba_at(&pixel, 1, 1, plot, plot.max), Some(pixel));
+        assert_eq!(rgba_at(&pixel[..3], 1, 1, plot, plot.min), None);
+        assert_eq!(rgba_at(&pixel, 2, 1, plot, plot.min), None);
+        assert_eq!(rgba_at(&[], 0, 0, plot, plot.min), None);
+        assert_eq!(rgba_at(&pixel, u32::MAX, u32::MAX, plot, plot.max), None);
     }
 
     #[test]
@@ -802,14 +982,7 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run_ui(input.clone(), &mut draw);
-        let plot = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
-                _ => None,
-            })
-            .expect("slice texture");
+        let plot = texture_plot(&out, texture);
         assert!(input.screen_rect.unwrap().contains_rect(plot));
         input.events.push(Event::PointerMoved(plot.center()));
         let hovered = ctx.run_ui(input, draw);
@@ -818,7 +991,7 @@ mod tests {
             (plot.width().round() as u32, plot.height().round() as u32)
         );
         assert!(has_text(&hovered, "CUDA · 0.21 ms"));
-        assert!(has_text(&hovered, "0 C FRZ  ~3.80 km"));
+        assert!(has_text(&hovered, "0 C FRZ 3.8 km (STD)"));
         assert!(has_text(
             &hovered,
             "Height 7.50 km AGL (24.61 kft) · Range 55.60 km · REF 47.37 dBZ"
