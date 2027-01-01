@@ -7,7 +7,8 @@ use std::ptr;
 use std::time::Instant;
 
 use rs_core::{
-    CompactFrame, MercatorCamera, Product, RenderParams, lut_for_product, merc_norm_to_lat_lon,
+    CompactFrame, MercatorCamera, Product, RenderParams, lut_for_product_with_palette,
+    merc_norm_to_lat_lon,
 };
 
 use crate::driver::{CUdeviceptr, CUfunction, CUmodule, CudaDriver, CudaError};
@@ -44,7 +45,7 @@ pub struct DerivedGpu {
     capacity: usize,
     coordinates: Vec<f64>,
     cached_camera: Option<(MercatorCamera, u32, u32)>,
-    cached_product: Option<Product>,
+    cached_product: Option<(Product, bool)>,
 }
 
 impl DerivedGpu {
@@ -178,10 +179,14 @@ impl DerivedGpu {
         let d_out = d_lat + coord_bytes as u64;
         self.upload_camera(driver, d_lat, *camera, width, height)?;
         let (scale, offset) = params.product.quantization();
-        if self.cached_product != Some(params.product) {
+        let lut_key = (params.product, frame.is_arwen_model());
+        if self.cached_product != Some(lut_key) {
             self.cached_product = None;
-            driver.memcpy_htod(d_lut, &lut_for_product(params.product, scale, offset))?;
-            self.cached_product = Some(params.product);
+            driver.memcpy_htod(
+                d_lut,
+                &lut_for_product_with_palette(params.product, scale, offset, lut_key.1),
+            )?;
+            self.cached_product = Some(lut_key);
         }
 
         // Upload first. A later upload may evict an earlier sweep under memory
@@ -338,7 +343,8 @@ mod tests {
             };
             let (scale, offset) = product.quantization();
             let index = ((expected as f32 - offset) / scale).round() as usize;
-            let mut color = lut_for_product(product, scale, offset)[index];
+            let mut color =
+                lut_for_product_with_palette(product, scale, offset, false)[index];
             color[3] = ((u32::from(color[3]) * 128 + 127) / 255) as u8;
             for (az, pixel) in [(0., color), (90., [0; 4])] {
                 let (_, launches) = gpu.render_derived_mercator(

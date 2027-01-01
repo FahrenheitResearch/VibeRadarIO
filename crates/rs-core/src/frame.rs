@@ -232,6 +232,17 @@ pub struct CompactFrame {
 }
 
 impl CompactFrame {
+    /// Returns true when this frame originated from an ArWen / WOOF model run
+    /// rather than actual weather radar observations (NEXRAD / TDWR / international).
+    pub fn is_arwen_model(&self) -> bool {
+        let s = self.source_label.as_str();
+        s.starts_with("ArWen")
+            || s.starts_with("arwen")
+            || s.starts_with("wrfout_")
+            || s.starts_with("WOOF")
+            || s.contains("arwgrid")
+    }
+
     /// Sorted unique elevation tilts available for `product`.
     pub fn available_tilts(&self, product: Product) -> Vec<f32> {
         let src = product.source_product();

@@ -3,7 +3,7 @@
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
-use rs_core::{Product, colorbar_range, display_ramp_256};
+use rs_core::{Product, colorbar_range_with_palette, display_ramp_256_with_palette};
 
 use crate::theme::{ACCENT_CYAN, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY};
 
@@ -13,6 +13,15 @@ struct TickSpec {
 }
 
 const REF_TICKS: &[TickSpec] = &[
+    TickSpec { value: -20.0, label: "-20" },
+    TickSpec { value: 0.0, label: "0" },
+    TickSpec { value: 20.0, label: "20" },
+    TickSpec { value: 40.0, label: "40" },
+    TickSpec { value: 60.0, label: "60" },
+    TickSpec { value: 80.0, label: "80" },
+];
+
+const ARWEN_REF_TICKS: &[TickSpec] = &[
     TickSpec { value: 5.0, label: "5" },
     TickSpec { value: 15.0, label: "15" },
     TickSpec { value: 25.0, label: "25" },
@@ -96,9 +105,15 @@ const MESH_TICKS: &[TickSpec] = &[
     TickSpec { value: 4.5, label: "4.5" },
 ];
 
-fn ticks_for(product: Product) -> &'static [TickSpec] {
+fn ticks_for(product: Product, arwen_palette: bool) -> &'static [TickSpec] {
     match product {
-        Product::Reflectivity | Product::CompositeReflectivity => REF_TICKS,
+        Product::Reflectivity | Product::CompositeReflectivity => {
+            if arwen_palette {
+                ARWEN_REF_TICKS
+            } else {
+                REF_TICKS
+            }
+        }
         Product::Velocity | Product::StormRelativeVelocity => VEL_TICKS,
         Product::CorrelationCoefficient => CC_TICKS,
         Product::DifferentialReflectivity => ZDR_TICKS,
@@ -129,7 +144,13 @@ fn format_product_value(product: Product, value: f32) -> String {
 
 /// Draw a horizontal RadarScope-style 256-step colorbar strip with product badge,
 /// smooth ramp segments, tick marks/labels, and interactive value hover readout.
-pub fn draw_colorbar_strip(ui: &mut egui::Ui, product: Product, width: f32, height: f32) {
+pub fn draw_colorbar_strip(
+    ui: &mut egui::Ui,
+    product: Product,
+    arwen_palette: bool,
+    width: f32,
+    height: f32,
+) {
     let w = width.max(140.0);
     let h = height.max(28.0);
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -194,7 +215,7 @@ pub fn draw_colorbar_strip(ui: &mut egui::Ui, product: Product, width: f32, heig
     );
 
     // Draw smooth 256-step ramp segments
-    let ramp = display_ramp_256(product);
+    let ramp = display_ramp_256_with_palette(product, arwen_palette);
     let step_w = bar_rect.width() / 256.0;
     for (i, c) in ramp.iter().enumerate() {
         let x0 = bar_rect.left() + (i as f32) * step_w;
@@ -213,12 +234,12 @@ pub fn draw_colorbar_strip(ui: &mut egui::Ui, product: Product, width: f32, heig
     );
 
     // Tick marks & labels
-    let (lo, hi) = colorbar_range(product);
+    let (lo, hi) = colorbar_range_with_palette(product, arwen_palette);
     let span = (hi - lo).max(1e-6);
     if show_ticks {
         let tick_font = FontId::monospace(9.5);
         let tick_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 150));
-        let ticks = ticks_for(product);
+        let ticks = ticks_for(product, arwen_palette);
         for tick in ticks {
             let t = ((tick.value - lo) / span).clamp(0.0, 1.0);
             let x = bar_rect.left() + t * bar_rect.width();
@@ -335,7 +356,7 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     );
 
     // Paint 256 vertical ramp steps (index 255 at top, index 0 at bottom)
-    let ramp = display_ramp_256(product);
+    let ramp = display_ramp_256_with_palette(product, false);
     let step_h = bar_rect.height() / 256.0;
     for (i, c) in ramp.iter().enumerate() {
         let inv = 255 - i;
@@ -353,12 +374,12 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     );
 
     // Right-side ticks and labels
-    let (lo, hi) = colorbar_range(product);
+    let (lo, hi) = colorbar_range_with_palette(product, false);
     let span = (hi - lo).max(1e-6);
     let tick_font = FontId::monospace(9.5);
     let tick_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 150));
 
-    for tick in ticks_for(product) {
+    for tick in ticks_for(product, false) {
         let t = ((tick.value - lo) / span).clamp(0.0, 1.0);
         let y = bar_rect.bottom() - t * bar_rect.height();
         painter.line_segment(

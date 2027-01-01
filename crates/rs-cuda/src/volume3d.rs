@@ -6,7 +6,7 @@ use std::{ffi::c_void, mem::size_of, time::Instant};
 use rs_core::{
     Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams, Product,
     StormMotion, VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
-    haversine_bearing_km, lut_for_product,
+    haversine_bearing_km, lut_for_product_with_palette,
 };
 
 use crate::driver::{CUdeviceptr, CUfunction, CUmodule, CudaDriver, CudaError};
@@ -119,7 +119,7 @@ pub struct Volume3dGpu {
     lut: CUdeviceptr,
     output: CUdeviceptr,
     capacity: usize,
-    lut_product: Option<Product>,
+    lut_product: Option<(Product, bool)>,
     cached: Option<(u64, Product, u32)>,
 }
 
@@ -182,6 +182,7 @@ impl Volume3dGpu {
         w: u32,
         h: u32,
         product: Product,
+        arwen_palette: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), CudaError> {
         if self.module.is_null() || w.checked_mul(h).is_none() || image_grid(w, h).1 > 65535 {
@@ -202,11 +203,15 @@ impl Volume3dGpu {
         }
         out.resize(bytes, 0);
         let product = tilt_product(product);
-        if self.lut_product != Some(product) {
+        let lut_key = (product, arwen_palette);
+        if self.lut_product != Some(lut_key) {
             let (scale, offset) = product.quantization();
             self.lut_product = None;
-            driver.memcpy_htod(self.lut, &lut_for_product(product, scale, offset))?;
-            self.lut_product = Some(product);
+            driver.memcpy_htod(
+                self.lut,
+                &lut_for_product_with_palette(product, scale, offset, arwen_palette),
+            )?;
+            self.lut_product = Some(lut_key);
         }
         Ok(())
     }
@@ -414,7 +419,14 @@ impl Volume3dGpu {
     ) -> Result<(f64, u64), CudaError> {
         let start = Instant::now();
         let (w, h) = (params.width, params.height);
-        self.prepare(driver, w, h, params.product, out_rgba)?;
+        self.prepare(
+            driver,
+            w,
+            h,
+            params.product,
+            frame.is_arwen_model(),
+            out_rgba,
+        )?;
         if out_rgba.is_empty() {
             return Ok((0.0, 0));
         }
@@ -466,7 +478,14 @@ impl Volume3dGpu {
     ) -> Result<(f64, u64), CudaError> {
         let start = Instant::now();
         let (w, h) = (params.width, params.height);
-        self.prepare(driver, w, h, params.product, out_rgba)?;
+        self.prepare(
+            driver,
+            w,
+            h,
+            params.product,
+            frame.is_arwen_model(),
+            out_rgba,
+        )?;
         if out_rgba.is_empty() {
             return Ok((0.0, 0));
         }
@@ -608,7 +627,7 @@ mod tests {
         let mid = 4 * rhi.width as usize;
         assert_eq!(
             &out[mid..mid + 4],
-            &lut_for_product(product, scale, offset)[170]
+            &lut_for_product_with_palette(product, scale, offset, false)[170]
         );
         // The top row is just above the highest beam, in its soft fade.
         assert!((1..255).contains(&out[3]));

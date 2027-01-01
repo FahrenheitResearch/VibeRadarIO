@@ -8,7 +8,10 @@ pub mod meso;
 pub mod product;
 pub mod vol3d;
 
-pub use colortable::{colorbar_range, display_ramp_256, lut_for_product, range_folded_color};
+pub use colortable::{
+    colorbar_range, colorbar_range_with_palette, display_ramp_256, display_ramp_256_with_palette,
+    lut_for_product, lut_for_product_with_palette, range_folded_color, sample_stops_with_palette,
+};
 pub use frame::{
     BackendTelemetry, CompactFrame, CompactSweep, CursorProbe, DetectionKind, DetectionMarker,
     FrameRing, GateSample, RenderMode, RenderParams, StormMotion,

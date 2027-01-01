@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
+#[cfg(test)]
 use rs_core::colortable::sample_stops;
+use rs_core::colortable::sample_stops_with_palette;
 use rs_core::{
     CompactFrame, CompactSweep, MercatorCamera, Product, RenderParams, RotationTrackPoint,
     destination_lat_lon, merc_norm_to_lat_lon,
@@ -135,7 +137,11 @@ pub fn render_derived_mercator_cpu(
                         }),
                     );
                     if value.is_finite() {
-                        let mut color = sample_stops(params.product, value);
+                        let mut color = sample_stops_with_palette(
+                            params.product,
+                            value,
+                            frame.is_arwen_model(),
+                        );
                         color[3] = (color[3] as f32 * opacity).round() as u8;
                         px.copy_from_slice(&color);
                     }

@@ -3,10 +3,10 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rs_core::colortable::sample_stops;
+use rs_core::colortable::{lut_for_product_with_palette, sample_stops_with_palette};
 use rs_core::{
-    CompactFrame, CompactSweep, MercatorCamera, Product, RenderParams, lut_for_product,
-    merc_norm_to_lat_lon, range_folded_color,
+    CompactFrame, CompactSweep, MercatorCamera, Product, RenderParams, merc_norm_to_lat_lon,
+    range_folded_color,
 };
 
 use crate::dealias::dealias_sweep_cpu;
@@ -81,14 +81,14 @@ struct FineLut {
 }
 
 impl FineLut {
-    fn new(product: Product, opacity: f32) -> Self {
+    fn new(product: Product, opacity: f32, arwen_palette: bool) -> Self {
         let (lo, hi) = product.value_range();
         let span = (hi - lo).max(1e-6);
         let mut table = [[0u8; 4]; FINE_LUT_LEN];
         let denom = (FINE_LUT_LEN - 1) as f32;
         for (i, slot) in table.iter_mut().enumerate() {
             let v = lo + span * (i as f32 / denom);
-            let mut c = sample_stops(product, v);
+            let mut c = sample_stops_with_palette(product, v, arwen_palette);
             c[3] = scale_alpha(c[3], opacity);
             *slot = c;
         }
@@ -297,12 +297,14 @@ pub fn render_sweep_cpu(
     let is_srv = product == Product::StormRelativeVelocity;
     let is_azs = product == Product::AzimuthalShear;
 
-    let mut direct_lut = lut_for_product(product, sweep.scale, sweep.offset);
+    let arwen_palette = frame.is_arwen_model();
+    let mut direct_lut =
+        lut_for_product_with_palette(product, sweep.scale, sweep.offset, arwen_palette);
     for entry in &mut direct_lut {
         entry[3] = scale_alpha(entry[3], opacity);
     }
     let fine_lut = if is_srv || is_azs {
-        Some(FineLut::new(product, opacity))
+        Some(FineLut::new(product, opacity, arwen_palette))
     } else {
         None
     };

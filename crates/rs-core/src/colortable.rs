@@ -17,9 +17,33 @@ const fn stop(value: f32, r: u8, g: u8, b: u8, a: u8) -> ColorStop {
     }
 }
 
+/// Authentic RadarScope / NWS Super-Res Reflectivity ramp (-20 to +80 dBZ)
+/// used for actual radar observations (NEXRAD / TDWR / live & archive scans).
+const REF_STOPS: &[ColorStop] = &[
+    stop(-20.0, 20, 20, 30, 0),
+    stop(-5.0, 50, 70, 95, 0),
+    stop(0.0, 72, 106, 130, 90),
+    stop(5.0, 64, 156, 210, 175),
+    stop(10.0, 40, 195, 230, 215),
+    stop(15.0, 18, 220, 180, 230),
+    stop(20.0, 22, 220, 42, 240),
+    stop(25.0, 14, 175, 20, 245),
+    stop(30.0, 8, 128, 12, 250),
+    stop(35.0, 245, 245, 20, 255),
+    stop(40.0, 240, 190, 10, 255),
+    stop(45.0, 245, 118, 0, 255),
+    stop(50.0, 235, 22, 12, 255),
+    stop(55.0, 185, 0, 0, 255),
+    stop(60.0, 145, 0, 25, 255),
+    stop(65.0, 255, 0, 245, 255),
+    stop(70.0, 180, 80, 255, 255),
+    stop(75.0, 250, 250, 255, 255),
+    stop(80.0, 175, 235, 255, 255),
+];
+
 /// Official ArWen / WOOF ("PW Style" Solarpower07 / rustwx-render) 27-color
-/// reflectivity ladder across 5.0..=72.5 dBZ in discrete 2.5 dBZ bins.
-/// Clear air (< 5.0 dBZ) renders transparent.
+/// reflectivity ladder across 5.0..=72.5 dBZ in discrete 2.5 dBZ bins,
+/// used for ArWen / WOOF model reflectivity outputs. Clear air (< 5.0 dBZ) transparent.
 const ARWEN_REF_COLORS: [[u8; 4]; 27] = [
     [255, 255, 255, 255], //  5.0 dBZ #ffffff
     [242, 246, 252, 255], //  7.5 dBZ #f2f6fc
@@ -185,7 +209,7 @@ const MESH_STOPS: &[ColorStop] = &[
 
 fn stops_for(product: Product) -> &'static [ColorStop] {
     match product {
-        Product::Reflectivity | Product::CompositeReflectivity => &[],
+        Product::Reflectivity | Product::CompositeReflectivity => REF_STOPS,
         Product::Velocity | Product::StormRelativeVelocity => VEL_STOPS,
         Product::CorrelationCoefficient => CC_STOPS,
         Product::DifferentialReflectivity => ZDR_STOPS,
@@ -199,23 +223,36 @@ fn stops_for(product: Product) -> &'static [ColorStop] {
 }
 
 /// Visible colorbar range `(min, max)` for HUD legends.
-/// Reflectivity uses the official ArWen / WOOF 5..=75 dBZ ladder; all other
-/// products use their full `Product::value_range()`.
-pub const fn colorbar_range(product: Product) -> (f32, f32) {
-    match product {
-        Product::Reflectivity | Product::CompositeReflectivity => (5.0, 75.0),
-        _ => product.value_range(),
+/// Actual radar uses `product.value_range()` (`-20..80 dBZ` for reflectivity);
+/// ArWen / WOOF model reflectivity uses the `5..=75 dBZ` ladder.
+pub const fn colorbar_range_with_palette(product: Product, arwen_palette: bool) -> (f32, f32) {
+    if arwen_palette
+        && matches!(
+            product,
+            Product::Reflectivity | Product::CompositeReflectivity
+        )
+    {
+        (5.0, 75.0)
+    } else {
+        product.value_range()
     }
 }
 
-/// Evaluate the RGBA color table at physical `value`.
-/// Reflectivity and Composite Reflectivity use the official ArWen / WOOF
-/// 27-color discrete 2.5 dBZ ladder (`5.0..=72.5 dBZ`, `< 5.0 dBZ` transparent).
-pub fn sample_stops(product: Product, value: f32) -> [u8; 4] {
-    if matches!(
-        product,
-        Product::Reflectivity | Product::CompositeReflectivity
-    ) {
+/// Visible colorbar range `(min, max)` for standard radar HUD legends.
+pub const fn colorbar_range(product: Product) -> (f32, f32) {
+    colorbar_range_with_palette(product, false)
+}
+
+/// Evaluate the RGBA color table at physical `value`, selecting normal RadarScope/NWS
+/// reflectivity for real radar (`arwen_palette = false`) or the official ArWen / WOOF
+/// 27-color discrete 2.5 dBZ ladder for ArWen model output (`arwen_palette = true`).
+pub fn sample_stops_with_palette(product: Product, value: f32, arwen_palette: bool) -> [u8; 4] {
+    if arwen_palette
+        && matches!(
+            product,
+            Product::Reflectivity | Product::CompositeReflectivity
+        )
+    {
         return sample_arwen_reflectivity(value);
     }
     let stops = stops_for(product);
@@ -246,31 +283,51 @@ pub fn sample_stops(product: Product, value: f32) -> [u8; 4] {
     stops[last].rgba
 }
 
+/// Evaluate the standard radar piecewise-linear RGBA color table at physical `value`.
+pub fn sample_stops(product: Product, value: f32) -> [u8; 4] {
+    sample_stops_with_palette(product, value, false)
+}
+
 /// Pre-bake a 256-entry RGBA lookup table indexed directly by raw quantized `u8` gate code.
 /// Code `0` is always transparent nodata; code `1` is `range_folded_color()`.
-pub fn lut_for_product(product: Product, scale: f32, offset: f32) -> [[u8; 4]; 256] {
+pub fn lut_for_product_with_palette(
+    product: Product,
+    scale: f32,
+    offset: f32,
+    arwen_palette: bool,
+) -> [[u8; 4]; 256] {
     let mut lut = [[0u8; 4]; 256];
     lut[0] = [0, 0, 0, 0];
     lut[1] = range_folded_color();
     for code in 2..=255u8 {
         let phys = (code as f32) * scale + offset;
-        lut[code as usize] = sample_stops(product, phys);
+        lut[code as usize] = sample_stops_with_palette(product, phys, arwen_palette);
     }
     lut
 }
 
-/// Smooth 256-step colorbar ramp spanning `colorbar_range(product)` for HUD legends.
-pub fn display_ramp_256(product: Product) -> [[u8; 4]; 256] {
-    let (lo, hi) = colorbar_range(product);
+/// Pre-bake a 256-entry standard radar RGBA lookup table indexed by raw quantized `u8` gate code.
+pub fn lut_for_product(product: Product, scale: f32, offset: f32) -> [[u8; 4]; 256] {
+    lut_for_product_with_palette(product, scale, offset, false)
+}
+
+/// Smooth 256-step colorbar ramp spanning `colorbar_range_with_palette(product, arwen_palette)`.
+pub fn display_ramp_256_with_palette(product: Product, arwen_palette: bool) -> [[u8; 4]; 256] {
+    let (lo, hi) = colorbar_range_with_palette(product, arwen_palette);
     let mut ramp = [[0u8; 4]; 256];
     for (i, slot) in ramp.iter_mut().enumerate() {
         let t = i as f32 / 255.0;
         let v = lo + (hi - lo) * t;
-        let mut c = sample_stops(product, v);
+        let mut c = sample_stops_with_palette(product, v, arwen_palette);
         c[3] = 255;
         *slot = c;
     }
     ramp
+}
+
+/// Smooth 256-step standard radar colorbar ramp spanning `product.value_range()`.
+pub fn display_ramp_256(product: Product) -> [[u8; 4]; 256] {
+    display_ramp_256_with_palette(product, false)
 }
 
 #[cfg(test)]
@@ -278,14 +335,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arwen_reflectivity_ladder_matches_rustwx_stops() {
-        assert_eq!(sample_stops(Product::Reflectivity, 4.9), [0, 0, 0, 0]);
-        assert_eq!(sample_stops(Product::Reflectivity, 5.0), [255, 255, 255, 255]);
-        assert_eq!(sample_stops(Product::Reflectivity, 35.0), [253, 242, 115, 255]);
-        assert_eq!(sample_stops(Product::Reflectivity, 50.0), [205, 0, 2, 255]);
-        assert_eq!(sample_stops(Product::CompositeReflectivity, 57.5), [158, 55, 171, 255]);
-        assert_eq!(sample_stops(Product::Reflectivity, 72.5), [232, 232, 232, 255]);
-        let ramp = display_ramp_256(Product::Reflectivity);
+    fn normal_radar_uses_standard_refl_and_arwen_uses_rustwx_ladder() {
+        // Real radar uses classic RadarScope / NWS reflectivity (-20..80 dBZ)
+        assert_eq!(sample_stops(Product::Reflectivity, 20.0), [22, 220, 42, 240]);
+        assert_eq!(sample_stops(Product::Reflectivity, 50.0), [235, 22, 12, 255]);
+        assert_eq!(colorbar_range(Product::Reflectivity), (-20.0, 80.0));
+
+        // ArWen / WOOF model reflectivity uses the 27-color discrete 2.5 dBZ ladder (5..75 dBZ)
+        assert_eq!(
+            sample_stops_with_palette(Product::Reflectivity, 4.9, true),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            sample_stops_with_palette(Product::Reflectivity, 5.0, true),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            sample_stops_with_palette(Product::Reflectivity, 35.0, true),
+            [253, 242, 115, 255]
+        );
+        assert_eq!(
+            sample_stops_with_palette(Product::Reflectivity, 50.0, true),
+            [205, 0, 2, 255]
+        );
+        assert_eq!(
+            sample_stops_with_palette(Product::CompositeReflectivity, 57.5, true),
+            [158, 55, 171, 255]
+        );
+        assert_eq!(
+            sample_stops_with_palette(Product::Reflectivity, 72.5, true),
+            [232, 232, 232, 255]
+        );
+        assert_eq!(
+            colorbar_range_with_palette(Product::Reflectivity, true),
+            (5.0, 75.0)
+        );
+        let ramp = display_ramp_256_with_palette(Product::Reflectivity, true);
         assert_eq!(ramp[0], [255, 255, 255, 255]);
         assert_eq!(ramp[255], [232, 232, 232, 255]);
     }

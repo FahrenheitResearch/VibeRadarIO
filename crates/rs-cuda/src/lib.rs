@@ -14,9 +14,11 @@ use parking_lot::Mutex;
 use rs_core::{
     BackendTelemetry, Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams,
     DetectionKind, DetectionMarker, MercatorCamera, MesoField, MesoGrid2D, Product, RenderParams,
-    Volume3DParams, destination_lat_lon, frame::nms_markers, lut_for_product,
+    Volume3DParams, destination_lat_lon, frame::nms_markers, lut_for_product_with_palette,
     merc_norm_to_lat_lon,
 };
+#[cfg(test)]
+use rs_core::lut_for_product;
 
 pub use driver::CudaError;
 pub use vram_ring::{ResidentSweepView, SweepKey, VramRing};
@@ -107,7 +109,7 @@ struct CudaEngineInner {
     host_col_lon: Vec<f32>,
 
     d_lut: CUdeviceptr,
-    cached_lut_key: Option<(Product, u32, u32)>,
+    cached_lut_key: Option<(Product, u32, u32, bool)>,
 
     d_dealias_src: CUdeviceptr,
     dealias_src_cap: usize,
@@ -252,12 +254,18 @@ impl CudaEngineInner {
         Ok(())
     }
 
-    fn ensure_lut(&mut self, product: Product, scale: f32, offset: f32) -> Result<(), CudaError> {
-        let key = (product, scale.to_bits(), offset.to_bits());
+    fn ensure_lut(
+        &mut self,
+        product: Product,
+        scale: f32,
+        offset: f32,
+        arwen_palette: bool,
+    ) -> Result<(), CudaError> {
+        let key = (product, scale.to_bits(), offset.to_bits(), arwen_palette);
         if self.cached_lut_key == Some(key) {
             return Ok(());
         }
-        let lut_rgba = lut_for_product(product, scale, offset);
+        let lut_rgba = lut_for_product_with_palette(product, scale, offset, arwen_palette);
         let mut lut_u32 = [0u32; 256];
         for (dst, &rgba) in lut_u32.iter_mut().zip(lut_rgba.iter()) {
             *dst = u32::from_le_bytes(rgba);
@@ -690,7 +698,9 @@ impl CudaEngine {
             _ => (0u32, sweep.scale, sweep.offset),
         };
 
-        if let Err(e) = inner.ensure_lut(params.product, lut_scale, lut_offset) {
+        if let Err(e) =
+            inner.ensure_lut(params.product, lut_scale, lut_offset, frame.is_arwen_model())
+        {
             inner.last_error = Some(e.to_string());
             return Err(e);
         }

@@ -698,7 +698,16 @@ pub fn draw_multi_pane_viewport(
                     .id_salt(("pane_colorbar", pane_idx)),
                 |ui| {
                     ui.set_clip_rect(pane_rect);
-                    draw_colorbar_strip(ui, state.pane_products[pane_idx.min(3)], cb_w, cb_h);
+                    let arwen_palette = input
+                        .current_frame
+                        .is_some_and(|frame| frame.is_arwen_model());
+                    draw_colorbar_strip(
+                        ui,
+                        state.pane_products[pane_idx.min(3)],
+                        arwen_palette,
+                        cb_w,
+                        cb_h,
+                    );
                 },
             );
         }

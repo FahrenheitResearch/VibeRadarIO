@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rs_core::colortable::sample_stops;
+use rs_core::colortable::sample_stops_with_palette;
 use rs_core::{
     Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams, Product,
     VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams, destination_lat_lon,
@@ -257,7 +257,7 @@ pub fn render_cross_section_cpu(
                 for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
                     let value = profiles.value(x, height);
                     let rgba = if value.is_finite() {
-                        sample_stops(product, value)
+                        sample_stops_with_palette(product, value, frame.is_arwen_model())
                     } else {
                         [0; 4]
                     };
@@ -379,6 +379,7 @@ struct Scene<'a> {
     upper: Vec3,
     spacing: Vec3,
     product: Product,
+    arwen_palette: bool,
     threshold: f32,
     density: f32,
     step: f32,
@@ -454,7 +455,7 @@ impl Scene<'_> {
                 if !value.is_finite() || strength < self.threshold {
                     continue;
                 }
-                let color = sample_stops(self.product, value);
+                let color = sample_stops_with_palette(self.product, value, self.arwen_palette);
                 let f = ((strength - self.threshold) / (max - self.threshold).max(1e-6))
                     .clamp(0.0, 1.0);
                 let extinction = self.density * (0.025 + 0.7 * f * f) * (color[3] as f32 / 255.0);
@@ -524,6 +525,7 @@ pub fn render_volume_3d_cpu(
             }),
             spacing,
             product: params.product.source_product(),
+            arwen_palette: frame.is_arwen_model(),
             threshold: params.min_threshold,
             density: params.density.max(0.0),
             step: params.ray_step_km.clamp(0.4, 2.0),

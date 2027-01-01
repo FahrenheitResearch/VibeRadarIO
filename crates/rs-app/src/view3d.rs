@@ -60,7 +60,10 @@ pub fn draw_volume_3d_panel(
         if card.left() < lower.left() + 250.0 {
             lower.max.y = card.top() - 6.0;
         }
-        legend(&mut panel, lower, camera, params.product);
+        let arwen_palette = frame_label.contains("ArWen")
+            || frame_label.contains("wrfout_")
+            || frame_label.contains("WOOF");
+        legend(&mut panel, lower, camera, params.product, arwen_palette);
     }
 
     View3dOutput {
@@ -345,12 +348,18 @@ fn control_rows(ui: &mut Ui, params: &mut Volume3DParams) {
     ui.checkbox(&mut params.show_ground_grid, "Ground Range Grid");
 }
 
-fn legend(ui: &mut Ui, bounds: Rect, camera: &Camera3D, product: Product) {
+fn legend(
+    ui: &mut Ui,
+    bounds: Rect,
+    camera: &Camera3D,
+    product: Product,
+    arwen_palette: bool,
+) {
     if bounds.height() < 54.0 {
         return;
     }
     let mut legend = overlay(ui, "legend", bounds, Layout::bottom_up(Align::Min));
-    crate::colorbar::draw_colorbar_strip(&mut legend, product, 240.0, 14.0);
+    crate::colorbar::draw_colorbar_strip(&mut legend, product, arwen_palette, 240.0, 14.0);
     legend.horizontal(|ui| {
         let (dial, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
         let center = dial.center();
