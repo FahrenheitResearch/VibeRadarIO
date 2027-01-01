@@ -3,5 +3,6 @@
 **/*.rs.bk
 *.pdb
 *.log
+*.mp4
 .DS_Store
 Thumbs.db

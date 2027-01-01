@@ -3090,6 +3090,7 @@ dependencies = [
  "egui",
  "parking_lot",
  "rayon",
+ "rs-arwen",
  "rs-core",
  "rs-cpu",
  "rs-cuda",
@@ -3097,6 +3098,19 @@ dependencies = [
  "rs-map",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rs-arwen"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "rayon",
+ "rs-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.30",
 ]
 
 [[package]]

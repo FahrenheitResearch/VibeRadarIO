@@ -70,15 +70,42 @@ const AZS_TICKS: &[TickSpec] = &[
     TickSpec { value: 15.0, label: "15" },
 ];
 
+const ET_TICKS: &[TickSpec] = &[
+    TickSpec { value: 5.0, label: "5" },
+    TickSpec { value: 20.0, label: "20" },
+    TickSpec { value: 35.0, label: "35" },
+    TickSpec { value: 50.0, label: "50" },
+    TickSpec { value: 65.0, label: "65" },
+];
+
+const VIL_TICKS: &[TickSpec] = &[
+    TickSpec { value: 0.0, label: "0" },
+    TickSpec { value: 20.0, label: "20" },
+    TickSpec { value: 40.0, label: "40" },
+    TickSpec { value: 60.0, label: "60" },
+    TickSpec { value: 80.0, label: "80" },
+];
+
+const MESH_TICKS: &[TickSpec] = &[
+    TickSpec { value: 0.5, label: "0.5" },
+    TickSpec { value: 1.5, label: "1.5" },
+    TickSpec { value: 2.5, label: "2.5" },
+    TickSpec { value: 3.5, label: "3.5" },
+    TickSpec { value: 4.5, label: "4.5" },
+];
+
 fn ticks_for(product: Product) -> &'static [TickSpec] {
     match product {
-        Product::Reflectivity => REF_TICKS,
+        Product::Reflectivity | Product::CompositeReflectivity => REF_TICKS,
         Product::Velocity | Product::StormRelativeVelocity => VEL_TICKS,
         Product::CorrelationCoefficient => CC_TICKS,
         Product::DifferentialReflectivity => ZDR_TICKS,
         Product::DifferentialPhase => PHI_TICKS,
         Product::SpectrumWidth => SW_TICKS,
         Product::AzimuthalShear => AZS_TICKS,
+        Product::EchoTops => ET_TICKS,
+        Product::Vil => VIL_TICKS,
+        Product::Mesh => MESH_TICKS,
     }
 }
 
@@ -86,7 +113,9 @@ fn format_product_value(product: Product, value: f32) -> String {
     let unit = product.unit();
     let num = match product {
         Product::CorrelationCoefficient => format!("{value:.2}"),
-        Product::DifferentialReflectivity | Product::AzimuthalShear => format!("{value:.1}"),
+        Product::DifferentialReflectivity | Product::AzimuthalShear | Product::Mesh => {
+            format!("{value:.1}")
+        }
         _ => format!("{value:.0}"),
     };
     if unit.is_empty() {

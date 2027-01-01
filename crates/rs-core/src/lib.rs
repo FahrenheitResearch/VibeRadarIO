@@ -5,6 +5,7 @@ pub mod colortable;
 pub mod frame;
 pub mod geo;
 pub mod product;
+pub mod vol3d;
 
 pub use colortable::{display_ramp_256, lut_for_product, range_folded_color};
 pub use frame::{
@@ -16,3 +17,9 @@ pub use geo::{
     lat_lon_to_merc_norm, merc_norm_to_lat_lon,
 };
 pub use product::Product;
+pub use vol3d::{
+    ArwenPhysicsSuite, ArwenRunConfig, ArwenSimBackend, ArwenStatus, ArwenTileConfig,
+    ArwenTileMode, ArwenTileStore, ArwenTileWriteMode, Camera3D, CrossSectionLine,
+    CrossSectionParams, MpingCategory, MpingReport, RotationTrackPoint, VOL3D_HEIGHT_KM,
+    VOL3D_RANGE_KM, VOL3D_XY, VOL3D_Z, Volume3DParams,
+};

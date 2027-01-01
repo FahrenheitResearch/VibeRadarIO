@@ -1304,6 +1304,10 @@ fn product_brief_label(product: Product) -> &'static str {
         Product::DifferentialPhase => "Diff Phs",
         Product::SpectrumWidth => "Spec Wid",
         Product::AzimuthalShear => "Az Shear",
+        Product::CompositeReflectivity => "Comp Refl",
+        Product::EchoTops => "Echo Tops",
+        Product::Vil => "VIL",
+        Product::Mesh => "MESH Hail",
     }
 }
 

@@ -1593,13 +1593,15 @@ fn format_gate_sample(product: Product, sample: GateSample) -> (Color32, String,
                 b.saturating_add(38).max(115),
             );
             let text = match product {
-                Product::Reflectivity => format!("{v:.1}"),
+                Product::Reflectivity | Product::CompositeReflectivity => format!("{v:.1}"),
                 Product::Velocity | Product::StormRelativeVelocity => format!("{v:+.1}"),
                 Product::CorrelationCoefficient => format!("{v:.2}"),
                 Product::DifferentialReflectivity => format!("{v:+.1}"),
                 Product::SpectrumWidth => format!("{v:.1}"),
                 Product::DifferentialPhase => format!("{v:.0}°"),
                 Product::AzimuthalShear => format!("{v:+.1}"),
+                Product::EchoTops | Product::Vil => format!("{v:.0}"),
+                Product::Mesh => format!("{v:.2}\""),
             };
             (swatch, text, text_col)
         }

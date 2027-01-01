@@ -5,6 +5,7 @@ members = [
     "crates/rs-cpu",
     "crates/rs-ingest",
     "crates/rs-map",
+    "crates/rs-arwen",
     "crates/rs-app",
 ]
 resolver = "3"
@@ -21,6 +22,7 @@ rs-cuda = { path = "crates/rs-cuda" }
 rs-cpu = { path = "crates/rs-cpu" }
 rs-ingest = { path = "crates/rs-ingest" }
 rs-map = { path = "crates/rs-map" }
+rs-arwen = { path = "crates/rs-arwen" }
 
 recast-radar-core = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }
 recast-radar-data = { git = "https://github.com/recastsystems/recast-radar-tools.git", rev = "c206a2495c36341caa2a62ff7be3025320dbb028" }

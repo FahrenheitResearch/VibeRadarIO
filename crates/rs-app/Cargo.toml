@@ -14,6 +14,7 @@ rs-cuda.workspace = true
 rs-cpu.workspace = true
 rs-ingest.workspace = true
 rs-map.workspace = true
+rs-arwen.workspace = true
 chrono.workspace = true
 eframe.workspace = true
 egui.workspace = true

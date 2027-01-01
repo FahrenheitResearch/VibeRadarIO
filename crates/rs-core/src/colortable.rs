@@ -126,15 +126,57 @@ const AZS_STOPS: &[ColorStop] = &[
     stop(15.0, 255, 190, 255, 255),
 ];
 
+/// Echo Tops (0 to 65 kft) — classic RadarScope storm-top color curve.
+const ET_STOPS: &[ColorStop] = &[
+    stop(0.0, 20, 25, 40, 0),
+    stop(5.0, 35, 65, 115, 140),
+    stop(15.0, 40, 145, 220, 210),
+    stop(25.0, 25, 205, 130, 235),
+    stop(35.0, 235, 235, 35, 250),
+    stop(45.0, 248, 125, 15, 255),
+    stop(52.0, 235, 25, 25, 255),
+    stop(58.0, 245, 45, 235, 255),
+    stop(65.0, 255, 250, 255, 255),
+];
+
+/// Vertically Integrated Liquid (VIL, 0 to 80 kg/m²).
+const VIL_STOPS: &[ColorStop] = &[
+    stop(0.0, 20, 25, 35, 0),
+    stop(2.0, 45, 110, 175, 150),
+    stop(10.0, 35, 195, 225, 220),
+    stop(20.0, 30, 210, 65, 240),
+    stop(35.0, 245, 240, 25, 255),
+    stop(50.0, 250, 120, 10, 255),
+    stop(65.0, 235, 20, 25, 255),
+    stop(75.0, 245, 30, 235, 255),
+    stop(80.0, 255, 250, 255, 255),
+];
+
+/// Maximum Expected Size of Hail (MESH, 0 to 4.5 inches).
+const MESH_STOPS: &[ColorStop] = &[
+    stop(0.0, 20, 25, 35, 0),
+    stop(0.4, 30, 60, 95, 0),
+    stop(0.6, 55, 195, 240, 190),
+    stop(1.0, 50, 220, 95, 235),
+    stop(1.5, 245, 240, 35, 250),
+    stop(2.0, 250, 130, 15, 255),
+    stop(2.75, 235, 25, 25, 255),
+    stop(3.5, 245, 35, 240, 255),
+    stop(4.5, 255, 250, 255, 255),
+];
+
 fn stops_for(product: Product) -> &'static [ColorStop] {
     match product {
-        Product::Reflectivity => REF_STOPS,
+        Product::Reflectivity | Product::CompositeReflectivity => REF_STOPS,
         Product::Velocity | Product::StormRelativeVelocity => VEL_STOPS,
         Product::CorrelationCoefficient => CC_STOPS,
         Product::DifferentialReflectivity => ZDR_STOPS,
         Product::DifferentialPhase => PHI_STOPS,
         Product::SpectrumWidth => SW_STOPS,
         Product::AzimuthalShear => AZS_STOPS,
+        Product::EchoTops => ET_STOPS,
+        Product::Vil => VIL_STOPS,
+        Product::Mesh => MESH_STOPS,
     }
 }
 
