@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod export;
 pub mod forward_op;
 pub mod live_sim;
+pub mod meso_compute;
 pub mod tile_plan;
 pub mod wofs_rda;
 pub mod wrfout_reader;
