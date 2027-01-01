@@ -305,6 +305,8 @@ def prepare_single(geog, fetch):
 def native_run(geog):
     import gpuwm
     wheel315 = getattr(gpuwm, "__version__", "") == "3.1.5"
+    config_tables = tomllib.loads(FORECAST.read_text(encoding="utf-8"))
+    declared_case_data = "case_data" in config_tables
     fetch = ["--data-dir", DOWNLOADS]
     if SOURCE in ("hrrr", "hrrr-prs", "gfs"):
         # The 3.1.5 HRRR and GFS adapters call the AWS host "s3".
@@ -315,10 +317,16 @@ def native_run(geog):
     shared = [*fetch, "--prepared-store", STORE, *stream]
     parent = FORECAST.name
     if wheel315:
-        bundle = prepare_single(geog, [*fetch, *geo, *stream, "--products", "none"])
         parent = ROOT / "run"
-        run("run", [*CLI, "go", FORECAST.name, "--outdir", parent,
-                    "--prepared-root", bundle, "--products", "none", *stream])
+        if declared_case_data:
+            # [case_data] configs (e.g. ERA5 keyless ARCO) prepare inside `gpuwm go`
+            # and explicitly refuse --prepare-only and --data-dir.
+            run("run", [*CLI, "go", FORECAST.name, "--outdir", parent,
+                        *geo, "--products", "none", *stream])
+        else:
+            bundle = prepare_single(geog, [*fetch, *geo, *stream, "--products", "none"])
+            run("run", [*CLI, "go", FORECAST.name, "--outdir", parent,
+                        "--prepared-root", bundle, "--products", "none", *stream])
         # 3.1.5 hunt accepts a completed parent and no fetch flags.
         shared = []
     if CFG["hunt"]:
@@ -328,8 +336,9 @@ def native_run(geog):
         args += ["--storms", str(CFG["hunt_storms"])]
         run("hunt", [*args, *shared])
     elif not wheel315:
+        go_flags = [*stream] if declared_case_data else shared
         run("run", [*CLI, "go", FORECAST.name, "--outdir", ROOT / "run",
-                    *geo, *shared, "--render-products", "none"])
+                    *geo, *go_flags, "--render-products", "none"])
 
 
 def domain(cycle, seconds, interval):
@@ -1082,6 +1091,65 @@ else:
             let events = fs::read_to_string(dir.join("events.jsonl")).unwrap();
             assert_eq!(events.contains("Reusing prepared"), name == "repeat");
         }
+    }
+
+    #[test]
+    fn wheel_315_runs_era5_case_data_without_prepare_only_or_data_dir() {
+        let work = Work::new("era5-case-data");
+        let package = work.0.join("gpuwm");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "__version__ = '3.1.5'").unwrap();
+        fs::write(
+            package.join("cli.py"),
+            r#"
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "domain":
+    assert args[args.index("--source") + 1] == "era5"
+    Path("forecast.toml").write_text(
+        "[shared]\n[[domain]]\n[fetch]\nsource = 'era5'\nera5_provider = 'arco'\n"
+        "[case_data]\nforcing = ['data/area/era5-combined.nc']\n"
+    )
+elif args[0] == "go":
+    assert "--prepare-only" not in args, args
+    assert "--prepared-root" not in args, args
+    assert "--data-dir" not in args, args
+    assert "--transport" not in args, args
+    assert args[args.index("--products") + 1] == "none"
+    assert "--no-soundings" in args
+    assert args[args.index("--history-compression") + 1] == "none"
+    out = Path(args[args.index("--outdir") + 1])
+    out.mkdir(parents=True)
+else:
+    raise AssertionError(f"unexpected subcommand: {args}")
+"#,
+        )
+        .unwrap();
+        let cfg = ArwenRunConfig {
+            launch_mode: ArwenLaunchMode::ReanalysisHistorical,
+            init_source: ArwenInitSource::Era5,
+            reanalysis_cycle_utc: "2013-05-20 18:00Z".into(),
+            geog_root: work.0.display().to_string(),
+            ..Default::default()
+        };
+        let dir = work.0.join("arwen").join("moore");
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join(SCRIPT);
+        fs::write(&script, generate_hrrr_orchestrator_script(&cfg, &dir)).unwrap();
+        let output = Command::new(python())
+            .env("PYTHONPATH", &work.0)
+            .arg("-B")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.join("run").is_dir());
     }
 
     #[test]

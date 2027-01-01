@@ -3,7 +3,7 @@
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
-use rs_core::{Product, display_ramp_256};
+use rs_core::{Product, colorbar_range, display_ramp_256};
 
 use crate::theme::{ACCENT_CYAN, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY};
 
@@ -13,12 +13,14 @@ struct TickSpec {
 }
 
 const REF_TICKS: &[TickSpec] = &[
-    TickSpec { value: -20.0, label: "-20" },
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 20.0, label: "20" },
-    TickSpec { value: 40.0, label: "40" },
-    TickSpec { value: 60.0, label: "60" },
-    TickSpec { value: 80.0, label: "80" },
+    TickSpec { value: 5.0, label: "5" },
+    TickSpec { value: 15.0, label: "15" },
+    TickSpec { value: 25.0, label: "25" },
+    TickSpec { value: 35.0, label: "35" },
+    TickSpec { value: 45.0, label: "45" },
+    TickSpec { value: 55.0, label: "55" },
+    TickSpec { value: 65.0, label: "65" },
+    TickSpec { value: 75.0, label: "75" },
 ];
 
 const VEL_TICKS: &[TickSpec] = &[
@@ -211,7 +213,7 @@ pub fn draw_colorbar_strip(ui: &mut egui::Ui, product: Product, width: f32, heig
     );
 
     // Tick marks & labels
-    let (lo, hi) = product.value_range();
+    let (lo, hi) = colorbar_range(product);
     let span = (hi - lo).max(1e-6);
     if show_ticks {
         let tick_font = FontId::monospace(9.5);
@@ -351,7 +353,7 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     );
 
     // Right-side ticks and labels
-    let (lo, hi) = product.value_range();
+    let (lo, hi) = colorbar_range(product);
     let span = (hi - lo).max(1e-6);
     let tick_font = FontId::monospace(9.5);
     let tick_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 150));
