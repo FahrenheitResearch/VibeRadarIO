@@ -456,9 +456,7 @@ impl RadarEngine {
                     self.arwen_status.files_exported += exported;
                 }
                 EngineEvent::ArwenMessage(message) => {
-                    if self.arwen_status.frames_generated == 0 {
-                        state.status_banner.clone_from(&message);
-                    }
+                    state.status_banner.clone_from(&message);
                     self.arwen_status.last_message = message;
                 }
                 EngineEvent::ArwenStopped(message) => {
@@ -1902,6 +1900,7 @@ impl ArwenWorker {
         )));
         let mut seen = HashSet::new();
         let mut first_time = None;
+        let mut last_event_msg: Option<String> = None;
         while !self.cancelled() {
             // Check exit before draining outputs so the final publication is never lost.
             let mut exit = None;
@@ -1914,9 +1913,9 @@ impl ArwenWorker {
                         .as_ref()
                         .and_then(|v| v["message"].as_str())
                         .unwrap_or(line);
-                    self.send(EngineEvent::ArwenMessage(
-                        message.chars().take(500).collect(),
-                    ));
+                    let clipped: String = message.chars().take(500).collect();
+                    last_event_msg = Some(clipped.clone());
+                    self.send(EngineEvent::ArwenMessage(clipped));
                 }
                 child.poll_outputs()
             } else {
@@ -1973,6 +1972,9 @@ impl ArwenWorker {
             if let Some(status) = exit {
                 if status.success() {
                     return final_error.map_or(Ok(()), Err);
+                }
+                if let Some(detail) = last_event_msg {
+                    return Err(detail);
                 }
                 return Err(format!(
                     "gpuwm exited with {status}. See {}",

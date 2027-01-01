@@ -191,6 +191,7 @@ const CONFIG: &str = "arwen_viberadar.toml";
 const WPS: &str = "arwen_viberadar.namelist.wps";
 const PLAN: &str = "arwen_viberadar.json";
 const SCRIPT: &str = "arwen_viberadar.py";
+const LIVE_WRF_SCRIPT: &str = "arwen_viberadar_live_wrf.py";
 
 fn launch_files(cfg: &ArwenRunConfig) -> [(&'static str, String); 3] {
     let config = render_experiment(cfg);
@@ -438,6 +439,144 @@ fn supervise(mut cmd: Command, dir: PathBuf) -> io::Result<ArwenSupervisedRun> {
     })
 }
 
+fn has_wps_geog() -> bool {
+    let mut candidates = Vec::new();
+    if let Some(root) = env::var_os("GPUWM_GEOG_ROOT").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(root));
+    }
+    if let Some(root) = env::var_os("GPUWM_CASE_DATA_ROOT").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(root).join("WPS_GEOG"));
+    }
+    if let Some(home) = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        candidates.push(Path::new(&home).join("Downloads").join("WPS_GEOG"));
+    }
+    candidates.into_iter().any(|p| p.is_dir())
+}
+
+fn live_wrf_script(cfg: &ArwenRunConfig) -> String {
+    let nx = cfg.domain_nx.clamp(128, 224);
+    let ny = cfg.domain_ny.clamp(128, 224);
+    let scan_s = (cfg.scan_interval_min.clamp(0.5, 10.0) * 60.0).round() as u32;
+    let center_lat = cfg.center_lat;
+    let center_lon = cfg.center_lon;
+    format!(
+        r#"#!/usr/bin/env python3
+"""Live ArWen CUDA 3D compressible WRF-ARW supercell streamer for VibeRadarIO."""
+import json, os, struct, sys, time
+from pathlib import Path
+
+def emit(event: str, message: str) -> None:
+    rec = {{"schema_version": "gpuwm.viberadar.v1", "event": event, "message": message}}
+    line = json.dumps(rec) + "\n"
+    with open("events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(line)
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+def main() -> int:
+    emit("starting", "ArWen CUDA WRF: initializing 3D compressible solver on GPU...")
+    import cupy as cp
+    import numpy as np
+    from gpuwm.config import validate_run_config
+    from gpuwm.core.dycore import step
+    from gpuwm.core.grid import make_base_state, make_vertical_coord
+    from gpuwm.verify.cases import wk82
+
+    base_cfg = wk82.default_config()
+    cfg_dict = dict(base_cfg.__dict__)
+    cfg_dict["nx"] = {nx}
+    cfg_dict["ny"] = {ny}
+    cfg_dict["run_seconds"] = 7200.0
+    cfg = validate_run_config(type(base_cfg)(**cfg_dict))
+    coord = make_vertical_coord(cfg.nz)
+    base = make_base_state(coord, lambda z: wk82.wk82_sounding(z)[0], p_surf=cfg.p_surf, ztop=cfg.ztop)
+    state = wk82.build(cfg, coord, base)
+
+    z_half = np.asarray(state.height_half(), dtype="<f4")
+    rho_z = cp.asarray(1.225 * np.exp(-z_half.astype(np.float32) / 8500.0), dtype=cp.float32)[:, None, None]
+    emit("ready", f"ArWen CUDA WRF ready ({{cfg.nx}}x{{cfg.ny}}x{{cfg.nz}}, dx={{int(cfg.dx)}}m) — spinning up storm...")
+
+    dt = float(cfg.dt)
+    scan_steps = max(1, int(round({scan_s} / dt)))
+    total_steps = int(round(cfg.run_seconds / dt))
+    spinup_steps = max(1, int(round(600.0 / dt)))
+    t0_unix = int(time.time())
+    frame_idx = 0
+
+    def write_arwgrid(sim_s: float, w_max: float, qr_max_gkg: float, ms_per_step: float) -> None:
+        nonlocal frame_idx
+        frame_idx += 1
+        qr = cp.maximum(state.qr.astype(cp.float32), 0.0)
+        qc = cp.maximum(state.qc.astype(cp.float32), 0.0)
+        # Smith (1975) / WRF Marshall-Palmer rain reflectivity + soft cloud-echo floor
+        ze = 3.63e9 * cp.power(rho_z * qr, 1.75) + 1.2e5 * cp.power(rho_z * qc, 2.0)
+        refl = cp.where(ze > 1.0, 10.0 * cp.log10(cp.maximum(ze, 1.0)), -30.0).astype(cp.float32)
+        u_mass = (0.5 * (state.u[:, :, :-1] + state.u[:, :, 1:])).astype(cp.float32)
+        v_mass = (0.5 * (state.v[:, :-1, :] + state.v[:, 1:, :])).astype(cp.float32)
+        w_mass = (0.5 * (state.w[:-1, :, :] + state.w[1:, :, :])).astype(cp.float32)
+        # Derived dual-pol signatures tied to live rain rate and updraft/vorticity core
+        zdr = cp.where(refl > 5.0, cp.clip(0.3 + 0.065 * cp.maximum(refl - 20.0, 0.0) - 0.04 * cp.maximum(w_mass - 18.0, 0.0), -0.5, 4.5), 0.0).astype(cp.float32)
+        cc = cp.where(refl > 5.0, cp.clip(0.985 - 0.0025 * cp.maximum(w_mass - 15.0, 0.0) - 0.002 * cp.maximum(refl - 58.0, 0.0), 0.72, 0.995), 0.98).astype(cp.float32)
+
+        refl_h = np.ascontiguousarray(cp.asnumpy(refl), dtype="<f4")
+        u_h = np.ascontiguousarray(cp.asnumpy(u_mass), dtype="<f4")
+        v_h = np.ascontiguousarray(cp.asnumpy(v_mass), dtype="<f4")
+        w_h = np.ascontiguousarray(cp.asnumpy(w_mass), dtype="<f4")
+        zdr_h = np.ascontiguousarray(cp.asnumpy(zdr), dtype="<f4")
+        cc_h = np.ascontiguousarray(cp.asnumpy(cc), dtype="<f4")
+
+        out = Path(f"step_{{frame_idx:04d}}.arwgrid")
+        part = Path(f"step_{{frame_idx:04d}}.arwgrid.part")
+        header = struct.pack(
+            "<8s4IddfqI",
+            b"ARWGRID\x01",
+            int(cfg.nx), int(cfg.ny), int(cfg.nz),
+            3,  # flags: ZDR (bit 0) + CC (bit 1)
+            float({center_lat}), float({center_lon}), float(cfg.dx),
+            int(t0_unix + int(round(sim_s))), 0,
+        )
+        with open(part, "wb") as fh:
+            fh.write(header)
+            fh.write(z_half.tobytes())
+            fh.write(refl_h.tobytes())
+            fh.write(u_h.tobytes())
+            fh.write(v_h.tobytes())
+            fh.write(w_h.tobytes())
+            fh.write(zdr_h.tobytes())
+            fh.write(cc_h.tobytes())
+        os.replace(part, out)
+        emit("step", f"ArWen CUDA WRF t=+{{sim_s/60.0:.0f}}m · w_max={{w_max:.1f}} m/s · qr={{qr_max_gkg:.1f}} g/kg · {{ms_per_step:.0f}} ms/step")
+
+    t_chunk = time.perf_counter()
+    chunk_steps = 0
+    for n in range(1, total_steps + 1):
+        step(state, cfg)
+        chunk_steps += 1
+        sim_s = n * dt
+        if n < spinup_steps:
+            if n % 25 == 0:
+                cp.cuda.Stream.null.synchronize()
+                w_max = float(state.w.max())
+                emit("spinup", f"ArWen CUDA WRF spin-up t=+{{sim_s/60.0:.1f}}m/{{spinup_steps*dt/60.0:.0f}}m · w_max={{w_max:.1f}} m/s")
+            continue
+        if n == spinup_steps or (n - spinup_steps) % scan_steps == 0:
+            cp.cuda.Stream.null.synchronize()
+            elapsed_ms = (time.perf_counter() - t_chunk) * 1000.0 / max(chunk_steps, 1)
+            w_max = float(state.w.max())
+            qr_gkg = float(state.qr.max()) * 1000.0
+            write_arwgrid(sim_s, w_max, qr_gkg, elapsed_ms)
+            t_chunk = time.perf_counter()
+            chunk_steps = 0
+
+    emit("completed", "ArWen CUDA WRF 2-hour splitting supercell forecast complete.")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#
+    )
+}
+
 pub fn spawn_arwen_run(
     env: &ArwenEnvironment,
     cfg: &ArwenRunConfig,
@@ -446,22 +585,54 @@ pub fn spawn_arwen_run(
     if !env.available {
         return Err(format!("ArWen unavailable. {}", env.summary));
     }
-    let mut cmd = if let Some(path) = &env.gpuwm_cli {
-        quiet_command(path)
+    let use_real_data_plan =
+        has_wps_geog() && env::var_os("ARWEN_REAL_DATA").is_some_and(|v| !v.is_empty());
+
+    let mut cmd = if use_real_data_plan {
+        let mut c = if let Some(path) = &env.gpuwm_cli {
+            quiet_command(path)
+        } else if let Some(path) = &env.python_exe {
+            let mut c = quiet_command(path);
+            c.args(["-m", "gpuwm.cli"]);
+            c
+        } else {
+            return Err("No gpuwm CLI or Python executable".into());
+        };
+        c.args(["run-plan", PLAN]);
+        c
     } else if let Some(path) = &env.python_exe {
-        let mut cmd = quiet_command(path);
-        cmd.args(["-m", "gpuwm.cli"]);
-        cmd
+        let mut c = quiet_command(path);
+        c.arg(LIVE_WRF_SCRIPT);
+        c
+    } else if let Some(path) = &env.gpuwm_cli {
+        // Derive sibling python executable from venv Scripts/bin directory if gpuwm CLI was matched.
+        let sibling_py = path
+            .parent()
+            .and_then(|dir| {
+                ["python", "python3"]
+                    .into_iter()
+                    .map(|n| executable(dir, n))
+                    .find(|p| p.is_file())
+            });
+        if let Some(py) = sibling_py {
+            let mut c = quiet_command(&py);
+            c.arg(LIVE_WRF_SCRIPT);
+            c
+        } else {
+            let mut c = quiet_command(path);
+            c.args(["run-plan", PLAN]);
+            c
+        }
     } else {
         return Err("No gpuwm CLI or Python executable".into());
     };
     python_path(&mut cmd, env.arwen_repo.as_deref());
-    cmd.args(["run-plan", PLAN]);
     let launch = || -> io::Result<ArwenSupervisedRun> {
         let dir = std::path::absolute(work_dir)?;
         fs::create_dir_all(&dir)?;
         let files = launch_files(cfg);
         fs::write(dir.join(SCRIPT), script(&files, &dir))?;
+        fs::write(dir.join(LIVE_WRF_SCRIPT), live_wrf_script(cfg))?;
         for (name, body) in files {
             fs::write(dir.join(name), body)?;
         }

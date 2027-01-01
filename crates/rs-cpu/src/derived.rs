@@ -156,15 +156,21 @@ struct Peak {
 }
 
 fn scan_frame(frame: &CompactFrame, index: usize, target: f32) -> Vec<RotationTrackPoint> {
-    let (Some(vel), Some(refl)) = (
+    let (Some(raw_vel), Some(refl)) = (
         frame.sweep_for(Product::Velocity, target),
         frame.sweep_for(Product::Reflectivity, target),
     ) else {
         return Vec::new();
     };
-    if !usable(vel) || !usable(refl) || vel.num_radials < 3 {
+    if !usable(raw_vel) || !usable(refl) || raw_vel.num_radials < 3 {
         return Vec::new();
     }
+    let dealiased_vel = if raw_vel.nyquist_mps.is_finite() && raw_vel.nyquist_mps > 1.0 {
+        Some(crate::dealias_sweep_cpu(raw_vel))
+    } else {
+        None
+    };
+    let vel = dealiased_vel.as_ref().unwrap_or(raw_vel);
 
     let nr = vel.num_radials as usize;
     let ng = vel.num_gates as usize;
@@ -205,8 +211,11 @@ fn scan_frame(frame: &CompactFrame, index: usize, target: f32) -> Vec<RotationTr
                 continue;
             }
             let range = vel.first_gate_m + (g as f32 + 0.5) * vel.gate_spacing_m;
+            if !(10_000.0..=230_000.0).contains(&range) {
+                continue;
+            }
             let delta_mps = (after[g] - before[g]) as f32 * vel.scale;
-            let shear = delta_mps * 1000.0 / (span * range.max(1000.0));
+            let shear = delta_mps * 1000.0 / (span * range);
             if shear < MIN_SHEAR {
                 continue;
             }
@@ -237,15 +246,18 @@ fn scan_frame(frame: &CompactFrame, index: usize, target: f32) -> Vec<RotationTr
         }
     }
 
-    // Match the detector's 8 km suppression radius. Convert only surviving peaks.
+    // Suppress nearby peaks (14 km radius) and cap to the top 6 strongest per scan.
     candidates.sort_by(|a, b| b.shear.total_cmp(&a.shear).then(b.dbz.total_cmp(&a.dbz)));
     let mut peaks: Vec<Peak> = Vec::new();
     for p in candidates {
         if !peaks
             .iter()
-            .any(|q| (p.east - q.east).powi(2) + (p.north - q.north).powi(2) < 64.0)
+            .any(|q| (p.east - q.east).powi(2) + (p.north - q.north).powi(2) < 196.0)
         {
             peaks.push(p);
+            if peaks.len() >= 6 {
+                break;
+            }
         }
     }
     peaks

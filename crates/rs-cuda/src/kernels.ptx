@@ -767,8 +767,8 @@ L_D_EXIT:
     ld.param.f32 %f2, [p_vel_first_m];
     fma.rn.f32   %f3, %f0, %f1, %f2;        // slant_m
 
-    // Ignore cone-of-silence (< 3 km) and far range (> 250 km)
-    setp.lt.f32  %p2, %f3, 0f453B8000;      // < 3000.0
+    // Ignore cone-of-silence / near-radar ground clutter (< 10 km) and far range (> 250 km)
+    setp.lt.f32  %p2, %f3, 0f461C4000;      // < 10000.0
     setp.gt.f32  %p3, %f3, 0f48742400;      // > 250000.0
     or.pred      %p2, %p2, %p3;
     @%p2 bra     L_S_EXIT;
@@ -836,8 +836,8 @@ L_D_EXIT:
     cvt.rn.f32.u32 %f12, %r17;              // (float)c_prev
     sub.f32      %f11, %f11, %f12;
     ld.param.f32 %f13, [p_vel_scale];
-    mul.f32      %f11, %f11, %f13;          // dv (m/s)
-    abs.f32      %f6, %f11;                 // dv_abs
+    mul.f32      %f11, %f11, %f13;          // signed cyclonic dv (m/s)
+    mov.f32      %f6, %f11;                 // dv (signed)
 
     mul.f32      %f14, %f9, 0f3C8EFA35;     // d_az_rad
     mul.f32      %f14, %f14, %f3;           // arc_m
@@ -1038,19 +1038,19 @@ L_S_CLASSIFY:
 
     abs.f32      %f32, %f5;                 // abs_shear
 
-    // Check rotation signatures only when has_shear != 0
+    // Check rotation signatures only when has_shear != 0 (cyclonic: shear > 0, dv > 0)
     setp.eq.u32  %p15, %r10, 0;
     @%p15 bra    L_S_CHECK_HAIL;
 
-    // --- TDS (kind = 0): abs_shear >= 8.0 && dv_abs >= 12.0 && ref >= 35.0 && cc in [0.20, 0.85]
-    setp.ge.f32  %p16, %f32, 0f41000000;    // abs_shear >= 8.0
-    setp.ge.f32  %p17, %f6,  0f41400000;    // dv_abs >= 12.0
+    // --- TDS (kind = 0): shear >= 8.0 && dv >= 18.0 && ref >= 38.0 && cc in [0.25, 0.82]
+    setp.ge.f32  %p16, %f5,  0f41000000;    // shear >= 8.0
+    setp.ge.f32  %p17, %f6,  0f41900000;    // dv >= 18.0
     and.pred     %p16, %p16, %p17;
-    setp.ge.f32  %p17, %f16, 0f420C0000;    // ref_dbz >= 35.0
+    setp.ge.f32  %p17, %f16, 0f42180000;    // ref_dbz >= 38.0
     and.pred     %p16, %p16, %p17;
-    setp.ge.f32  %p17, %f29, 0f3E4CCCCD;    // cc >= 0.20
+    setp.ge.f32  %p17, %f29, 0f3E800000;    // cc >= 0.25
     and.pred     %p16, %p16, %p17;
-    setp.le.f32  %p17, %f29, 0f3F59999A;    // cc <= 0.85
+    setp.le.f32  %p17, %f29, 0f3F51EB85;    // cc <= 0.82
     and.pred     %p16, %p16, %p17;
     @!%p16 bra   L_S_CHECK_MESO;
 
@@ -1060,8 +1060,8 @@ L_S_CLASSIFY:
     @%p18 bra    L_S_CHECK_HAIL;
 
     sub.f32      %f33, 0f3F8CCCCD, %f29;    // 1.1 - cc
-    mul.f32      %f33, %f33, %f32;
-    mul.f32      %f33, %f33, 0f40000000;    // strength = abs_shear * (1.1 - cc) * 2.0
+    mul.f32      %f33, %f33, %f5;
+    mul.f32      %f33, %f33, 0f40000000;    // strength = shear * (1.1 - cc) * 2.0
 
     mul.wide.u32 %rd14, %r35, 28;
     add.u64      %rd15, %rd13, %rd14;
@@ -1076,12 +1076,12 @@ L_S_CLASSIFY:
     bra          L_S_CHECK_HAIL;
 
 L_S_CHECK_MESO:
-    // --- Mesocyclone (kind = 1): abs_shear >= 7.0 && dv_abs >= 10.0 && (no ref || ref >= 25.0)
-    setp.ge.f32  %p16, %f32, 0f40E00000;    // abs_shear >= 7.0
-    setp.ge.f32  %p17, %f6,  0f41200000;    // dv_abs >= 10.0
+    // --- Mesocyclone (kind = 1): cyclonic shear >= 10.0 && dv >= 22.0 && (no ref || ref >= 35.0)
+    setp.ge.f32  %p16, %f5,  0f41200000;    // shear >= 10.0
+    setp.ge.f32  %p17, %f6,  0f41B00000;    // dv >= 22.0
     and.pred     %p16, %p16, %p17;
     setp.eq.u64  %p17, %rd6, 0;             // ref sweep absent?
-    setp.ge.f32  %p18, %f16, 0f41C80000;    // ref_dbz >= 25.0
+    setp.ge.f32  %p18, %f16, 0f420C0000;    // ref_dbz >= 35.0
     or.pred      %p17, %p17, %p18;
     and.pred     %p16, %p16, %p17;
     @!%p16 bra   L_S_CHECK_HAIL;
@@ -1097,7 +1097,7 @@ L_S_CHECK_MESO:
     st.global.u32 [%rd15 + 4],  %r3;        // gate
     mov.u32      %r36, 1;
     st.global.u32 [%rd15 + 8],  %r36;       // kind = 1 (Mesocyclone)
-    st.global.f32 [%rd15 + 12], %f32;       // strength = abs_shear
+    st.global.f32 [%rd15 + 12], %f5;        // strength = shear
     st.global.f32 [%rd15 + 16], %f30;       // ref_dbz
     st.global.f32 [%rd15 + 20], %f31;       // cc
     st.global.f32 [%rd15 + 24], %f5;        // shear_1e3

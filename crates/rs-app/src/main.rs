@@ -370,7 +370,10 @@ impl eframe::App for RecastScopeApp {
             telemetry.vram_total_mb as f32 / 1024.0,
         ) {
             self.commands.push(match action {
-                ArwenModalAction::StartSim => UiCommand::StartArwenSim,
+                ArwenModalAction::StartSim => {
+                    self.state.arwen_modal_open = false;
+                    UiCommand::StartArwenSim
+                }
                 ArwenModalAction::StopSim => UiCommand::StopArwenSim,
                 ArwenModalAction::SwitchToLiveRadar => {
                     self.state.arwen_modal_open = false;

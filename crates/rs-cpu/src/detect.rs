@@ -8,9 +8,7 @@ use rs_core::{
 
 use crate::dealias::dealias_sweep_cpu;
 
-const NMS_RADIUS_KM: f64 = 8.0;
-const MAX_MARKERS: usize = 24;
-const MIN_DETECT_RANGE_M: f32 = 2_500.0;
+const MIN_DETECT_RANGE_M: f32 = 10_000.0;
 const MAX_DETECT_RANGE_M: f32 = 250_000.0;
 
 #[inline]
@@ -62,7 +60,11 @@ fn sample_min_cc_with_support(cc_sweep: &CompactSweep, az_deg: f32, range_m: f32
     min_cc.map(|cc| (cc, low_count >= 2))
 }
 
-fn nms_markers(mut candidates: Vec<DetectionMarker>, radius_km: f64) -> Vec<DetectionMarker> {
+fn nms_markers(
+    mut candidates: Vec<DetectionMarker>,
+    radius_km: f64,
+    max_kept: usize,
+) -> Vec<DetectionMarker> {
     candidates.sort_by(|a, b| {
         b.strength
             .total_cmp(&a.strength)
@@ -72,15 +74,22 @@ fn nms_markers(mut candidates: Vec<DetectionMarker>, radius_km: f64) -> Vec<Dete
     });
 
     let mut kept: Vec<DetectionMarker> = Vec::new();
-    for cand in candidates {
+    for (idx, cand) in candidates.iter().enumerate() {
         let too_close = kept.iter().any(|existing| {
             haversine_bearing_km(existing.lat, existing.lon, cand.lat, cand.lon).0 < radius_km
         });
-        if !too_close {
-            kept.push(cand);
-            if kept.len() >= MAX_MARKERS {
-                break;
-            }
+        if too_close {
+            continue;
+        }
+        let has_support = candidates.iter().enumerate().any(|(j, other)| {
+            j != idx && haversine_bearing_km(cand.lat, cand.lon, other.lat, other.lon).0 < 5.0
+        });
+        if !has_support {
+            continue;
+        }
+        kept.push(*cand);
+        if kept.len() >= max_kept {
+            break;
         }
     }
     kept
@@ -220,8 +229,8 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
                                 });
                             }
 
-                            // Check Mesocyclone: shear >= 6.0e-3 s^-1, rot_vel >= 22 m/s, REF >= 30 dBZ
-                            if best_shear >= 6.0 && best_rot_vel >= 22.0 {
+                            // Check Mesocyclone: shear >= 10.0e-3 s^-1, rot_vel >= 22 m/s, REF >= 35 dBZ
+                            if best_shear >= 10.0 && best_rot_vel >= 22.0 && ref_dbz >= 35.0 {
                                 let strength = best_shear + 0.25 * best_rot_vel;
                                 local_meso.push(DetectionMarker {
                                     kind: DetectionKind::Mesocyclone,
@@ -330,13 +339,10 @@ pub fn detect_signatures_cpu(frame: &CompactFrame, target_tilt_deg: f32) -> Vec<
         Vec::new()
     };
 
-    // 3. Per-kind 8 km non-maximum suppression, combined in severity order (TDS > Meso > HailCore).
-    let mut out = Vec::with_capacity(MAX_MARKERS);
-    out.extend(nms_markers(tds_raw, NMS_RADIUS_KM));
-    out.extend(nms_markers(meso_raw, NMS_RADIUS_KM));
-    out.extend(nms_markers(hail_raw, NMS_RADIUS_KM));
-    if out.len() > MAX_MARKERS {
-        out.truncate(MAX_MARKERS);
-    }
+    // 3. Per-kind spatial suppression with tight caps (TDS > Meso > HailCore).
+    let mut out = Vec::with_capacity(11);
+    out.extend(nms_markers(tds_raw, 16.0, 3));
+    out.extend(nms_markers(meso_raw, 22.0, 4));
+    out.extend(nms_markers(hail_raw, 22.0, 4));
     out
 }

@@ -878,7 +878,7 @@ impl CudaEngine {
             let s = &frame.sweeps[idx];
             if s.num_radials > 0 && s.num_gates > 0 {
                 Some((
-                    inner.get_sweep_view(frame.id, idx, s, false)?,
+                    inner.get_sweep_view(frame.id, idx, s, true)?,
                     s,
                 ))
             } else {
@@ -1089,22 +1089,42 @@ fn cluster_candidates(
     // Sort strongest first (within each kind and overall).
     raw_markers.sort_by(|a, b| b.strength.total_cmp(&a.strength));
 
+    // Reject isolated single-gate Doppler clutter spikes: require at least 2 nearby
+    // candidate gates of the same kind within 5 km before promoting a signature marker.
     let mut kept: Vec<DetectionMarker> = Vec::new();
-    for m in raw_markers {
-        let min_sep_km = match m.kind {
-            DetectionKind::Tds => 8.0,
-            DetectionKind::Mesocyclone => 8.0,
-            DetectionKind::HailCore => 10.0,
+    let mut tds_count = 0usize;
+    let mut meso_count = 0usize;
+    let mut hail_count = 0usize;
+
+    for (idx, m) in raw_markers.iter().enumerate() {
+        let (min_sep_km, max_for_kind, current_count) = match m.kind {
+            DetectionKind::Tds => (16.0, 3usize, tds_count),
+            DetectionKind::Mesocyclone => (22.0, 4usize, meso_count),
+            DetectionKind::HailCore => (22.0, 4usize, hail_count),
         };
+        if current_count >= max_for_kind {
+            continue;
+        }
         let suppressed = kept.iter().any(|existing| {
             existing.kind == m.kind
                 && haversine_bearing_km(existing.lat, existing.lon, m.lat, m.lon).0 < min_sep_km
         });
-        if !suppressed {
-            kept.push(m);
-            if kept.len() >= 64 {
-                break;
-            }
+        if suppressed {
+            continue;
+        }
+        let has_neighbor_support = raw_markers.iter().enumerate().any(|(j, other)| {
+            j != idx
+                && other.kind == m.kind
+                && haversine_bearing_km(m.lat, m.lon, other.lat, other.lon).0 < 5.0
+        });
+        if !has_neighbor_support {
+            continue;
+        }
+        kept.push(*m);
+        match m.kind {
+            DetectionKind::Tds => tds_count += 1,
+            DetectionKind::Mesocyclone => meso_count += 1,
+            DetectionKind::HailCore => hail_count += 1,
         }
     }
 

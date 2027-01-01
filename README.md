@@ -4,8 +4,6 @@
 
 [Download for Windows or Linux](https://github.com/FahrenheitResearch/VibeRadarIO/releases) · [Keyboard shortcuts](#keyboard-shortcuts) · [RTX 3080 benchmarks](#rtx-3080-benchmarks) · [Build from source](#build-from-source)
 
-**Source build status.** This guide covers v0.2.0. The current workspace still reports v0.1.0. Its desktop app has yet to connect the 3D, RHI, and ArWen panels, the `3` and `X` shortcuts, Rotation Tracks, and mPING reports.
-
 ## Quick start
 
 Download the x64 binary for your platform and `SHA256SUMS` from the same release.
