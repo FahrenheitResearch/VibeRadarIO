@@ -2,6 +2,7 @@
 //! multi-tilt 4/3-Earth polar radar forward simulator, built-in real-time 3D convective storm engine,
 //! and live radar file exporter.
 
+pub mod bootstrap;
 pub mod bridge;
 pub mod export;
 pub mod forward_op;
