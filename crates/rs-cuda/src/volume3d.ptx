@@ -1,0 +1,758 @@
+.version 7.8
+.target sm_75
+.address_size 64
+
+// Distances in km throughout (including sweep metadata). Grid layout [z][y][x].
+// Voxel floats are continuous LUT coordinates, 0 for empty space. Converting
+// each sweep to a common linear scale before mixing preserves physical units.
+
+// Signed atan2(a,b) in degrees. Reduce to the first octant, then use
+// the odd degree-nine atan polynomial on [0,1].
+.func (.reg .f32 %angle) angle_deg(.reg .f32 %a, .reg .f32 %b)
+{
+    .reg .f32 %x, %y, %t, %u, %s, %v;
+    .reg .pred %p;
+    abs.f32 %x, %a;
+    abs.f32 %y, %b;
+    max.f32 %t, %x, %y;
+    max.f32 %t, %t, 1.0e-12;
+    min.f32 %u, %x, %y;
+    div.approx.f32 %u, %u, %t;
+    mul.f32 %s, %u, %u;
+    fma.rn.f32 %v, %s, 0.0208351, -0.0851330;
+    fma.rn.f32 %v, %v, %s, 0.1801410;
+    fma.rn.f32 %v, %v, %s, -0.3302995;
+    fma.rn.f32 %v, %v, %s, 0.9998660;
+    mul.f32 %v, %v, %u;
+    mul.f32 %angle, %v, 57.2957795;
+    setp.gt.f32 %p, %x, %y;
+    @%p sub.f32 %angle, 90.0, %angle;
+    setp.lt.f32 %p, %b, 0.0;
+    @%p sub.f32 %angle, 180.0, %angle;
+    setp.lt.f32 %p, %a, 0.0;
+    @%p neg.f32 %angle, %angle;
+    ret;
+}
+
+// Sweep offsets match SweepDesc in volume3d.rs. The exact RHI beam
+// height is sqrt(R^2 + q) - R, rationalized to retain sub-meter accuracy.
+// R = 6371.0088 * 4/3, slant = horizontal / cos(elevation).
+.func (.reg .f32 %h) beam_height(.reg .u64 %s, .reg .f32 %range)
+{
+    .reg .f32 %sec, %sin, %slant, %q, %den;
+    ld.global.f32 %sec, [%s+36];
+    ld.global.f32 %sin, [%s+40];
+    mul.f32 %slant, %range, %sec;
+    fma.rn.f32 %q, %sin, 16989.3568, %slant;
+    mul.f32 %q, %q, %slant;
+    fma.rn.f32 %den, 8494.6784, 8494.6784, %q;
+    sqrt.rn.f32 %den, %den;
+    add.f32 %den, %den, 8494.6784;
+    div.rn.f32 %h, %q, %den;
+    ret;
+}
+
+// Circular lower_bound on irregular radials. Bilinear sampling falls
+// back to the nearest gate at missing data, sector gaps and range edges.
+.func (.reg .f32 %value) polar_sample(
+    .reg .u64 %s, .reg .f32 %range, .reg .f32 %az, .reg .u32 %smooth)
+{
+    .reg .u64 %angles, %gates, %ptr, %off, %row0, %row1;
+    .reg .u32 %nr, %ng, %g, %lo, %hi, %mid, %last, %near, %mode;
+    .reg .u32 %a, %b, %c, %d, %code, %tmp;
+    .reg .f32 %first, %inv, %sec, %slant, %gf, %dl, %dh, %span, %t;
+    .reg .f32 %scale, %bias, %fa, %fb, %fc, %fd, %raw, %vel;
+    .reg .pred %p;
+    mov.f32 %value, 0.0;
+    ld.global.u64 %angles, [%s];
+    ld.global.u64 %gates, [%s+8];
+    ld.global.u32 %nr, [%s+16];
+    ld.global.u32 %ng, [%s+20];
+    ld.global.f32 %first, [%s+24];
+    ld.global.f32 %inv, [%s+28];
+    ld.global.f32 %sec, [%s+36];
+    ld.global.f32 %scale, [%s+44];
+    ld.global.f32 %bias, [%s+48];
+    ld.global.u32 %mode, [%s+52];
+    mul.f32 %slant, %range, %sec;
+    sub.f32 %gf, %slant, %first;
+    mul.f32 %gf, %gf, %inv;
+    cvt.rmi.s32.f32 %g, %gf;
+    setp.ge.u32 %p, %g, %ng;
+    @%p bra POLAR_END;
+
+    mov.u32 %lo, 0;
+    mov.u32 %hi, %nr;
+SEARCH:
+    setp.ge.u32 %p, %lo, %hi;
+    @%p bra NEIGHBORS;
+    sub.u32 %mid, %hi, %lo;
+    shr.u32 %mid, %mid, 1;
+    add.u32 %mid, %mid, %lo;
+    mad.wide.u32 %ptr, %mid, 4, %angles;
+    ld.global.f32 %t, [%ptr];
+    setp.lt.f32 %p, %t, %az;
+    @%p add.u32 %lo, %mid, 1;
+    @!%p mov.u32 %hi, %mid;
+    bra SEARCH;
+NEIGHBORS:
+    sub.u32 %last, %nr, 1;
+    setp.eq.u32 %p, %hi, 0;
+    sub.u32 %lo, %hi, 1;
+    @%p mov.u32 %lo, %last;
+    setp.eq.u32 %p, %hi, %nr;
+    @%p mov.u32 %hi, 0;
+    mad.wide.u32 %ptr, %lo, 4, %angles;
+    ld.global.f32 %dl, [%ptr];
+    mad.wide.u32 %ptr, %hi, 4, %angles;
+    ld.global.f32 %dh, [%ptr];
+    sub.f32 %dl, %az, %dl;
+    sub.f32 %dh, %dh, %az;
+    setp.lt.f32 %p, %dl, 0.0;
+    @%p add.f32 %dl, %dl, 360.0;
+    setp.lt.f32 %p, %dh, 0.0;
+    @%p add.f32 %dh, %dh, 360.0;
+    min.f32 %t, %dl, %dh;
+    setp.gt.f32 %p, %t, 3.0;
+    @%p bra POLAR_END;
+    setp.le.f32 %p, %dl, %dh;
+    selp.u32 %near, %lo, %hi, %p;
+    cvt.u64.u32 %off, %g;
+    add.u64 %gates, %gates, %off;
+    setp.eq.u32 %p, %mode, 2;
+    @%p bra SHEAR;
+
+    mad.wide.u32 %row0, %lo, %ng, %gates;
+    mad.wide.u32 %row1, %hi, %ng, %gates;
+    ld.global.u8 %a, [%row0];
+    ld.global.u8 %c, [%row1];
+    setp.eq.u32 %p, %near, %lo;
+    selp.u32 %code, %a, %c, %p;
+    setp.lt.u32 %p, %code, 2;
+    @%p bra POLAR_END;
+    cvt.rn.f32.u32 %raw, %code;
+    add.f32 %span, %dl, %dh;
+    add.u32 %tmp, %g, 1;
+    setp.ge.u32 %p, %tmp, %ng;
+    setp.eq.or.u32 %p, %smooth, 0, %p;
+    setp.gt.or.f32 %p, %span, 6.0, %p;
+    setp.le.or.f32 %p, %span, 0.00001, %p;
+    @%p bra DECODE;
+    ld.global.u8 %b, [%row0+1];
+    ld.global.u8 %d, [%row1+1];
+    min.u32 %tmp, %a, %b;
+    min.u32 %tmp, %tmp, %c;
+    min.u32 %tmp, %tmp, %d;
+    setp.lt.u32 %p, %tmp, 2;
+    @%p bra DECODE;
+    cvt.rn.f32.u32 %fa, %a;
+    cvt.rn.f32.u32 %fb, %b;
+    cvt.rn.f32.u32 %fc, %c;
+    cvt.rn.f32.u32 %fd, %d;
+    cvt.rn.f32.u32 %t, %g;
+    sub.f32 %gf, %gf, %t;
+    sub.f32 %fb, %fb, %fa;
+    sub.f32 %fd, %fd, %fc;
+    fma.rn.f32 %fa, %gf, %fb, %fa;
+    fma.rn.f32 %fc, %gf, %fd, %fc;
+    div.approx.f32 %t, %dl, %span;
+    sub.f32 %fc, %fc, %fa;
+    fma.rn.f32 %raw, %t, %fc, %fa;
+    bra DECODE;
+SHEAR:
+    // Central azimuth difference in 10^-3/s, matching rs_render_polar_mercator.
+    setp.lt.f32 %p, %slant, 1.0;
+    @%p bra POLAR_END;
+    setp.eq.u32 %p, %near, 0;
+    sub.u32 %lo, %near, 1;
+    @%p mov.u32 %lo, %last;
+    setp.eq.u32 %p, %near, %last;
+    add.u32 %hi, %near, 1;
+    @%p mov.u32 %hi, 0;
+    mad.wide.u32 %row0, %lo, %ng, %gates;
+    mad.wide.u32 %row1, %hi, %ng, %gates;
+    ld.global.u8 %a, [%row0];
+    ld.global.u8 %b, [%row1];
+    min.u32 %tmp, %a, %b;
+    setp.lt.u32 %p, %tmp, 2;
+    @%p bra POLAR_END;
+    mad.wide.u32 %ptr, %lo, 4, %angles;
+    ld.global.f32 %fa, [%ptr];
+    mad.wide.u32 %ptr, %hi, 4, %angles;
+    ld.global.f32 %fb, [%ptr];
+    sub.f32 %span, %fb, %fa;
+    setp.lt.f32 %p, %span, 0.0;
+    @%p add.f32 %span, %span, 360.0;
+    setp.lt.f32 %p, %span, 0.05;
+    setp.gt.or.f32 %p, %span, 6.0, %p;
+    @%p bra POLAR_END;
+    mul.f32 %span, %span, 0.01745329252;
+    mul.f32 %span, %span, %slant;
+    sub.s32 %tmp, %b, %a;
+    cvt.rn.f32.s32 %raw, %tmp;
+    div.approx.f32 %raw, %raw, %span;
+DECODE:
+    fma.rn.f32 %value, %raw, %scale, %bias;
+    setp.eq.u32 %p, %mode, 1;
+    @!%p bra CLAMP_CODE;
+    // Default storm motion, projected onto this radial (in LUT units).
+    ld.global.f32 %vel, [%s+56];
+    ld.global.f32 %t, [%s+60];
+    mul.f32 %fa, %az, 0.01745329252;
+    sin.approx.f32 %fb, %fa;
+    cos.approx.f32 %fc, %fa;
+    mul.f32 %vel, %vel, %fb;
+    fma.rn.f32 %vel, %t, %fc, %vel;
+    sub.f32 %value, %value, %vel;
+CLAMP_CODE:
+    min.f32 %value, %value, 255.0;
+    max.f32 %value, %value, 2.0;
+POLAR_END:
+    ret;
+}
+
+// Bracket by corrected elevation for voxels, by exact AGL height for RHI.
+// Return coverage separately so partial coverage fades alpha in the slice.
+.func (.reg .b64 %sample) profile_sample(
+    .reg .u64 %table, .reg .u32 %n, .reg .f32 %x, .reg .f32 %y,
+    .reg .f32 %z, .reg .u32 %rhi, .reg .u32 %smooth)
+{
+    .reg .pred %p, %exact;
+    .reg .f32 %v, %coverage;
+    .reg .f32 %r2, %r, %az, %target, %t, %a, %b, %w, %va, %vb, %dz, %fade;
+    .reg .u32 %i;
+    .reg .u64 %lower, %upper;
+    mov.f32 %v, 0.0;
+    mov.f32 %coverage, 0.0;
+    setp.eq.u32 %p, %n, 0;
+    @%p bra PROFILE_END;
+    mul.f32 %r2, %x, %x;
+    fma.rn.f32 %r2, %y, %y, %r2;
+    sqrt.rn.f32 %r, %r2;
+    call (%az), angle_deg, (%x, %y);
+    setp.lt.f32 %p, %az, 0.0;
+    @%p add.f32 %az, %az, 360.0;
+    setp.ne.u32 %exact, %rhi, 0;
+    mov.f32 %target, %z;
+    @%exact bra BRACKET;
+    // z - r^2/(2 R_eff), R_eff in km.
+    fma.rn.f32 %t, %r2, -0.00005886038, %z;
+    call (%target), angle_deg, (%t, %r);
+BRACKET:
+    mov.u32 %i, 0;
+    mov.u64 %upper, %table;
+    mov.u64 %lower, %table;
+    mov.f32 %a, 0.0;
+FIND_UPPER:
+    @!%exact bra ANGLE;
+    call (%b), beam_height, (%upper, %r);
+    bra COMPARE;
+ANGLE:
+    ld.global.f32 %b, [%upper+32];
+COMPARE:
+    setp.ge.f32 %p, %b, %target;
+    @%p bra FOUND;
+    mov.u64 %lower, %upper;
+    mov.f32 %a, %b;
+    add.u32 %i, %i, 1;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra FOUND;
+    add.u64 %upper, %upper, 64;
+    bra FIND_UPPER;
+FOUND:
+    setp.eq.u64 %p, %lower, %upper;
+    @%p bra ENVELOPE;
+    sub.f32 %w, %target, %a;
+    sub.f32 %t, %b, %a;
+    div.approx.f32 %w, %w, %t;
+    call (%va), polar_sample, (%lower, %r, %az, %smooth);
+    call (%vb), polar_sample, (%upper, %r, %az, %smooth);
+    // A missing return on just one tilt reduces support towards that tilt.
+    setp.eq.f32 %p, %va, 0.0;
+    @%p mov.f32 %coverage, %w;
+    @%p mov.f32 %v, %vb;
+    @%p bra PROFILE_END;
+    setp.eq.f32 %p, %vb, 0.0;
+    @%p sub.f32 %coverage, 1.0, %w;
+    @%p mov.f32 %v, %va;
+    @%p bra PROFILE_END;
+    sub.f32 %vb, %vb, %va;
+    fma.rn.f32 %v, %w, %vb, %va;
+    mov.f32 %coverage, 1.0;
+    bra PROFILE_END;
+ENVELOPE:
+    // Smoothstep to empty over roughly a beam width, with a near-site
+    // minimum to keep a single sweep continuous across voxel layers.
+    @%exact bra FADE;
+    call (%b), beam_height, (%upper, %r);
+FADE:
+    sub.f32 %dz, %z, %b;
+    abs.f32 %dz, %dz;
+    fma.rn.f32 %fade, %r, 0.016, 0.55;
+    setp.ge.f32 %p, %dz, %fade;
+    @%p bra PROFILE_END;
+    div.approx.f32 %t, %dz, %fade;
+    sub.f32 %w, 1.0, %t;
+    mul.f32 %t, %w, %w;
+    fma.rn.f32 %w, %w, -2.0, 3.0;
+    mul.f32 %coverage, %w, %t;
+    call (%v), polar_sample, (%upper, %r, %az, %smooth);
+PROFILE_END:
+    mov.b64 %sample, {%v, %coverage};
+    ret;
+}
+
+// Both grid kernels launch exactly 256 x 256 threads, one layer per CTA z.
+.visible .entry rs_build_volume_3d(
+    .param .u64 dst, .param .u64 sweeps, .param .u32 count)
+{
+    .reg .u32 %ix, %iy, %iz, %idx, %n, %zero, %one;
+    .reg .u64 %out, %table;
+    .reg .f32 %x, %y, %z, %v, %alpha;
+    .reg .u32 %tx, %ty;
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %ix, %ctaid.x;
+    mov.u32 %iy, %ctaid.y;
+    mov.u32 %iz, %ctaid.z;
+    mad.lo.u32 %ix, %ix, 32, %tx;
+    mad.lo.u32 %iy, %iy, 8, %ty;
+    mad.lo.u32 %idx, %iz, 256, %iy;
+    mad.lo.u32 %idx, %idx, 256, %ix;
+    cvt.rn.f32.u32 %x, %ix;
+    cvt.rn.f32.u32 %y, %iy;
+    cvt.rn.f32.u32 %z, %iz;
+    fma.rn.f32 %x, %x, 1.254901961, -160.0;
+    fma.rn.f32 %y, %y, 1.254901961, -160.0;
+    mul.f32 %z, %z, 0.2105263158;
+    ld.param.u64 %out, [dst];
+    ld.param.u64 %table, [sweeps];
+    ld.param.u32 %n, [count];
+    mov.u32 %zero, 0;
+    mov.u32 %one, 1;
+    .reg .b64 %sample;
+    call (%sample), profile_sample, (%table, %n, %x, %y, %z, %zero, %one);
+    mov.b64 {%v, %alpha}, %sample;
+    mul.f32 %v, %v, %alpha;
+    mad.wide.u32 %out, %idx, 4, %out;
+    st.global.f32 [%out], %v;
+    ret;
+}
+
+// Sum three adjacent x samples with edge replication.
+.func (.reg .f32 %sum) row_sum(.reg .u64 %base, .reg .u32 %x)
+{
+    .reg .pred %p;
+    .reg .f32 %l, %c, %r;
+    ld.global.f32 %c, [%base];
+    setp.ne.u32 %p, %x, 0;
+    .reg .u64 %prev;
+    sub.u64 %prev, %base, 4;
+    @%p ld.global.f32 %l, [%prev];
+    @!%p mov.f32 %l, %c;
+    setp.ne.u32 %p, %x, 255;
+    @%p ld.global.f32 %r, [%base+4];
+    @!%p mov.f32 %r, %c;
+    add.f32 %sum, %l, %c;
+    add.f32 %sum, %sum, %r;
+    ret;
+}
+
+.visible .entry rs_smooth_volume_3d(.param .u64 src, .param .u64 dst)
+{
+    .reg .u64 %in, %out, %ptr;
+    .reg .u32 %x, %y, %z, %idx, %i, %layer;
+    .reg .pred %p;
+    .reg .f32 %sum, %a, %b, %c;
+    .reg .u32 %tx, %ty;
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %x, %ctaid.x;
+    mov.u32 %y, %ctaid.y;
+    mov.u32 %z, %ctaid.z;
+    mad.lo.u32 %x, %x, 32, %tx;
+    mad.lo.u32 %y, %y, 8, %ty;
+    mad.lo.u32 %idx, %z, 256, %y;
+    mad.lo.u32 %idx, %idx, 256, %x;
+    ld.param.u64 %in, [src];
+    ld.param.u64 %out, [dst];
+    mad.wide.u32 %out, %idx, 4, %out;
+    mov.f32 %sum, 0.0;
+    mov.s32 %i, -1;
+LAYER:
+    add.s32 %layer, %z, %i;
+    max.s32 %layer, %layer, 0;
+    min.s32 %layer, %layer, 95;
+    mad.lo.u32 %idx, %layer, 256, %y;
+    mad.lo.u32 %idx, %idx, 256, %x;
+    mad.wide.u32 %ptr, %idx, 4, %in;
+    call (%b), row_sum, (%ptr, %x);
+    setp.gt.u32 %p, %y, 0;
+    @%p sub.u64 %ptr, %ptr, 1024;
+    call (%a), row_sum, (%ptr, %x);
+    mad.wide.u32 %ptr, %idx, 4, %in;
+    setp.lt.u32 %p, %y, 255;
+    @%p add.u64 %ptr, %ptr, 1024;
+    call (%c), row_sum, (%ptr, %x);
+    add.f32 %a, %a, %b;
+    add.f32 %a, %a, %c;
+    add.f32 %sum, %sum, %a;
+    add.s32 %i, %i, 1;
+    setp.le.s32 %p, %i, 1;
+    @%p bra LAYER;
+    mul.f32 %sum, %sum, 0.03703703704;
+    st.global.f32 [%out], %sum;
+    ret;
+}
+
+// Image blocks are 16 x 8. Row zero is the top of the slice.
+.visible .entry rs_cross_section_rhi(
+    .param .u64 dst, .param .u64 sweeps, .param .u32 count, .param .u64 lut,
+    .param .u32 width, .param .u32 height, .param .u32 smooth,
+    .param .f32 x0, .param .f32 y0, .param .f32 dx, .param .f32 dy,
+    .param .f32 dz)
+{
+    .reg .u64 %out, %table, %lut;
+    .reg .u32 %px, %py, %w, %h, %idx, %n, %smooth, %one, %rgba, %alpha;
+    .reg .pred %p;
+    .reg .f32 %x, %y, %z, %u, %sx, %sy, %sz, %v, %support;
+    .reg .u32 %tx, %ty;
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %px, %ctaid.x;
+    mov.u32 %py, %ctaid.y;
+    mad.lo.u32 %px, %px, 16, %tx;
+    mad.lo.u32 %py, %py, 8, %ty;
+    ld.param.u32 %w, [width];
+    ld.param.u32 %h, [height];
+    setp.ge.u32 %p, %px, %w;
+    setp.ge.or.u32 %p, %py, %h, %p;
+    @%p bra RHI_END;
+    mad.lo.u32 %idx, %py, %w, %px;
+    ld.param.u64 %out, [dst];
+    mad.wide.u32 %out, %idx, 4, %out;
+    ld.param.u64 %table, [sweeps];
+    ld.param.u64 %lut, [lut];
+    ld.param.u32 %n, [count];
+    ld.param.u32 %smooth, [smooth];
+    ld.param.f32 %x, [x0];
+    ld.param.f32 %y, [y0];
+    ld.param.f32 %sx, [dx];
+    ld.param.f32 %sy, [dy];
+    ld.param.f32 %sz, [dz];
+    cvt.rn.f32.u32 %u, %px;
+    fma.rn.f32 %x, %u, %sx, %x;
+    fma.rn.f32 %y, %u, %sy, %y;
+    sub.u32 %py, %h, %py;
+    sub.u32 %py, %py, 1;
+    cvt.rn.f32.u32 %z, %py;
+    mul.f32 %z, %z, %sz;
+    mov.u32 %one, 1;
+    .reg .b64 %sample;
+    call (%sample), profile_sample, (%table, %n, %x, %y, %z, %one, %smooth);
+    mov.b64 {%v, %support}, %sample;
+    cvt.rni.u32.f32 %idx, %v;
+    mad.wide.u32 %lut, %idx, 4, %lut;
+    ld.global.u32 %rgba, [%lut];
+    shr.u32 %alpha, %rgba, 24;
+    cvt.rn.f32.u32 %v, %alpha;
+    mul.f32 %v, %v, %support;
+    cvt.rni.u32.f32 %alpha, %v;
+    bfi.b32 %rgba, %alpha, %rgba, 24, 8;
+    setp.eq.u32 %p, %alpha, 0;
+    @%p mov.u32 %rgba, 0;
+    st.global.u32 [%out], %rgba;
+RHI_END:
+    ret;
+}
+
+// Update the ray interval with a slab. Parallel rays on a face count
+// as inside, and a zero-width slab always clips the entire volume.
+.func (.reg .b64 %interval) slab(
+    .reg .f32 %o, .reg .f32 %d, .reg .f32 %lo, .reg .f32 %hi,
+    .reg .f32 %enter, .reg .f32 %leave)
+{
+    .reg .f32 %a, %b, %t;
+    .reg .pred %p, %q;
+    setp.le.f32 %p, %hi, %lo;
+    @%p mov.f32 %leave, -1.0;
+    setp.eq.f32 %p, %d, 0.0;
+    @!%p bra NONPARALLEL;
+    setp.lt.f32 %q, %o, %lo;
+    setp.gt.or.f32 %q, %o, %hi, %q;
+    @%q mov.f32 %leave, -1.0;
+    bra SLAB_DONE;
+NONPARALLEL:
+    rcp.approx.f32 %t, %d;
+    sub.f32 %a, %lo, %o;
+    sub.f32 %b, %hi, %o;
+    mul.f32 %a, %a, %t;
+    mul.f32 %b, %b, %t;
+    min.f32 %t, %a, %b;
+    max.f32 %enter, %enter, %t;
+    max.f32 %t, %a, %b;
+    min.f32 %leave, %leave, %t;
+SLAB_DONE:
+    mov.b64 %interval, {%enter, %leave};
+    ret;
+}
+
+// view is a by-value array of f32 (see ray_view). Origin, ray through
+// pixel (0,0), column and row increments are all in exaggerated space.
+.visible .entry rs_ray_march_3d(
+    .param .u64 dst, .param .u64 volume, .param .u64 lut,
+    .param .u32 width, .param .u32 height, .param .u32 grid,
+    .param .align 4 .b8 view[80])
+{
+    .reg .u32 %px, %py, %tx, %ty, %w, %h, %idx, %show, %ix, %iy, %iz;
+    .reg .u32 %code, %rgba, %ir, %ig, %ib, %ia;
+    .reg .u64 %out, %vox, %ramp, %ptr, %pair;
+    .reg .pred %p;
+    .reg .f32 %ox, %oy, %oz, %dx, %dy, %dz, %sx, %sy, %u, %v;
+    .reg .f32 %maxX, %maxY, %maxZ, %minXY, %zero, %t, %end, %step;
+    .reg .f32 %zscale, %cut, %invSpan, %extinction, %dist;
+    .reg .f32 %red, %green, %blue, %trans, %weight, %r, %g, %b, %a;
+    .reg .f32 %x, %y, %z, %fx, %fy, %fz, %tmp, %tmp2, %tmp3;
+    .reg .f32 %c000, %c100, %c010, %c110, %c001, %c101, %c011, %c111;
+    .reg .f32 %gx, %gy, %gz, %norm, %light, %value, %strength;
+
+    mov.u32 %tx, %tid.x;
+    mov.u32 %ty, %tid.y;
+    mov.u32 %px, %ctaid.x;
+    mov.u32 %py, %ctaid.y;
+    mad.lo.u32 %px, %px, 16, %tx;
+    mad.lo.u32 %py, %py, 8, %ty;
+    ld.param.u32 %w, [width];
+    ld.param.u32 %h, [height];
+    setp.ge.u32 %p, %px, %w;
+    setp.ge.or.u32 %p, %py, %h, %p;
+    @%p bra RAY_END;
+    mad.lo.u32 %idx, %py, %w, %px;
+    ld.param.u64 %out, [dst];
+    mad.wide.u32 %out, %idx, 4, %out;
+    ld.param.u64 %vox, [volume];
+    ld.param.u64 %ramp, [lut];
+    ld.param.u32 %show, [grid];
+    ld.param.f32 %ox, [view];
+    ld.param.f32 %oy, [view+4];
+    ld.param.f32 %oz, [view+8];
+    cvt.rn.f32.u32 %u, %px;
+    cvt.rn.f32.u32 %v, %py;
+    ld.param.f32 %dx, [view+12];
+    ld.param.f32 %dy, [view+16];
+    ld.param.f32 %dz, [view+20];
+    ld.param.f32 %sx, [view+24];
+    ld.param.f32 %sy, [view+36];
+    fma.rn.f32 %dx, %u, %sx, %dx;
+    fma.rn.f32 %dx, %v, %sy, %dx;
+    ld.param.f32 %sx, [view+28];
+    ld.param.f32 %sy, [view+40];
+    fma.rn.f32 %dy, %u, %sx, %dy;
+    fma.rn.f32 %dy, %v, %sy, %dy;
+    ld.param.f32 %sx, [view+32];
+    ld.param.f32 %sy, [view+44];
+    fma.rn.f32 %dz, %u, %sx, %dz;
+    fma.rn.f32 %dz, %v, %sy, %dz;
+    mul.f32 %tmp, %dx, %dx;
+    fma.rn.f32 %tmp, %dy, %dy, %tmp;
+    fma.rn.f32 %tmp, %dz, %dz, %tmp;
+    rsqrt.approx.f32 %tmp, %tmp;
+    mul.f32 %dx, %dx, %tmp;
+    mul.f32 %dy, %dy, %tmp;
+    mul.f32 %dz, %dz, %tmp;
+
+    mov.f32 %red, 0.0;
+    mov.f32 %green, 0.0;
+    mov.f32 %blue, 0.0;
+    mov.f32 %trans, 1.0;
+    ld.param.f32 %maxX, [view+48];
+    ld.param.f32 %maxY, [view+52];
+    ld.param.f32 %maxZ, [view+56];
+    ld.param.f32 %step, [view+60];
+    ld.param.f32 %zscale, [view+64];
+    ld.param.f32 %cut, [view+68];
+    ld.param.f32 %invSpan, [view+72];
+    ld.param.f32 %extinction, [view+76];
+    mov.f32 %minXY, -160.0;
+    mov.f32 %zero, 0.0;
+    mov.f32 %t, 0.0;
+    mov.f32 %end, 1.0e30;
+    call (%pair), slab, (%ox, %dx, %minXY, %maxX, %t, %end);
+    mov.b64 {%t, %end}, %pair;
+    call (%pair), slab, (%oy, %dy, %minXY, %maxY, %t, %end);
+    mov.b64 {%t, %end}, %pair;
+    call (%pair), slab, (%oz, %dz, %zero, %maxZ, %t, %end);
+    mov.b64 {%t, %end}, %pair;
+    setp.ge.f32 %p, %t, %end;
+    @%p bra GROUND;
+
+MARCH:
+    // Midpoint quadrature, including the last partial step.
+    sub.f32 %dist, %end, %t;
+    min.f32 %dist, %step, %dist;
+    fma.rn.f32 %tmp, %dist, 0.5, %t;
+    fma.rn.f32 %x, %tmp, %dx, %ox;
+    fma.rn.f32 %y, %tmp, %dy, %oy;
+    fma.rn.f32 %z, %tmp, %dz, %oz;
+    fma.rn.f32 %x, %x, 0.796875, 127.5;
+    fma.rn.f32 %y, %y, 0.796875, 127.5;
+    mul.f32 %z, %z, %zscale;
+    cvt.rzi.u32.f32 %ix, %x;
+    cvt.rzi.u32.f32 %iy, %y;
+    cvt.rzi.u32.f32 %iz, %z;
+    min.u32 %ix, %ix, 254;
+    min.u32 %iy, %iy, 254;
+    min.u32 %iz, %iz, 94;
+    mad.lo.u32 %idx, %iz, 256, %iy;
+    mad.lo.u32 %idx, %idx, 256, %ix;
+    mad.wide.u32 %ptr, %idx, 4, %vox;
+    ld.global.f32 %c000, [%ptr];
+    ld.global.f32 %c100, [%ptr+4];
+    ld.global.f32 %c010, [%ptr+1024];
+    ld.global.f32 %c110, [%ptr+1028];
+    ld.global.f32 %c001, [%ptr+262144];
+    ld.global.f32 %c101, [%ptr+262148];
+    ld.global.f32 %c011, [%ptr+263168];
+    ld.global.f32 %c111, [%ptr+263172];
+    cvt.rn.f32.u32 %tmp, %ix;
+    sub.sat.f32 %fx, %x, %tmp;
+    cvt.rn.f32.u32 %tmp, %iy;
+    sub.sat.f32 %fy, %y, %tmp;
+    cvt.rn.f32.u32 %tmp, %iz;
+    sub.sat.f32 %fz, %z, %tmp;
+
+    // Retain the slopes at each lerp for the analytic trilinear gradient.
+    sub.f32 %c100, %c100, %c000;
+    sub.f32 %c110, %c110, %c010;
+    sub.f32 %c101, %c101, %c001;
+    sub.f32 %c111, %c111, %c011;
+    fma.rn.f32 %c000, %fx, %c100, %c000;
+    fma.rn.f32 %c010, %fx, %c110, %c010;
+    fma.rn.f32 %c001, %fx, %c101, %c001;
+    fma.rn.f32 %c011, %fx, %c111, %c011;
+    sub.f32 %c010, %c010, %c000;
+    sub.f32 %c011, %c011, %c001;
+    fma.rn.f32 %c000, %fy, %c010, %c000;
+    fma.rn.f32 %c001, %fy, %c011, %c001;
+    sub.f32 %gz, %c001, %c000;
+    fma.rn.f32 %value, %fz, %gz, %c000;
+    setp.lt.f32 %p, %value, %cut;
+    @%p bra NEXT_STEP;
+    cvt.rni.u32.f32 %code, %value;
+    mad.wide.u32 %ptr, %code, 4, %ramp;
+    ld.global.u32 %rgba, [%ptr];
+
+    sub.f32 %c110, %c110, %c100;
+    sub.f32 %c111, %c111, %c101;
+    fma.rn.f32 %c100, %fy, %c110, %c100;
+    fma.rn.f32 %c101, %fy, %c111, %c101;
+    sub.f32 %c101, %c101, %c100;
+    fma.rn.f32 %gx, %fz, %c101, %c100;
+    sub.f32 %c011, %c011, %c010;
+    fma.rn.f32 %gy, %fz, %c011, %c010;
+    mul.f32 %gx, %gx, 0.796875;
+    mul.f32 %gy, %gy, 0.796875;
+    mul.f32 %gz, %gz, %zscale;
+    fma.rn.f32 %norm, %gx, %gx, 0.25;
+    fma.rn.f32 %norm, %gy, %gy, %norm;
+    fma.rn.f32 %norm, %gz, %gz, %norm;
+    rsqrt.approx.f32 %norm, %norm;
+    // Outward normal is -gradient. Sun direction (-.5,-.5,+sqrt(.5)).
+    add.f32 %light, %gx, %gy;
+    mul.f32 %light, %light, 0.5;
+    fma.rn.f32 %light, %gz, -0.70710678, %light;
+    mul.f32 %light, %light, %norm;
+    fma.rn.f32 %light, %light, 0.38, 0.86;
+
+    and.b32 %ir, %rgba, 255;
+    bfe.u32 %ig, %rgba, 8, 8;
+    bfe.u32 %ib, %rgba, 16, 8;
+    shr.u32 %ia, %rgba, 24;
+    cvt.rn.f32.u32 %r, %ir;
+    cvt.rn.f32.u32 %g, %ig;
+    cvt.rn.f32.u32 %b, %ib;
+    cvt.rn.f32.u32 %a, %ia;
+    // Beer-Lambert transmission. extinction includes -log2(e)*density/255.
+    sub.f32 %strength, %value, %cut;
+    mul.sat.f32 %strength, %strength, %invSpan;
+    mul.f32 %strength, %strength, %strength;
+    fma.rn.f32 %strength, %strength, 0.72, 0.018;
+    mul.f32 %a, %a, %extinction;
+    mul.f32 %a, %a, %dist;
+    mul.f32 %a, %a, %strength;
+    ex2.approx.f32 %a, %a;
+    mul.f32 %tmp, %trans, %a;
+    sub.f32 %weight, %trans, %tmp;
+    mov.f32 %trans, %tmp;
+    mul.f32 %weight, %weight, %light;
+    fma.rn.f32 %red, %r, %weight, %red;
+    fma.rn.f32 %green, %g, %weight, %green;
+    fma.rn.f32 %blue, %b, %weight, %blue;
+    setp.lt.f32 %p, %trans, 0.004;
+    @%p bra PACK;
+NEXT_STEP:
+    add.f32 %t, %t, %step;
+    setp.lt.f32 %p, %t, %end;
+    @%p bra MARCH;
+
+GROUND:
+    setp.eq.u32 %p, %show, 0;
+    setp.ge.or.f32 %p, %dz, 0.0, %p;
+    @%p bra PACK;
+    neg.f32 %tmp, %oz;
+    div.approx.f32 %t, %tmp, %dz;
+    setp.lt.f32 %p, %t, 0.0;
+    @%p bra PACK;
+    fma.rn.f32 %x, %t, %dx, %ox;
+    fma.rn.f32 %y, %t, %dy, %oy;
+    abs.f32 %x, %x;
+    abs.f32 %y, %y;
+    max.f32 %tmp, %x, %y;
+    setp.gt.f32 %p, %tmp, 160.0;
+    @%p bra PACK;
+    mul.f32 %tmp, %x, %x;
+    fma.rn.f32 %tmp, %y, %y, %tmp;
+    sqrt.approx.f32 %dist, %tmp;
+    sub.f32 %tmp, %dist, 50.0;
+    sub.f32 %tmp2, %dist, 100.0;
+    sub.f32 %tmp3, %dist, 150.0;
+    abs.f32 %tmp, %tmp;
+    abs.f32 %tmp2, %tmp2;
+    abs.f32 %tmp3, %tmp3;
+    min.f32 %tmp, %tmp, %tmp2;
+    min.f32 %tmp, %tmp, %tmp3;
+    min.f32 %tmp, %tmp, %x;
+    min.f32 %tmp, %tmp, %y;
+    fma.rn.sat.f32 %a, %tmp, -1.6, 1.0;
+    mul.f32 %a, %a, 0.62;
+    mul.f32 %weight, %a, %trans;
+    sub.f32 %trans, %trans, %weight;
+    fma.rn.f32 %red, %weight, 52.0, %red;
+    fma.rn.f32 %green, %weight, 71.0, %green;
+    fma.rn.f32 %blue, %weight, 90.0, %blue;
+PACK:
+    // Convert the accumulated premultiplied color to straight RGBA8.
+    sub.f32 %a, 1.0, %trans;
+    mul.f32 %tmp, %a, 255.0;
+    cvt.rni.u32.f32 %ia, %tmp;
+    mov.u32 %rgba, 0;
+    setp.eq.u32 %p, %ia, 0;
+    @%p bra STORE;
+    rcp.approx.f32 %tmp, %a;
+    mul.f32 %red, %red, %tmp;
+    mul.f32 %green, %green, %tmp;
+    mul.f32 %blue, %blue, %tmp;
+    min.f32 %red, %red, 255.0;
+    min.f32 %green, %green, 255.0;
+    min.f32 %blue, %blue, 255.0;
+    cvt.rni.u32.f32 %ir, %red;
+    cvt.rni.u32.f32 %ig, %green;
+    cvt.rni.u32.f32 %ib, %blue;
+    bfi.b32 %rgba, %ig, %ir, 8, 8;
+    bfi.b32 %rgba, %ib, %rgba, 16, 8;
+    bfi.b32 %rgba, %ia, %rgba, 24, 8;
+STORE:
+    st.global.u32 [%out], %rgba;
+RAY_END:
+    ret;
+}
