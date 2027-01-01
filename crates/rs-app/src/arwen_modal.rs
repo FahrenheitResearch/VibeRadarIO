@@ -553,6 +553,7 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
             ui.selectable_value(&mut cfg.dx_m, dx, label);
         }
     });
+    let hunt = cfg.launch_mode == ArwenLaunchMode::HuntStorm;
     ui.horizontal(|ui| {
         ui.label("Physics suite");
         ComboBox::from_id_salt("wrf_physics")
@@ -563,7 +564,7 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                     ui.selectable_value(&mut cfg.physics, suite, suite.label());
                 }
             });
-        if cfg.launch_mode == ArwenLaunchMode::HuntStorm {
+        if hunt {
             ui.label("Max extent");
             let dx = f64::from(cfg.dx_m) / 1000.0;
             let mut extent = f64::from(cfg.domain_nx.max(cfg.domain_ny)) * dx;
@@ -578,8 +579,12 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                 cfg.domain_nx = (extent / dx).round() as u32;
                 cfg.domain_ny = cfg.domain_nx;
             }
-            return;
         }
+    });
+    if hunt {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
         ui.label("Domain");
         ui.add(
             DragValue::new(&mut cfg.domain_nx)
@@ -592,6 +597,24 @@ fn forecast_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                 .prefix("ny ")
                 .range(1..=u32::MAX),
         );
+        let extent_km = |cells: u32| f64::from(cells) * f64::from(cfg.dx_m) / 1000.0;
+        ui.colored_label(
+            ACCENT_CYAN,
+            format!(
+                "{} × {} km",
+                extent_km(cfg.domain_nx),
+                extent_km(cfg.domain_ny)
+            ),
+        );
+        ui.separator();
+        for km in [300, 600, 800, 1000] {
+            let edge = (km * 1000 / cfg.dx_m.max(1)).max(64);
+            let selected = cfg.domain_nx == edge && cfg.domain_ny == edge;
+            if ui.add(choice(&format!("{km} km"), selected)).clicked() {
+                cfg.domain_nx = edge;
+                cfg.domain_ny = edge;
+            }
+        }
     });
 }
 
@@ -708,7 +731,7 @@ fn tile_controls(
     status: &ArwenStatus,
     gpu_vram_gb: f32,
 ) -> bool {
-    section_header(ui, "ARWEN OUT-OF-CORE [tiles] TILE STREAMING");
+    section_header(ui, "TILE STREAMING");
     card_frame()
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -716,7 +739,7 @@ fn tile_controls(
             let copy = ui
                 .horizontal(|ui| {
                     for (mode, label) in [
-                        (ArwenTileMode::Auto, "Auto (Recommended)"),
+                        (ArwenTileMode::Auto, "Auto (Default)"),
                         (ArwenTileMode::On, "Force On"),
                         (ArwenTileMode::Off, "Off"),
                     ] {
@@ -734,6 +757,10 @@ fn tile_controls(
                     .inner
                 })
                 .inner;
+            if tiles.mode == ArwenTileMode::Auto {
+                ui.label("Auto streams tiles when the full domain exceeds available VRAM.");
+                ui.small("gpuwm domain --tiles auto budgets VRAM per tile, so 600+ km domains keep their full size.");
+            }
             ui.add_enabled_ui(tiles.mode == ArwenTileMode::On, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Tile size");
@@ -779,24 +806,20 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
     let resident = resident_gb(cfg.domain_nx, cfg.domain_ny);
     let known = available.is_finite() && available > 0.0;
     let live = status.running && cfg.backend == ArwenSimBackend::ExternalArwenGpuwm;
-    let streaming = if live {
-        status.tile_streaming_active
-    } else {
-        cfg.tiles.mode == ArwenTileMode::On
-            || (cfg.tiles.mode == ArwenTileMode::Auto && known && resident > available)
-    };
-    let (label, color) = if streaming {
-        let text =
-            if cfg.tiles.mode == ArwenTileMode::On && cfg.tiles.store == ArwenTileStore::Device {
-                "Tile Streaming Active · Store in VRAM"
-            } else {
-                "Tile Streaming Active -> ~2.9 GB VRAM on any NVIDIA GPU!"
-            };
-        (text, ACCENT_WARN_SMW)
+    let (label, color) = if live {
+        if status.tile_streaming_active {
+            ("Tile streaming active", ACCENT_CYAN)
+        } else {
+            ("Tile streaming inactive", TEXT_MUTED)
+        }
+    } else if cfg.tiles.mode == ArwenTileMode::On {
+        ("Tile streaming forced", ACCENT_CYAN)
     } else if !known {
         ("GPU VRAM unknown", TEXT_MUTED)
     } else if resident <= available {
         ("Fits Resident", ACCENT_WARN_FFW)
+    } else if cfg.tiles.mode == ArwenTileMode::Auto {
+        ("Auto · Will stream tiles", ACCENT_CYAN)
     } else {
         ("Exceeds VRAM · Streaming off", ACCENT_WARN_SMW)
     };
@@ -1018,11 +1041,9 @@ mod tests {
         tiles.mode = ArwenTileMode::Off;
         assert_eq!(tiles_toml(&tiles), "[tiles]\nmode = \"off\"\n");
         tiles.mode = ArwenTileMode::On;
-        tiles.store = ArwenTileStore::Device;
-        tiles.write_mode = ArwenTileWriteMode::Shadow;
         assert_eq!(
             tiles_toml(&tiles),
-            "[tiles]\nmode = \"on\"\ntile_nx = 256\ntile_ny = 256\nnbuffers = 2\nstore = \"device\"\nwrite_mode = \"shadow\"\n"
+            "[tiles]\nmode = \"on\"\ntile_nx = 128\ntile_ny = 128\nnbuffers = 1\nstore = \"host\"\nwrite_mode = \"ring\"\n"
         );
         assert!((resident_gb(1000, 500) - 16.81).abs() < 0.001);
     }
@@ -1215,6 +1236,37 @@ mod tests {
     }
 
     #[test]
+    fn regional_presets_use_grid_spacing_and_show_actual_extent() {
+        let mut app = Studio::new();
+        assert_eq!(
+            (app.cfg.domain_nx, app.cfg.domain_ny, app.cfg.dx_m),
+            (600, 600, 1000)
+        );
+        assert!(app.text().contains("600 × 600 km"));
+
+        app.click("300 km");
+        assert_eq!((app.cfg.domain_nx, app.cfg.domain_ny), (300, 300));
+        assert!(app.text().contains("Fits Resident"));
+        app.click("500 m");
+        app.cfg.domain_ny = 301;
+        assert!(app.text().contains("150 × 150.5 km"));
+        app.click("600 km");
+        assert_eq!((app.cfg.domain_nx, app.cfg.domain_ny), (1200, 1200));
+        assert!(app.text().contains("600 × 600 km"));
+
+        app.click("3 km");
+        app.click("800 km");
+        assert_eq!((app.cfg.domain_nx, app.cfg.domain_ny), (266, 266));
+        assert!(app.text().contains("798 × 798 km"));
+        app.click("Reanalysis");
+        app.click("1000 km");
+        assert_eq!((app.cfg.domain_nx, app.cfg.domain_ny), (333, 333));
+        app.cfg.dx_m = 5000;
+        app.click("300 km");
+        assert_eq!((app.cfg.domain_nx, app.cfg.domain_ny), (64, 64));
+    }
+
+    #[test]
     fn hunt_selects_forecast_and_storm_controls() {
         let mut app = Studio::new();
         app.click("Hunt 300m/100m");
@@ -1358,6 +1410,18 @@ mod tests {
     }
 
     #[test]
+    fn tile_preview_yields_to_live_streaming_status() {
+        let mut app = Studio::new();
+        let preview = app.text();
+        assert!(preview.contains("gpuwm domain --tiles auto"));
+        assert!(preview.contains("Auto · Will stream tiles"));
+        app.status.running = true;
+        assert!(app.text().contains("Tile streaming inactive"));
+        app.status.tile_streaming_active = true;
+        assert!(app.text().contains("Tile streaming active"));
+    }
+
+    #[test]
     fn tile_controls_emit_only_applicable_fields_and_toggle_export() {
         let mut app = Studio::new();
         app.click("Force On");
@@ -1368,9 +1432,9 @@ mod tests {
         let Some(CopyTilesToml(toml)) = app.click("Copy [tiles] TOML") else {
             panic!("expected tile configuration");
         };
-        assert!(toml.contains("tile_nx = 512\ntile_ny = 512\nnbuffers = 1"));
+        assert!(toml.contains("tile_nx = 512\ntile_ny = 512\nnbuffers = 2"));
         assert!(toml.contains("store = \"device\"\nwrite_mode = \"shadow\""));
-        for (label, mode) in [("Off", "off"), ("Auto (Recommended)", "auto")] {
+        for (label, mode) in [("Off", "off"), ("Auto (Default)", "auto")] {
             app.click(label);
             assert_eq!(
                 app.click("Copy [tiles] TOML"),

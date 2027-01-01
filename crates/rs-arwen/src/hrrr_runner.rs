@@ -99,6 +99,7 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
         "hunt_storms": cfg.hunt_storms,
         "scan_minutes": cfg.scan_interval_min,
         "geog": geog,
+        "tile_mode": cfg.tiles.mode.as_toml_str(),
         "tiles": format!("[tiles]{tiles}"),
     });
     // A JSON string literal prevents paths or user-entered cycles from
@@ -245,16 +246,27 @@ def patch_forecast(seconds, interval):
     FORECAST.write_bytes(text.encode("utf-8"))
 
 
+def point_extent_args():
+    extent = max(PLAN["nx"], PLAN["ny"]) * PLAN["dx_m"] / 1000
+    return ["--point-extent-km", f"{extent:g}"]
+
+
 def native_domain(cycle, seconds, interval, preview):
     if CFG["hunt"] and (not 1 <= CFG["hunt_storms"] <= 3 or
                         (CFG["hunt_minutes"] and not 10 <= CFG["hunt_minutes"] <= 180)):
         raise ValueError("Choose 1-3 storms and 10-180 minutes or Full Storm")
     lat, lon = CFG["center"]
     dx = PLAN["dx_m"] / 1000
-    extent = max(PLAN["nx"], PLAN["ny"]) * dx
-    args = [*CLI, "domain", "--point", f"{lat},{lon}", "--point-extent-km", f"{extent:g}",
-            "--root-dx", f"{dx:g}", "--source", SOURCE, "--cycle", cycle.strftime("%Y-%m-%dT%H"),
-            "--hours", str(math.ceil(seconds / 3600)), "--history-interval", str(interval)]
+    args = [*CLI, "domain", "--point", f"{lat},{lon}"]
+    if CFG["hunt"]:
+        args += point_extent_args()
+    else:
+        args += ["--grid", f"{PLAN['nx']}x{PLAN['ny']}"]
+    args += ["--root-dx", f"{dx:g}", "--source", SOURCE, "--cycle", cycle.strftime("%Y-%m-%dT%H"),
+             "--hours", str(math.ceil(seconds / 3600)), "--history-interval", str(interval)]
+    if CFG.get("tile_mode", "auto") != "off":
+        # Allow streaming without forcing the wizard to tile its smallest trial grids.
+        args += ["--tiles", "auto"]
     if CFG["suite"]:
         args += ["--physics-suite", CFG["suite"]]
     else:
@@ -409,12 +421,14 @@ def run(stage, command):
             # Retry only argparse refusals, never a forecast that started.
             if process.returncode == 2 and unsupported:
                 retry = list(command)
-                for flag in ("--transport", "--prepared-store", "--data-dir",
+                for flag in ("--grid", "--tiles", "--transport", "--prepared-store", "--data-dir",
                              "--no-soundings", "--history-compression", "--render-products"):
                     if flag not in unsupported or flag not in retry:
                         continue
                     i = retry.index(flag)
-                    if flag == "--render-products":
+                    if flag == "--grid":
+                        retry[i:i + 2] = point_extent_args()
+                    elif flag == "--render-products":
                         retry[i] = "--products"
                     else:
                         del retry[i:i + (1 if flag == "--no-soundings" else 2)]
@@ -942,10 +956,57 @@ mod tests {
         );
         assert_eq!(settings["mp"], 18);
         assert_eq!(settings["plan"]["dx_m"], 1000);
+        assert_eq!(settings["plan"]["nx"], 600);
+        assert_eq!(settings["plan"]["ny"], 600);
+        assert_eq!(settings["tile_mode"], "auto");
         assert_eq!(
             settings["tiles"],
             "[tiles]\nmode = \"auto\"\nstore = \"host\"\nwrite_mode = \"ring\"\n"
         );
+    }
+
+    #[test]
+    fn native_domain_preserves_large_tiled_grid_and_requested_tile_mode() {
+        let work = Work::new("tiled grid");
+        let package = work.0.join("gpuwm");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "__version__ = '3.1.5'").unwrap();
+        fs::write(
+            package.join("cli.py"),
+            r#"
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "domain" and "--point-extent-km" not in args
+assert args[args.index("--root-dx") + 1] == "1"
+nx, ny = args[args.index("--grid") + 1].split("x")
+tiles = args[args.index("--tiles") + 1] if "--tiles" in args else "omitted"
+Path("forecast.toml").write_text(
+    f"[shared]\ndomain_tiles = '{tiles}'\n[[domain]]\nnx = {nx}\nny = {ny}\n"
+)
+"#,
+        )
+        .unwrap();
+        let env = ArwenEnvironment {
+            python_exe: Some(python()),
+            ..Default::default()
+        };
+        for (mode, ny, expected) in [
+            (ArwenTileMode::Auto, 600, "auto"),
+            (ArwenTileMode::On, 512, "auto"),
+            (ArwenTileMode::Off, 512, "omitted"),
+        ] {
+            let mut cfg = ArwenRunConfig {
+                domain_ny: ny,
+                geog_root: work.0.display().to_string(),
+                ..Default::default()
+            };
+            cfg.tiles.mode = mode;
+            let toml = work.domain(&cfg, &env);
+            assert!(toml.contains(&format!("nx = 600\nny = {ny}\n")));
+            assert!(toml.contains(&format!("domain_tiles = '{expected}'")));
+            assert!(toml.contains(&format!("[tiles]\nmode = \"{}\"", mode.as_toml_str())));
+        }
     }
 
     #[test]
@@ -981,9 +1042,10 @@ import sys, tomllib
 from pathlib import Path
 args = sys.argv[1:]
 if args[0] == "domain":
-    assert args == ["domain", "--point", "35.3331,-97.2778", "--point-extent-km", "240",
+    assert args == ["domain", "--point", "35.3331,-97.2778", "--point-extent-km", "600",
                     "--root-dx", "1", "--source", "gfs", "--cycle", "2024-05-21T18",
-                    "--hours", "3", "--history-interval", "300", "--physics-suite", "hrrr_next",
+                    "--hours", "3", "--history-interval", "300", "--tiles", "auto",
+                    "--physics-suite", "hrrr_next",
                     "--out", "forecast.toml"], args
     Path("forecast.toml").write_text('[shared]\nphysics_suite = "hrrr_next"\nmp_physics = 900\n[[domain]]\n')
 else:
@@ -1107,6 +1169,9 @@ from pathlib import Path
 args = sys.argv[1:]
 if args[0] == "domain":
     assert args[args.index("--source") + 1] == "era5"
+    assert args[args.index("--grid") + 1] == "600x600"
+    assert args[args.index("--tiles") + 1] == "auto"
+    assert "--point-extent-km" not in args
     Path("forecast.toml").write_text(
         "[shared]\n[[domain]]\n[fetch]\nsource = 'era5'\nera5_provider = 'arco'\n"
         "[case_data]\nforcing = ['data/area/era5-combined.nc']\n"
@@ -1182,6 +1247,16 @@ config = Path("forecast.toml")
 if args[0] == "domain":
     assert args[args.index("--cycle") + 1] == "2024-05-21T18"
     assert args[-2:] == ["--out", config.name]
+    if "--tiles" in args:
+        assert args[args.index("--grid") + 1] == "600x600"
+        assert args[args.index("--tiles") + 1] == "auto"
+        print("gpuwm: error: unrecognized arguments: --tiles auto")
+        sys.exit(2)
+    if "--grid" in args:
+        print("gpuwm: error: unrecognized arguments: --grid 600x600")
+        sys.exit(2)
+    assert args[args.index("--point-extent-km") + 1] == "600"
+    assert "auto" not in args and "600x600" not in args
     config.write_text("[experiment]\nrun_seconds = 10800.0\n[shared]\n mp_physics=8\nenable_severe_diagnostics=false\n[tiles]\nmode='off'\n[[domain]]\nhistory_interval_s=3600\n")
 else:
     assert args[:6] == ["go", config.name, "--outdir", str(Path.cwd() / "run"), "--geog-root", str(Path.cwd())]
@@ -1279,8 +1354,8 @@ else:
         for line in [
             "mp_physics = 18",
             "dx = 1000.0",
-            "nx = 240",
-            "ny = ",
+            "nx = 600",
+            "ny = 600",
             "run_seconds = 1800.0",
             "history_interval_s = 300.0",
             "hours = 1",
@@ -1296,14 +1371,14 @@ else:
             assert!(work.0.join("forecast.namelist.input").is_file());
             return;
         }
-        assert!(toml.contains("ny = 240") && toml.contains("[output]\nhistory_vars = "));
+        assert!(toml.contains("[output]\nhistory_vars = "));
         let target: Value =
             serde_json::from_slice(&fs::read(work.0.join("experiment.d01-target.json")).unwrap())
                 .unwrap();
         assert_eq!(target["ref_lat"], cfg.center_lat);
         assert_eq!(target["ref_lon"], cfg.center_lon);
         let wps = fs::read_to_string(work.0.join("namelist.wps")).unwrap();
-        assert!(wps.contains("e_we") && wps.contains("= 241,"));
+        assert!(wps.contains("e_we") && wps.contains("= 601,"));
         assert!(work.0.join("experiment.namelist.input").is_file());
     }
 
@@ -1331,8 +1406,6 @@ else:
             };
             cfg.tiles.store = ArwenTileStore::Device;
             cfg.tiles.write_mode = ArwenTileWriteMode::Shadow;
-            cfg.tiles.tile_nx = 128;
-            cfg.tiles.tile_ny = 128;
             let work = Work::new(source.as_cli_str());
             let toml = work.domain(&cfg, &env);
             assert!(toml.contains(&format!("source = \"{}\"", source.as_cli_str())));
@@ -1347,7 +1420,7 @@ else:
             } else {
                 assert_eq!(
                     tiles,
-                    "mode = \"on\"\ntile_nx = 128\ntile_ny = 128\nnbuffers = 2\nstore = \"device\"\nwrite_mode = \"shadow\""
+                    "mode = \"on\"\ntile_nx = 128\ntile_ny = 128\nnbuffers = 1\nstore = \"device\"\nwrite_mode = \"shadow\""
                 );
             }
         }

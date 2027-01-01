@@ -32,13 +32,13 @@ impl<'a> From<&'a (f32, Vec<(f64, f64)>)> for ContourLineRef<'a> {
 fn contour_color(field: MesoField) -> Color32 {
     match field {
         MesoField::Mslp => TEXT_PRIMARY,
-        MesoField::SbCape => Color32::from_rgb(255, 229, 46),
+        MesoField::SbCape | MesoField::Cape03 => Color32::from_rgb(255, 229, 46),
         MesoField::MlCape => AMBER,
-        MesoField::Srh01 | MesoField::Srh03 | MesoField::Stp => PINK,
-        MesoField::Dewpoint2m => GREEN,
+        MesoField::Srh01 | MesoField::Srh03 | MesoField::Stp | MesoField::Ehi => PINK,
+        MesoField::Dewpoint2m | MesoField::Rh2m => GREEN,
         MesoField::Shear06 | MesoField::Wind10m => ACCENT_CYAN,
         MesoField::SbCin => Color32::from_rgb(132, 175, 255),
-        MesoField::Uh25 | MesoField::Temp2m => RED,
+        MesoField::Uh25 | MesoField::Temp2m | MesoField::RelVort500 => RED,
     }
 }
 

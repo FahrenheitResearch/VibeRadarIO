@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rs_core::{MercatorCamera, MesoField, MesoGrid2D, merc_norm_to_lat_lon, spc_lut_256};
+use rs_core::{MercatorCamera, MesoField, MesoGrid2D, merc_norm_to_lat_lon, sample_meso_color};
 
 use crate::volume3d::parallel;
 
@@ -185,16 +185,12 @@ pub fn render_meso_mercator_cpu(
         return elapsed();
     }
 
-    let mut lut = spc_lut_256(field);
-    for color in &mut lut {
-        color[3] = (color[3] as f32 * opacity.min(1.0)).round() as u8;
-    }
-    let (lo, hi) = field.range();
-    let scale = 254.0 / (hi - lo);
-    let clip_low = !matches!(
-        field,
-        MesoField::Temp2m | MesoField::Mslp | MesoField::SbCin
-    );
+    let opacity = opacity.min(1.0);
+    let (visible_min, visible_max) = match field {
+        _ if field.saturates_both_ends() => (f32::MIN, f32::MAX),
+        MesoField::SbCin => (f32::MIN, -15.0),
+        _ => (field.range().0, f32::MAX),
+    };
     let bounds = camera.viewport_bounds(w as f64, h as f64);
     let lons: Vec<_> = (0..w)
         .map(|x| merc_norm_to_lat_lon(bounds.mx_min + (x as f64 + 0.5) / bounds.world_px, 0.5).1)
@@ -212,19 +208,12 @@ pub fn render_meso_mercator_cpu(
                         continue;
                     };
                     let value = Cell::at(grid, i, j).sample(data);
-                    if !value.is_finite()
-                        || (clip_low && value < lo)
-                        || (field == MesoField::SbCin && value > -15.0)
-                    {
+                    if !(visible_min..=visible_max).contains(&value) {
                         continue;
                     }
-                    // Entry zero is reserved. Round CIN toward the stronger bin at
-                    // its cutoff so a visible sample cannot round to transparent.
-                    let mut index = 1 + ((value.clamp(lo, hi) - lo) * scale).round() as usize;
-                    if field == MesoField::SbCin && lut[index][3] == 0 {
-                        index -= 1;
-                    }
-                    pixel.copy_from_slice(&lut[index]);
+                    let mut color = sample_meso_color(field, value);
+                    color[3] = (color[3] as f32 * opacity).round() as u8;
+                    pixel.copy_from_slice(&color);
                 }
             });
     });
@@ -488,7 +477,6 @@ pub fn extract_meso_contours(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rs_core::sample_meso_color;
 
     fn grid(nx: usize, ny: usize) -> MesoGrid2D {
         let n = nx * ny;
@@ -516,16 +504,20 @@ mod tests {
             refl_comp_dbz: vec![],
             sbcape: vec![1000.0; n],
             mlcape: vec![],
+            cape03: vec![],
             sbcin: vec![],
             srh01: vec![],
             srh03: vec![],
             shear06_kt: vec![],
             stp: vec![],
+            ehi: vec![],
             uh25: vec![],
             t2_f: vec![],
             td2_f: vec![],
+            rh2m: vec![],
             mslp_hpa: vec![1012.0; n],
             wind10_kt: vec![],
+            vort500: vec![],
         }
     }
 
@@ -612,22 +604,72 @@ mod tests {
                     let value = (250.0 + 500.0 * u + 1000.0 * v + 2500.0 * u * v) as f32;
                     let mut expected = sample_meso_color(MesoField::SbCape, value);
                     expected[3] = (expected[3] as f32 * 0.5).round() as u8;
-                    assert!(
-                        rgba[k..k + 4]
-                            .iter()
-                            .zip(expected)
-                            .all(|(a, b)| a.abs_diff(b) <= 3)
-                    );
+                    assert_eq!(rgba[k..k + 4], expected, "at ({x}, {y})");
                 } else {
                     assert_eq!(&rgba[k..k + 4], &[0; 4]);
                 }
             }
         }
         let center = 4 * (75 * 151 + 75);
-        let mut expected = spc_lut_256(MesoField::SbCape)
-            [1 + ((1593.75_f32 - 250.0) * 254.0 / 4750.0).round() as usize];
+        let mut expected = sample_meso_color(MesoField::SbCape, 1593.75);
         expected[3] = (expected[3] as f32 * 0.5).round() as u8;
         assert_eq!(&rgba[center..center + 4], &expected);
+    }
+
+    #[test]
+    fn all_field_ramps_match_sampler_across_cutoffs_and_dryline() {
+        let mut g = grid(2, 2);
+        // At zoom 10 the two columns are exactly 4096 pixels apart.
+        // Sweep from half a span below lo to half a span above hi.
+        let camera = MercatorCamera {
+            center_lat: 0.0,
+            center_lon: 0.0,
+            zoom: 10.0,
+        };
+        g.lats = vec![-1.0, -1.0, 1.0, 1.0];
+        g.lons = vec![-2.8125, 2.8125, -2.8125, 2.8125];
+        g.lat_min = -1.0;
+        g.lat_max = 1.0;
+        g.lon_min = -2.8125;
+        g.lon_max = 2.8125;
+        let ramp = |field: MesoField| {
+            let (lo, hi) = field.range();
+            let half = (hi - lo) * 0.5;
+            [lo - half, hi + half].repeat(2)
+        };
+        g.sbcape = ramp(MesoField::SbCape);
+        g.mlcape = ramp(MesoField::MlCape);
+        g.cape03 = ramp(MesoField::Cape03);
+        g.sbcin = ramp(MesoField::SbCin);
+        g.srh01 = ramp(MesoField::Srh01);
+        g.srh03 = ramp(MesoField::Srh03);
+        g.shear06_kt = ramp(MesoField::Shear06);
+        g.stp = ramp(MesoField::Stp);
+        g.ehi = ramp(MesoField::Ehi);
+        g.uh25 = ramp(MesoField::Uh25);
+        g.t2_f = ramp(MesoField::Temp2m);
+        g.td2_f = ramp(MesoField::Dewpoint2m);
+        g.rh2m = ramp(MesoField::Rh2m);
+        g.mslp_hpa = ramp(MesoField::Mslp);
+        g.wind10_kt = ramp(MesoField::Wind10m);
+        g.vort500 = ramp(MesoField::RelVort500);
+        let mut rgba = Vec::new();
+        for &field in MesoField::ALL {
+            let (lo, hi) = field.range();
+            render_meso_mercator_cpu(&g, field, &camera, 4095, 1, 1.0, &mut rgba);
+            assert_eq!(rgba.len(), 4095 * 4);
+            for (x, pixel) in rgba.chunks_exact(4).enumerate() {
+                let value = lo + (hi - lo) * ((x as f32 - 1023.0) / 2048.0);
+                assert_eq!(
+                    pixel,
+                    sample_meso_color(field, value),
+                    "{field:?} at {value}"
+                );
+                if field == MesoField::Dewpoint2m {
+                    assert_ne!(pixel[3], 0, "dryline gap at {value} F");
+                }
+            }
+        }
     }
 
     #[test]
@@ -639,12 +681,16 @@ mod tests {
             (MesoField::SbCape, 250.0),
             (MesoField::SbCape, 6000.0),
             (MesoField::SbCape, f32::NAN),
+            (MesoField::Dewpoint2m, 10.0),
+            (MesoField::Dewpoint2m, 39.5),
+            (MesoField::Dewpoint2m, 40.0),
             (MesoField::Mslp, 950.0),
             (MesoField::SbCin, -400.0),
             (MesoField::SbCin, -15.0),
             (MesoField::SbCin, -14.99),
         ] {
             g.sbcape.fill(value);
+            g.td2_f = vec![value; 9];
             g.mslp_hpa.fill(value);
             g.sbcin = vec![value; 9];
             render_meso_mercator_cpu(&g, field, &camera(6.0), 1, 1, 1.0, &mut rgba);

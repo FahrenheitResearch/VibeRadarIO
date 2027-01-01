@@ -122,6 +122,13 @@ fn es(t_c: f32) -> f32 {
     6.112 * (17.67 * t_c / (t_c + 243.5)).exp()
 }
 
+fn relative_humidity(t_c: f32, td_c: f32) -> f32 {
+    if !t_c.is_finite() || !td_c.is_finite() {
+        return f32::NAN;
+    }
+    100.0 * (es(td_c) / es(t_c)).clamp(0.0, 1.0)
+}
+
 fn td_c(p_hpa: f32, qv: f32) -> f32 {
     let e = p_hpa * qv / (EPS + qv);
     let x = (e.max(1e-10) / 6.112).ln();
@@ -185,6 +192,21 @@ fn moist_slope(t: f32, q: f32) -> f32 {
     (RD * t + LV * q) / (CP + (LV * LV * EPS / RD) * q / (t * t))
 }
 
+// Positive area, negative area and onset of positive buoyancy, splitting
+// the trapezoid into triangles if buoyancy changes sign.
+fn buoyancy_areas(z: f32, dz: f32, b0: f32, b1: f32) -> (f32, f32, f32) {
+    if b0 < 0.0 && b1 > 0.0 {
+        let f = b0 / (b0 - b1);
+        (0.5 * b1 * dz * (1.0 - f), 0.5 * b0 * dz * f, z + dz * f)
+    } else if b0 > 0.0 && b1 < 0.0 {
+        let f = b0 / (b0 - b1);
+        (0.5 * b0 * dz * f, 0.5 * b1 * dz * (1.0 - f), z)
+    } else {
+        let area = 0.5 * (b0 + b1) * dz;
+        (area.max(0.0), area.min(0.0), z)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Parcel {
     start: Air,
@@ -195,6 +217,7 @@ struct Parcel {
     q: f32,
     b: f32,
     cape: f32,
+    cape03: f32,
     cin: f32,
 }
 
@@ -214,6 +237,7 @@ impl Parcel {
             q: start.q,
             b: G * (tv(start.t, start.q) / tv(env.t, env.q) - 1.0),
             cape: 0.0,
+            cape03: 0.0,
             cin: 0.0,
         }
     }
@@ -265,29 +289,27 @@ impl Parcel {
         self.integrate(lo.z, hi, true);
     }
 
-    // Integrate the positive and negative triangles separately across a
-    // buoyancy zero. Inhibition ends at the first LFC at or above the LCL.
+    // Inhibition ends at the first LFC at or above the LCL.
     fn integrate(&mut self, z: f32, hi: Air, saturated: bool) {
         let b0 = self.b;
         let b1 = G * (tv(self.t, self.q) / tv(hi.t, hi.q) - 1.0);
         self.b = b1;
         let dz = hi.z - z;
-        let area = 0.5 * (b0 + b1) * dz;
-        let (positive, negative, onset) = if b0 < 0.0 && b1 > 0.0 {
-            let f = b0 / (b0 - b1);
-            (0.5 * b1 * dz * (1.0 - f), 0.5 * b0 * dz * f, z + dz * f)
-        } else if b0 > 0.0 && b1 < 0.0 {
-            let f = b0 / (b0 - b1);
-            (0.5 * b0 * dz * f, 0.5 * b1 * dz * (1.0 - f), z)
-        } else {
-            (area.max(0.0), area.min(0.0), z)
-        };
+        let (positive, negative, onset) = buoyancy_areas(z, dz, b0, b1);
         if self.lfc.is_none() && (!saturated || b0 <= 0.0) {
             self.cin += negative;
         }
         if saturated && positive > 0.0 {
             self.lfc.get_or_insert(onset);
             self.cape += positive;
+            if hi.z <= 3000.0 {
+                self.cape03 = self.cape;
+            } else if z < 3000.0 {
+                // Clip the linear buoyancy profile before splitting at zero.
+                let depth = 3000.0 - z;
+                let top = lerp(b0, b1, depth / dz);
+                self.cape03 += buoyancy_areas(z, depth, b0, top).0.min(positive);
+            }
         }
     }
 }
@@ -358,6 +380,31 @@ fn vorticity(g: &ThermoColumnGrid<'_>, i: usize) -> f32 {
     (dv - du) / g.dx_m
 }
 
+// Differentiate the interpolated pressure surface once all rows are ready.
+fn fill_vort500(out: &mut MesoGrid2D) {
+    let (nx, ny, dx) = (out.nx, out.ny, out.dx_m);
+    if nx < 2 || ny < 2 {
+        return; // Leave the zero-initialized field intact.
+    }
+    let (u, v) = (&out.u500_mps, &out.v500_mps);
+    out.vort500
+        .par_chunks_mut(nx)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let south = y.saturating_sub(1);
+            let north = (y + 1).min(ny - 1);
+            let dy = (north - south) as f32 * dx;
+            let v = &v[y * nx..(y + 1) * nx];
+            for (x, value) in row.iter_mut().enumerate() {
+                let west = x.saturating_sub(1);
+                let east = (x + 1).min(nx - 1);
+                let dv_dx = (v[east] - v[west]) / ((east - west) as f32 * dx);
+                let du_dy = (u[north * nx + x] - u[south * nx + x]) / dy;
+                *value = (dv_dx - du_dy) * 1e5;
+            }
+        });
+}
+
 fn uh_segment(z0: f32, z1: f32, w0: f32, w1: f32, vort0: f32, vort1: f32) -> f32 {
     if w0 <= 0.0 && w1 <= 0.0 {
         return 0.0;
@@ -377,6 +424,10 @@ fn uh_segment(z0: f32, z1: f32, w0: f32, w1: f32, vort0: f32, vort1: f32) -> f32
     // Simpson's rule integrates the product of the linear interpolants exactly.
     let product = |f| lerp(w0, w1, f) * lerp(vort0, vort1, f);
     dz * (b - a) * (product(a) + 4.0 * product(0.5 * (a + b)) + product(b)) / 6.0
+}
+
+fn ehi(sbcape: f32, srh01: f32) -> f32 {
+    sbcape.max(0.0) * srh01.max(0.0) / 160_000.0
 }
 
 fn stp(mlcape: f32, lcl: f32, srh01: f32, shear: f32, mlcin: f32) -> f32 {
@@ -401,6 +452,7 @@ struct Column {
     uh25: f32,
     t2_f: f32,
     td2_f: f32,
+    rh2m: f32,
     mslp_hpa: f32,
     wind10_kt: f32,
     wind500: Wind,
@@ -468,6 +520,8 @@ fn analyze(g: &ThermoColumnGrid<'_>, i: usize) -> Column {
     let (rm, shear, srh01, srh03) = hodo.finish(surface, wind);
     let height = g.hgt_m[i] + s.z;
     let mean_tv = tv(s.t + 0.5 * 0.0065 * height, s.q);
+    let t2_c = s.t - K0;
+    let td2_c = td_c(s.p, s.q);
     Column {
         sb,
         ml,
@@ -477,8 +531,9 @@ fn analyze(g: &ThermoColumnGrid<'_>, i: usize) -> Column {
         shear06_kt: shear * KT,
         stp: stp(ml.cape, sb.lcl_z, srh01, shear, ml.cin),
         uh25,
-        t2_f: (s.t - K0) * 1.8 + 32.0,
-        td2_f: td_c(s.p, s.q) * 1.8 + 32.0,
+        t2_f: t2_c * 1.8 + 32.0,
+        td2_f: td2_c * 1.8 + 32.0,
+        rh2m: relative_humidity(t2_c, td2_c),
         mslp_hpa: s.p * (G * height / (RD * mean_tv)).exp(),
         wind10_kt: surface.0.hypot(surface.1) * KT,
         wind500,
@@ -523,16 +578,20 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
         refl_comp_dbz: vec![0.0; n],
         sbcape: vec![0.0; n],
         mlcape: vec![0.0; n],
+        cape03: vec![0.0; n],
         sbcin: vec![0.0; n],
         srh01: vec![0.0; n],
         srh03: vec![0.0; n],
         shear06_kt: vec![0.0; n],
         stp: vec![0.0; n],
+        ehi: vec![0.0; n],
         uh25: vec![0.0; n],
         t2_f: vec![0.0; n],
         td2_f: vec![0.0; n],
+        rh2m: vec![0.0; n],
         mslp_hpa: vec![0.0; n],
         wind10_kt: vec![0.0; n],
+        vort500: vec![0.0; n],
     };
     // Write directly into disjoint output slices, without a temporary grid
     // of parcels or a serial transpose. Reuse a 32-worker application pool.
@@ -546,10 +605,13 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
             &mut out.shear06_kt,
             &mut out.stp,
             &mut out.uh25,
+            &mut out.cape03,
+            &mut out.ehi,
         );
         let fields = (
             &mut out.t2_f,
             &mut out.td2_f,
+            &mut out.rh2m,
             &mut out.mslp_hpa,
             &mut out.wind10_kt,
             &mut out.u500_mps,
@@ -563,7 +625,9 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
             .with_min_len(32)
             .for_each(|((i, severe), fields)| {
                 let c = analyze(grid, i);
-                let (sb, ml, cin, srh1, srh3, shear, stp, uh) = severe;
+                let (sb, ml, cin, srh1, srh3, shear, stp, uh, cape03, energy_helicity) = severe;
+                *cape03 = c.sb.cape03;
+                *energy_helicity = ehi(c.sb.cape, c.srh01);
                 (*sb, *ml, *cin, *srh1, *srh3, *shear, *stp, *uh) = (
                     c.sb.cape,
                     c.ml.cape,
@@ -574,10 +638,11 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
                     c.stp,
                     c.uh25,
                 );
-                let (t, td, p, speed, u, v, dbz) = fields;
-                (*t, *td, *p, *speed, *u, *v, *dbz) = (
+                let (t, td, rh, p, speed, u, v, dbz) = fields;
+                (*t, *td, *rh, *p, *speed, *u, *v, *dbz) = (
                     c.t2_f,
                     c.td2_f,
+                    c.rh2m,
                     c.mslp_hpa,
                     c.wind10_kt,
                     c.wind500.0,
@@ -585,6 +650,7 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
                     c.refl,
                 );
             });
+        fill_vort500(&mut out);
     };
     static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         rayon::ThreadPoolBuilder::new()
@@ -845,6 +911,126 @@ mod tests {
     }
 
     #[test]
+    fn rh2m_handles_saturated_dry_and_invalid_inputs() {
+        supercell(3, 1, 10, |g| {
+            let g = ThermoColumnGrid {
+                t2_k: &[303.15; 3],
+                q2_kgkg: &[
+                    saturation_q(1000.0, 303.15),
+                    saturation_q(1000.0, 263.15),
+                    saturation_q(1000.0, 305.15),
+                ],
+                ..g
+            };
+            let m = compute_meso_grid(&g);
+            close(m.rh2m[0], 100.0, 0.001);
+            // At 30 C with a -10 C dewpoint, e is about 2.87 of 42.46 hPa.
+            close(m.rh2m[1], 6.75, 0.01);
+            assert_eq!(m.rh2m[2], 100.0);
+        });
+        assert!(relative_humidity(f32::NAN, 0.0).is_nan());
+        assert!(relative_humidity(25.0, f32::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn cape03_and_ehi_use_surface_parcel_and_low_level_helicity() {
+        supercell(4, 3, 49, |g| {
+            let m = compute_meso_grid(&g);
+            for i in 0..g.nx * g.ny {
+                assert!(m.cape03[i] > 0.0 && m.cape03[i] < m.sbcape[i]);
+                assert!(m.srh01[i] > 0.0);
+                assert_eq!(m.ehi[i], m.sbcape[i] * m.srh01[i] / 160_000.0);
+            }
+        });
+        for bad in [-10.0, f32::NAN] {
+            assert_eq!(ehi(bad, 150.0), 0.0);
+            assert_eq!(ehi(2400.0, bad), 0.0);
+            assert_eq!(ehi(bad, bad), 0.0);
+        }
+    }
+
+    #[test]
+    fn cape03_clips_buoyancy_before_integrating_positive_area() {
+        let s = Air {
+            z: 2000.0,
+            p: 800.0,
+            t: 280.0,
+            q: 0.0,
+        };
+        // The layer spans 2–4 km. Test a trapezoid and zero crossings
+        // on either side of 3 km, in both directions.
+        for (b0, b1, below, total) in [
+            (0.1, 0.3, 150.0, 400.0),
+            (-0.1, 0.3, 25.0, 225.0),
+            (-0.3, 0.1, 0.0, 25.0),
+            (0.1, -0.3, 25.0, 25.0),
+            (0.3, -0.1, 200.0, 225.0),
+        ] {
+            let mut parcel = Parcel::new(s, s);
+            parcel.b = b0;
+            let hi = Air {
+                z: 4000.0,
+                t: s.t / (1.0 + b1 / G),
+                ..s
+            };
+            parcel.integrate(s.z, hi, true);
+            close(parcel.cape03, below, 0.002);
+            close(parcel.cape, total, 0.002);
+            assert!(parcel.cape03 <= parcel.cape);
+        }
+    }
+
+    #[test]
+    fn vort500_solid_body_rotation_including_edges_and_corners() {
+        for (nx, ny) in [(5, 4), (2, 2), (1, 4), (5, 1)] {
+            supercell(nx, ny, 3, |g| {
+                let omega = 0.001;
+                let dx = 2000.0;
+                let mut u = Vec::new();
+                let mut v = Vec::new();
+                for _ in 0..g.nz {
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            u.push(-omega * dx * y as f32);
+                            v.push(omega * dx * x as f32);
+                        }
+                    }
+                }
+                let m = compute_meso_grid(&ThermoColumnGrid {
+                    dx_m: dx,
+                    u_mps: &u,
+                    v_mps: &v,
+                    ..g
+                });
+                let expected = if nx < 2 || ny < 2 {
+                    0.0
+                } else {
+                    2.0 * omega * 1e5
+                };
+                assert_eq!(m.vort500, vec![expected; nx * ny]);
+            });
+        }
+    }
+
+    #[test]
+    fn vort500_centers_interior_differences_for_quadratic_winds() {
+        supercell(3, 3, 2, |g| {
+            // v = x² and u = -y² in grid coordinates. Each axis contributes
+            // differences of 1, 2, 3 m/s per grid spacing.
+            let m = compute_meso_grid(&ThermoColumnGrid {
+                u_mps: &[0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -4.0, -4.0, -4.0].repeat(2),
+                v_mps: &[0.0, 1.0, 4.0].repeat(6),
+                ..g
+            });
+            for y in 0..3 {
+                for x in 0..3 {
+                    close(m.vort500[3 * y + x], (x + y + 2) as f32 * 100.0, 0.0001);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn bolton_and_parcel_temperatures() {
         close(es(0.0), 6.112, 0.0001);
         close(es(20.0), 23.369, 0.001);
@@ -1013,6 +1199,7 @@ mod tests {
             assert!(s.lfc_m.is_nan());
             assert_eq!((s.sbcape, s.mlcape, s.stp), (0.0, 0.0, 0.0));
             let m = compute_meso_grid(&g);
+            assert_eq!((m.cape03[0], m.ehi[0]), (0.0, 0.0));
             // 500 hPa is the geometric mean of 625 and 400 hPa.
             close(m.u500_mps[0], 15.0, 0.0001);
             close(m.v500_mps[0], -1.0, 0.0001);

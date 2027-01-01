@@ -9,7 +9,7 @@ use rs_core::{BackendTelemetry, CompactFrame, Product, RenderMode};
 use rs_ingest::find_site;
 use rs_map::BasemapStyle;
 
-use crate::state::{DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
+use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
 use crate::theme::{
     ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_WARN_SVR, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS,
     BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, card_frame, kv_row,
@@ -54,7 +54,16 @@ pub fn draw_top_bar(
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_centered(|ui| {
                 let width = ui.available_width();
-                let site = format_site_pill(&state.current_site_id);
+                let compact = state.comparing() && width < 1210.0;
+                if compact {
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                }
+                let site = if compact {
+                    state.current_site_id.clone()
+                } else {
+                    format_site_pill(&state.current_site_id)
+                };
                 if ui
                     .add(
                         compact_button(&site, state.site_picker.open, ACCENT_CYAN)
@@ -110,6 +119,9 @@ pub fn draw_top_bar(
                             .clicked()
                         {
                             state.view_mode = mode;
+                            if mode != ViewMode::Map2D {
+                                state.set_layout(state.layout);
+                            }
                         }
                     }
                 });
@@ -149,7 +161,8 @@ pub fn draw_top_bar(
                 if studio.clicked() {
                     state.arwen_modal_open = !state.arwen_modal_open;
                 }
-                if width > 1040.0
+                let ruler_threshold = if state.comparing() { 1230.0 } else { 1040.0 };
+                if width > ruler_threshold
                     && ui
                         .add(compact_button("RULER", state.ruler.active, ACCENT_CYAN))
                         .on_hover_text("Measure distance and bearing (R)")
@@ -163,15 +176,45 @@ pub fn draw_top_bar(
                     for &layout in PaneLayout::ALL {
                         let code = layout.pane_count().to_string();
                         if ui
-                            .add(segment(&code, state.layout == layout))
+                            .add(segment(&code, !state.comparing() && state.layout == layout))
                             .on_hover_text(format!("{} pane ({code})", layout.label()))
                             .clicked()
                         {
-                            state.layout = layout;
-                            state.active_pane = state.active_pane.min(layout.pane_count() - 1);
+                            state.set_layout(layout);
                         }
                     }
                 });
+
+                if ui
+                    .add(
+                        compact_button("Compare", state.comparing(), ACCENT_CYAN).corner_radius(12),
+                    )
+                    .on_hover_text("Compare observed and simulated radar (C)")
+                    .clicked()
+                {
+                    state.toggle_compare_mode();
+                }
+                if state.comparing() {
+                    segmented(ui, |ui| {
+                        for (mode, label) in [
+                            (CompareMode::SideBySide, "Split"),
+                            (CompareMode::Swipe, "Swipe"),
+                        ] {
+                            if ui.add(segment(label, state.compare_mode == mode)).clicked() {
+                                state.compare_mode = mode;
+                            }
+                        }
+                    });
+                    if ui
+                        .add(compact_button("Match NEXRAD", false, ACCENT_CYAN))
+                        .on_hover_text(
+                            "Fetch real NEXRAD scans matching the ArWen simulation window",
+                        )
+                        .clicked()
+                    {
+                        commands.push(UiCommand::FetchMatchingObsForSim);
+                    }
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -184,6 +227,9 @@ pub fn draw_top_bar(
                         .clicked()
                     {
                         state.show_right_drawer = !state.show_right_drawer;
+                    }
+                    if ui.available_width() < 112.0 {
+                        return;
                     }
                     let using_cuda =
                         cctx.telemetry.cuda_available && state.render_mode == RenderMode::CudaPtx;
@@ -443,6 +489,9 @@ pub fn draw_bottom_transport(
                 };
 
                 let source_badge = match (state.feed_mode, cctx.frame) {
+                    (_, Some(frame)) if state.comparing() => {
+                        if frame.is_arwen_model() { "SIM" } else { "OBS" }.to_owned()
+                    }
                     (DataFeedMode::Archive, Some(frame)) => frame
                         .vcp
                         .map(|vcp| format!("VCP {vcp}"))
@@ -583,14 +632,19 @@ pub fn draw_right_drawer(
 fn draw_products_section(ui: &mut Ui, state: &mut UiState) {
     ui.horizontal(|ui| {
         section_header(ui, "PRODUCTS");
-        let pane_count = state.layout.pane_count();
+        let pane_count = state.pane_count();
         if pane_count > 1 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for idx in (0..pane_count).rev() {
                     let active = state.active_pane == idx;
+                    let label = if state.comparing() {
+                        ["OBS", "SIM"][idx].to_owned()
+                    } else {
+                        format!("P{}", idx + 1)
+                    };
                     let btn = egui::Button::new(
-                        RichText::new(format!("P{}", idx + 1))
+                        RichText::new(label)
                             .font(FontId::new(10.0, FontFamily::Monospace))
                             .strong()
                             .color(if active { ACCENT_CYAN } else { TEXT_MUTED }),
@@ -1286,7 +1340,7 @@ fn format_thousands(n: u64) -> String {
     let len = s.len();
     let mut out = String::with_capacity(len + len / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1311,6 +1365,77 @@ mod tests {
     }
 
     #[test]
+    fn comparison_controls_fit_and_dispatch_at_minimum_width() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 620.0));
+        let mut state = UiState::default();
+        let mping = rs_map::MpingManager::new();
+        let mut style = BasemapStyle::VectorOnly;
+        let mut commands = Vec::new();
+        let mut click = |state: &mut UiState, label: &str| {
+            let mut tick = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let context = ChromeContext {
+                            frame: None,
+                            frame_count: 0,
+                            ram_bytes: 0,
+                            telemetry: &Default::default(),
+                            basemap_style: &mut style,
+                            alert_count: 0,
+                            detection_count: 0,
+                            alerts_updating: false,
+                            arwen_running: true,
+                            meso_ready: false,
+                            mping: &mping,
+                        };
+                        draw_top_bar(ui, state, &context, &mut commands);
+                    },
+                )
+            };
+            let output = tick(vec![]);
+            let mut target = None;
+            for shape in output.shapes {
+                if let egui::epaint::Shape::Text(text) = shape.shape {
+                    let rect = text.visual_bounding_rect();
+                    assert!(screen.contains_rect(rect), "clipped {}", text.galley.text());
+                    if text.galley.text() == label {
+                        target = Some(rect.center());
+                    }
+                }
+            }
+            let pos = target.unwrap_or_else(|| panic!("missing {label}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            tick(vec![
+                egui::Event::PointerMoved(pos),
+                button(true),
+                button(false),
+            ]);
+        };
+        click(&mut state, "Compare");
+        assert_eq!(state.compare_mode, CompareMode::SideBySide);
+        click(&mut state, "Swipe");
+        assert_eq!(state.compare_mode, CompareMode::Swipe);
+        click(&mut state, "Match NEXRAD");
+        click(&mut state, "Split");
+        assert_eq!(state.compare_mode, CompareMode::SideBySide);
+        click(&mut state, "Compare");
+        assert_eq!(state.compare_mode, CompareMode::Off);
+        assert_eq!(commands, [UiCommand::FetchMatchingObsForSim]);
+    }
+
+    #[test]
     fn chrome_renders_empty_and_cuda_states_without_panicking() {
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
@@ -1329,9 +1454,11 @@ mod tests {
             ..Default::default()
         };
         let mut style = BasemapStyle::VectorOnly;
-        let mut state = UiState::default();
-        state.layout = PaneLayout::Quad;
-        state.loop_mode = LoopMode::Rock;
+        let mut state = UiState {
+            layout: PaneLayout::Quad,
+            loop_mode: LoopMode::Rock,
+            ..Default::default()
+        };
         let mut cmds = Vec::new();
 
         let out = ctx.run_ui(raw_input.clone(), |ui| {

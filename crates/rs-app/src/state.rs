@@ -15,6 +15,14 @@ pub enum ViewMode {
     Split2D3D,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum CompareMode {
+    #[default]
+    Off,
+    SideBySide,
+    Swipe,
+}
+
 /// Multi-pane synchronized viewport arrangement (RadarScope Pro Single / Dual / Quad).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum PaneLayout {
@@ -180,6 +188,10 @@ pub struct SitePickerState {
 #[derive(Clone, Debug)]
 pub struct UiState {
     pub layout: PaneLayout,
+    pub compare_mode: CompareMode,
+    pub compare_swipe_pos: f32,
+    pub compare_obs_product: Product,
+    pub compare_sim_product: Product,
     pub pane_products: [Product; 4],
     pub active_pane: usize,
     pub target_tilt_deg: f32,
@@ -226,6 +238,10 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             layout: PaneLayout::Single,
+            compare_mode: CompareMode::Off,
+            compare_swipe_pos: 0.5,
+            compare_obs_product: Product::Reflectivity,
+            compare_sim_product: Product::CompositeReflectivity,
             pane_products: Product::QUAD_DEFAULTS,
             active_pane: 0,
             target_tilt_deg: 0.5,
@@ -271,6 +287,42 @@ impl Default for UiState {
 }
 
 impl UiState {
+    pub fn comparing(&self) -> bool {
+        self.compare_mode != CompareMode::Off
+    }
+
+    pub fn toggle_compare_mode(&mut self) {
+        if self.comparing() {
+            self.set_layout(self.layout);
+        } else {
+            self.compare_mode = CompareMode::SideBySide;
+            self.active_pane = self.active_pane.min(1);
+            self.view_mode = ViewMode::Map2D;
+        }
+    }
+
+    pub fn set_layout(&mut self, layout: PaneLayout) {
+        self.compare_mode = CompareMode::Off;
+        self.layout = layout;
+        self.active_pane = self.active_pane.min(layout.pane_count() - 1);
+    }
+
+    pub fn pane_count(&self) -> usize {
+        if self.comparing() {
+            2
+        } else {
+            self.layout.pane_count()
+        }
+    }
+
+    pub fn pane_product(&self, idx: usize) -> Product {
+        match (self.comparing(), idx) {
+            (true, 0) => self.compare_obs_product,
+            (true, _) => self.compare_sim_product,
+            _ => self.pane_products[idx.min(self.pane_products.len() - 1)],
+        }
+    }
+
     pub fn toggle_renderer(&mut self) {
         self.renderer_user_selected = true;
         self.render_mode = match self.render_mode {
@@ -328,15 +380,18 @@ impl UiState {
     /// Product currently selected in the focused pane.
     #[inline]
     pub fn active_product(&self) -> Product {
-        let idx = self.active_pane.min(self.pane_products.len() - 1);
-        self.pane_products[idx]
+        self.pane_product(self.active_pane)
     }
 
     /// Assign a product to the focused pane.
     #[inline]
     pub fn set_active_product(&mut self, product: Product) {
         let idx = self.active_pane.min(self.pane_products.len() - 1);
-        self.pane_products[idx] = product;
+        match (self.comparing(), idx) {
+            (true, 0) => self.compare_obs_product = product,
+            (true, _) => self.compare_sim_product = product,
+            _ => self.pane_products[idx] = product,
+        }
     }
 
     /// Clamped playback FPS in `1.0..=120.0`.
@@ -406,6 +461,7 @@ impl UiState {
 pub enum UiCommand {
     SelectSite(String),
     FetchLiveNow,
+    FetchMatchingObsForSim,
     FetchRecentLoop(usize),
     FetchArchiveWindow {
         site_id: String,

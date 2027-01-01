@@ -2,7 +2,7 @@
 //! live CUDA PTX / CPU Rayon backend switching, per-pane GPU texture caching,
 //! async background data ingest, RTX VRAM preloading, and signature detection.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +68,8 @@ pub struct PaneTextureSlot {
 
 /// Asynchronous events sent from background ingest / VRAM preload workers back to the UI thread.
 enum EngineEvent {
+    ObsCompareFrame(Arc<CompactFrame>),
+    ObsCompareDone(String),
     ReplaceFrames {
         frames: Vec<Arc<CompactFrame>>,
         status: String,
@@ -133,6 +135,64 @@ fn update_texture(
 
 type Analysis = (Arc<MesoGrid2D>, Arc<WrfFullState3D>);
 
+/// This receiver is independent of the running feed. Replacing it also discards
+/// queued results from a superseded window, even if a download is still in flight.
+struct ObsRequest {
+    rx: Receiver<EngineEvent>,
+    cancel: Arc<AtomicBool>,
+    received: bool,
+}
+
+impl Drop for ObsRequest {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+enum ObsWindow {
+    Live,
+    Archive(DateTime<Utc>, DateTime<Utc>),
+}
+
+impl ObsWindow {
+    fn for_sim(sim: &FrameRing, cfg: &ArwenRunConfig) -> Result<(String, Self), String> {
+        let frames = sim.frames();
+        let site = frames
+            .first()
+            .map(|f| f.site_id.trim())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(cfg.site_id.trim());
+        if site.is_empty() {
+            return Err("Choose a NEXRAD site in ArWen Studio".into());
+        }
+        let site = rs_ingest::find_site(site)
+            .map(|s| s.code.clone())
+            .unwrap_or_else(|| site.to_ascii_uppercase());
+        let cycle = cfg.reanalysis_cycle_utc.trim();
+        let window = if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
+            let pad = chrono::Duration::minutes(15);
+            Self::Archive(first.timestamp_utc - pad, last.timestamp_utc + pad)
+        } else if cycle.eq_ignore_ascii_case("latest") {
+            Self::Live
+        } else {
+            let start = chrono::NaiveDateTime::parse_from_str(cycle, "%Y-%m-%d %H:%MZ")
+                .map_err(|_| "Enter the ArWen cycle as YYYY-MM-DD HH:MMZ")?
+                .and_utc();
+            let duration =
+                chrono::Duration::try_seconds((cfg.duration_hours * 3600.0).round() as i64)
+                    .filter(|d| *d > chrono::Duration::zero())
+                    .ok_or("Invalid ArWen duration")?;
+            Self::Archive(
+                start,
+                start
+                    .checked_add_signed(duration)
+                    .ok_or("Invalid ArWen window")?,
+            )
+        };
+        Ok((site, window))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct MesoCacheKey {
     grid_id: u64,
@@ -157,6 +217,11 @@ impl Drop for AtomicFlagGuard {
 /// basemap tiles, NWS warnings, CUDA VRAM preloading, and severe-weather signature detection.
 pub struct RadarEngine {
     pub ring: FrameRing,
+    pub obs_ring: FrameRing,
+    pub sim_ring: FrameRing,
+    obs_request: Option<ObsRequest>,
+    // Keep 2D fields for scrubbing, but only one full 3D sounding volume.
+    sim_grids: VecDeque<(u64, Arc<MesoGrid2D>)>,
     pub cuda: Option<Arc<CudaEngine>>,
     pub cuda_init_error: Option<String>,
     pub tile_manager: Arc<TileManager>,
@@ -292,6 +357,7 @@ impl RadarEngine {
         }
 
         let mut ring = FrameRing::new(FRAME_RING_CAPACITY);
+        let mut obs_ring = FrameRing::new(FRAME_RING_CAPACITY);
         let env_seed = std::env::var(SEED_ENV_VAR).ok();
         if let Some(ref p) = env_seed
             && Path::new(p).is_file()
@@ -305,6 +371,7 @@ impl RadarEngine {
                 frame.site_id,
                 frame.timestamp_utc.format("%Y-%m-%d %H:%MZ"),
             );
+            obs_ring.push_chronological(frame.clone());
             ring.push_chronological(frame);
         } else {
             state.current_site_id = DEFAULT_SITE_ID.into();
@@ -345,6 +412,10 @@ impl RadarEngine {
             background_tx,
             background_rx,
             ring,
+            obs_ring,
+            sim_ring: FrameRing::new(FRAME_RING_CAPACITY),
+            obs_request: None,
+            sim_grids: VecDeque::new(),
             cuda: None,
             cuda_init_error,
             tile_manager,
@@ -483,10 +554,124 @@ impl RadarEngine {
             });
     }
 
+    /// In comparison the simulation is the playback clock, even after a feed switch.
+    pub fn timeline(&self, state: &UiState) -> &FrameRing {
+        if !state.comparing() {
+            &self.ring
+        } else if self.sim_ring.is_empty() {
+            &self.obs_ring
+        } else {
+            &self.sim_ring
+        }
+    }
+
+    pub fn compare_frame_pair(
+        &self,
+        state: &UiState,
+    ) -> (
+        Option<Arc<CompactFrame>>,
+        Option<Arc<CompactFrame>>,
+        Option<f64>,
+    ) {
+        let active = |ring: &FrameRing| {
+            ring.get(state.current_frame_idx.min(ring.len().saturating_sub(1)))
+                .cloned()
+        };
+        let Some(sim) = active(&self.sim_ring) else {
+            return (active(&self.obs_ring), None, None);
+        };
+        // The chronological ring brackets the valid time. Prefer the earlier
+        // observation when the two distances are exactly equal.
+        let frames = self.obs_ring.frames();
+        let i = frames.partition_point(|f| f.timestamp_utc < sim.timestamp_utc);
+        let obs = frames[..i]
+            .last()
+            .into_iter()
+            .chain(frames.get(i))
+            .min_by_key(|f| (sim.timestamp_utc - f.timestamp_utc).abs())
+            .cloned();
+        let delta = obs
+            .as_ref()
+            .map(|f| (sim.timestamp_utc - f.timestamp_utc).num_seconds() as f64 / 60.0);
+        (obs, Some(sim), delta)
+    }
+
+    /// Pane-specific actions (tilt, RHI, export) follow focus, independently
+    /// of the simulation clock used by playback and the model overlays.
+    pub fn focused_frame(&self, state: &UiState) -> Option<Arc<CompactFrame>> {
+        if !state.comparing() {
+            return self.current_frame(state).cloned();
+        }
+        let (obs, sim, _) = self.compare_frame_pair(state);
+        if state.active_pane == 0 { obs } else { sim }
+    }
+
+    pub fn fetch_matching_obs_for_sim(&mut self, state: &mut UiState) {
+        let (site, window) = match ObsWindow::for_sim(&self.sim_ring, &state.arwen_config) {
+            Ok(request) => request,
+            Err(message) => {
+                state.status_banner = message;
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.obs_request = Some(ObsRequest {
+            rx,
+            cancel: cancel.clone(),
+            received: false,
+        });
+        state.status_banner = format!("Matching {site} NEXRAD scans to ArWen…");
+        let ctx = self.repaint_ctx.clone();
+        let worker = thread::Builder::new()
+            .name("rs-compare-nexrad".into())
+            .spawn(move || {
+                let publish = |frame| {
+                    if !cancel.load(Ordering::Acquire) {
+                        let _ = tx.send(EngineEvent::ObsCompareFrame(frame));
+                        ctx.request_repaint();
+                    }
+                };
+                let result = match window {
+                    ObsWindow::Archive(start, end) => rs_ingest::fetch_archive_window_parallel(
+                        &site,
+                        start,
+                        end,
+                        60,
+                        None,
+                        &cancel,
+                        |frame, _| publish(frame),
+                    )
+                    .map(|frames| frames.len()),
+                    ObsWindow::Live => {
+                        let live = match rs_ingest::find_site(&site) {
+                            Some(s) => rs_ingest::fetch_live_site(s, None),
+                            None => rs_ingest::fetch_live_us_latest(&site, None),
+                        };
+                        live.map(|frame| {
+                            publish(frame);
+                            1
+                        })
+                    }
+                };
+                let status = match result {
+                    Ok(n) => format!("{site} · {n} matching NEXRAD scans"),
+                    Err(err) => format!("Could not match {site} NEXRAD scans: {err}"),
+                };
+                let _ = tx.send(EngineEvent::ObsCompareDone(status));
+                ctx.request_repaint();
+            });
+        if let Err(err) = worker {
+            self.obs_request = None;
+            state.status_banner = format!("Could not start NEXRAD matching: {err}");
+        }
+    }
+
     /// Currently displayed radar frame, if the ring is non-empty.
     #[inline]
     pub fn current_frame(&self, state: &UiState) -> Option<&Arc<CompactFrame>> {
-        self.ring.get(state.current_frame_idx)
+        let ring = self.timeline(state);
+        ring.get(state.current_frame_idx.min(ring.len().saturating_sub(1)))
     }
 
     /// Look up the cached texture slot for `pane_idx` (`0..4`).
@@ -519,14 +704,35 @@ impl RadarEngine {
     /// Drain background worker events without blocking the UI thread and schedule quiet
     /// 20-second LIVE chunk refreshes when `DataFeedMode::Live` is active.
     pub fn poll_events(&mut self, state: &mut UiState) {
-        while let Ok(event) = self.rx_events.try_recv() {
+        while let Some(event) = self
+            .rx_events
+            .try_recv()
+            .ok()
+            .or_else(|| self.obs_request.as_ref()?.rx.try_recv().ok())
+        {
             match event {
+                EngineEvent::ObsCompareFrame(frame) => {
+                    // Retain existing observations if the new window fails to load.
+                    if let Some(request) = &mut self.obs_request
+                        && !request.received
+                    {
+                        self.obs_ring.clear();
+                        request.received = true;
+                    }
+                    self.obs_ring.push_chronological(frame);
+                }
+                EngineEvent::ObsCompareDone(status) => {
+                    self.obs_request = None;
+                    state.status_banner = status;
+                }
                 EngineEvent::ArwenScan {
                     frame,
                     analysis,
                     lead,
                 } => {
                     state.current_site_id.clone_from(&frame.site_id);
+                    let frame_id = frame.id;
+                    self.sim_ring.push_chronological(frame.clone());
                     state.current_frame_idx = self.ring.push_chronological(frame);
                     self.arwen_status.sim_lead_minutes = lead;
                     self.arwen_status.frames_generated += 1;
@@ -536,6 +742,7 @@ impl RadarEngine {
                             state.meso_bar_open = true;
                         }
                         self.arwen_status.meso_ready = true;
+                        self.remember_grid(frame_id, grid.clone());
                         self.current_meso_grid = Some(grid);
                         self.current_wrf_state = Some(wrf);
                     }
@@ -570,6 +777,7 @@ impl RadarEngine {
                     focus_site,
                     jump_to_last,
                 } => {
+                    self.obs_ring.replace_all(frames.clone());
                     self.ring.replace_all(frames);
                     self.detection_cache_key = None;
                     if self.ring.is_empty() {
@@ -595,19 +803,22 @@ impl RadarEngine {
                     clear_ring_first,
                 } => {
                     if clear_ring_first {
+                        self.obs_ring.clear();
                         self.ring.clear();
                         self.invalidate_render_caches();
                         state.current_frame_idx = 0;
                     }
                     let was_empty = self.ring.is_empty();
+                    self.obs_ring.push_chronological(frame.clone());
                     let idx = self.ring.push_chronological(frame);
-                    if jump_to_new || was_empty {
-                        state.current_frame_idx = idx;
-                    } else if idx <= state.current_frame_idx {
-                        state.current_frame_idx =
-                            (state.current_frame_idx + 1).min(self.ring.len().saturating_sub(1));
-                    } else if state.current_frame_idx >= self.ring.len() {
-                        state.current_frame_idx = self.ring.len().saturating_sub(1);
+                    // Incoming live scans must not advance the simulation clock.
+                    if !state.comparing() || self.sim_ring.is_empty() {
+                        if jump_to_new || was_empty {
+                            state.current_frame_idx = idx;
+                        } else if idx <= state.current_frame_idx {
+                            state.current_frame_idx =
+                                (state.current_frame_idx + 1).min(self.ring.len() - 1);
+                        }
                     }
                     if self.auto_play_armed && self.ring.len() >= 8 {
                         state.playing = true;
@@ -631,11 +842,9 @@ impl RadarEngine {
             }
         }
 
-        if self.ring.is_empty() {
-            state.current_frame_idx = 0;
-        } else if state.current_frame_idx >= self.ring.len() {
-            state.current_frame_idx = self.ring.len() - 1;
-        }
+        state.current_frame_idx = state
+            .current_frame_idx
+            .min(self.timeline(state).len().saturating_sub(1));
 
         while let Ok(result) = self.background_rx.try_recv() {
             match result {
@@ -648,11 +857,9 @@ impl RadarEngine {
                     if state.render_mode == RenderMode::CudaPtx {
                         self.invalidate_render_caches();
                         self.meso_cache_key = None;
-                        if let Some(frame) = self.current_frame(state).cloned()
-                            && let Some(i) = frame.sweep_index_for(
-                                state.pane_products[state.active_pane],
-                                state.target_tilt_deg,
-                            )
+                        if let Some(frame) = self.focused_frame(state)
+                            && let Some(i) =
+                                frame.sweep_index_for(state.active_product(), state.target_tilt_deg)
                         {
                             thread::spawn(move || {
                                 let _ = cuda.preload_sweep(frame.id, i, &frame.sweeps[i]);
@@ -733,6 +940,7 @@ impl RadarEngine {
     /// Execute a UI command without ever blocking the main render loop.
     pub fn execute_command(&mut self, cmd: UiCommand, state: &mut UiState, ctx: &egui::Context) {
         match cmd {
+            UiCommand::FetchMatchingObsForSim => self.fetch_matching_obs_for_sim(state),
             UiCommand::StartArwenSim => self.start_arwen(state),
             UiCommand::StopArwenSim => {
                 if self.arwen_status.running {
@@ -792,7 +1000,7 @@ impl RadarEngine {
                 state.sounding_open = false;
             }
             UiCommand::ExportCurrentFrameNc => {
-                let Some(frame) = self.current_frame(state).cloned() else {
+                let Some(frame) = self.focused_frame(state) else {
                     state.status_banner = "No scan loaded to export".into();
                     return;
                 };
@@ -860,6 +1068,7 @@ impl RadarEngine {
                     .unwrap_or_else(|| site_query.trim().to_ascii_uppercase());
 
                 self.ring.clear();
+                self.obs_ring.clear();
                 self.invalidate_render_caches();
                 state.current_frame_idx = 0;
                 state.loading_progress = Some((
@@ -958,6 +1167,7 @@ impl RadarEngine {
 
                 let capped_frames = max_frames.clamp(1, self.ring.capacity_limit());
                 self.ring.clear();
+                self.obs_ring.clear();
                 self.invalidate_render_caches();
                 state.current_frame_idx = 0;
                 state.loading_progress = Some((
@@ -1228,11 +1438,7 @@ impl RadarEngine {
             }
 
             UiCommand::JumpToFrame(idx) => {
-                if self.ring.is_empty() {
-                    state.current_frame_idx = 0;
-                } else {
-                    state.current_frame_idx = idx.min(self.ring.len() - 1);
-                }
+                state.current_frame_idx = idx.min(self.timeline(state).len().saturating_sub(1));
             }
         }
     }
@@ -1252,12 +1458,34 @@ impl RadarEngine {
         state.sounding_open = false;
     }
 
+    fn remember_grid(&mut self, frame_id: u64, grid: Arc<MesoGrid2D>) {
+        // Each snapshot has 16 scalar fields and 7 coordinate / wind / radar arrays.
+        // Bound history by memory, allowing at least the newest grid at any resolution.
+        const MAX_CELLS: usize = (512 * 1024 * 1024) / (23 * size_of::<f32>());
+        self.sim_grids.push_back((frame_id, grid));
+        let mut cells: usize = self.sim_grids.iter().map(|(_, g)| g.nx * g.ny).sum();
+        while self.sim_grids.len() > 1 && cells > MAX_CELLS {
+            if let Some((_, old)) = self.sim_grids.pop_front() {
+                cells -= old.nx * old.ny;
+            }
+        }
+    }
+
+    pub fn grid_for_frame(&self, state: &UiState) -> Option<&Arc<MesoGrid2D>> {
+        let frame = self.current_frame(state)?;
+        self.sim_grids
+            .iter()
+            .rev()
+            .find(|(id, grid)| *id == frame.id && grid.timestamp_utc == frame.timestamp_utc)
+            .map(|(_, grid)| grid)
+    }
+
     // Keep only the latest full 3D volume. Never pair it with a different valid time.
     pub fn analysis_matches_frame(&self, state: &UiState) -> bool {
         self.current_meso_grid
             .as_ref()
-            .zip(self.current_frame(state))
-            .is_some_and(|(grid, frame)| grid.timestamp_utc == frame.timestamp_utc)
+            .zip(self.grid_for_frame(state))
+            .is_some_and(|(latest, selected)| latest.id == selected.id)
     }
 
     pub fn meso_fill(&self) -> Option<(egui::TextureId, ViewportBounds)> {
@@ -1270,13 +1498,14 @@ impl RadarEngine {
     }
 
     pub fn ensure_meso_layers(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
-        let Some(grid) = self.current_meso_grid.as_ref() else {
+        let Some(grid) = self.grid_for_frame(state).cloned() else {
             return;
         };
-        if !state.meso.enabled || !self.analysis_matches_frame(state) {
+        if !state.meso.enabled {
             return;
         }
-        let (width, height) = (size.0.clamp(1, 2560), size.1.clamp(1, 1600));
+        let (max_w, max_h) = Self::map_texture_limits(ctx, state);
+        let (width, height) = (size.0.clamp(1, max_w), size.1.clamp(1, max_h));
         let key = MesoCacheKey {
             grid_id: grid.id,
             camera: state.camera,
@@ -1304,7 +1533,7 @@ impl RadarEngine {
                     && let Some(cuda) = &self.cuda
                 {
                     cuda.render_meso_mercator(
-                        grid,
+                        &grid,
                         field,
                         &key.camera,
                         width,
@@ -1318,7 +1547,7 @@ impl RadarEngine {
                 };
                 self.last_meso_us = gpu_time.unwrap_or_else(|| {
                     rs_cpu::render_meso_mercator_cpu(
-                        grid,
+                        &grid,
                         field,
                         &key.camera,
                         width,
@@ -1343,7 +1572,7 @@ impl RadarEngine {
         // Isolines are geographic and survive camera movement and opacity edits.
         if prev.is_none_or(|p| p.grid_id != key.grid_id || p.contour != key.contour) {
             self.meso_contours = key.contour.map_or_else(Vec::new, |field| {
-                rs_cpu::extract_meso_contours(grid, field, field.default_contour_step())
+                rs_cpu::extract_meso_contours(&grid, field, field.default_contour_step())
                     .into_iter()
                     .map(|line| (line.level, line.points))
                     .collect()
@@ -1353,13 +1582,29 @@ impl RadarEngine {
             self.meso_barbs.clear();
             if key.barbs {
                 self.meso_barbs.extend(
-                    rs_cpu::sample_wind_barbs(grid, &key.camera, width.into(), height.into(), 68.0)
-                        .into_iter()
-                        .map(|b| (b.lat, b.lon, b.u_mps, b.v_mps)),
+                    rs_cpu::sample_wind_barbs(
+                        &grid,
+                        &key.camera,
+                        width.into(),
+                        height.into(),
+                        68.0,
+                    )
+                    .into_iter()
+                    .map(|b| (b.lat, b.lon, b.u_mps, b.v_mps)),
                 );
             }
         }
         self.meso_cache_key = Some(key);
+    }
+
+    fn map_texture_limits(ctx: &egui::Context, state: &UiState) -> (u32, u32) {
+        if state.comparing() {
+            // Both sides must cover the same geographic extent on wide monitors.
+            let max = ctx.input(|input| input.max_texture_side as u32).max(64);
+            (max, max)
+        } else {
+            (2560, 1600)
+        }
     }
 
     /// Ensure every visible radar pane has an up-to-date GPU texture matching the current frame,
@@ -1371,10 +1616,16 @@ impl RadarEngine {
         state: &UiState,
         pane_sizes: &[(usize, (u32, u32))],
     ) {
-        let Some(frame) = self.ring.get(state.current_frame_idx).cloned() else {
+        let Some(current) = self.current_frame(state).cloned() else {
             self.invalidate_render_caches();
             return;
         };
+        let pair = state.comparing().then(|| self.compare_frame_pair(state));
+        let (max_w, max_h) = Self::map_texture_limits(ctx, state);
+        let plot_only = state.meso.enabled
+            && state.meso.plot_only
+            && state.meso.fill_field.is_some()
+            && self.grid_for_frame(state).is_some();
 
         let effective_mode = self.effective_render_mode(state);
         let opacity_u8 = (state.radar_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1386,10 +1637,24 @@ impl RadarEngine {
             if pane_idx >= self.pane_slots.len() {
                 continue;
             }
+            // Avoid rendering a hidden radar volume beneath a WOOF field.
+            if plot_only && (!state.comparing() || pane_idx == 1) {
+                self.pane_slots[pane_idx] = None;
+                continue;
+            }
 
-            let width = raw_w.clamp(64, 2560);
-            let height = raw_h.clamp(64, 1600);
-            let product = state.pane_products[pane_idx];
+            let frame = match (&pair, pane_idx) {
+                (None, _) => &current,
+                (Some((Some(obs), _, _)), 0) => obs,
+                (Some((_, Some(sim), _)), 1) => sim,
+                _ => {
+                    self.pane_slots[pane_idx] = None;
+                    continue;
+                }
+            };
+            let width = raw_w.clamp(64, max_w);
+            let height = raw_h.clamp(64, max_h);
+            let product = state.pane_product(pane_idx);
 
             // A column product uses every REF tilt. Keep its cache independent of tilt selection.
             let derived = product.is_multi_tilt_derived();
@@ -1448,14 +1713,14 @@ impl RadarEngine {
             {
                 if derived {
                     cuda.render_derived_mercator(
-                        &frame,
+                        frame,
                         &state.camera,
                         &params,
                         &mut self.reusable_rgba,
                     )
                 } else {
                     cuda.render_sweep(
-                        &frame,
+                        frame,
                         sweep_idx,
                         &state.camera,
                         &params,
@@ -1470,14 +1735,14 @@ impl RadarEngine {
             if !rendered_with_cuda {
                 self.last_cpu_render_us = if derived {
                     rs_cpu::render_derived_mercator_cpu(
-                        &frame,
+                        frame,
                         &state.camera,
                         &params,
                         &mut self.reusable_rgba,
                     )
                 } else {
                     rs_cpu::render_sweep_cpu(
-                        &frame,
+                        frame,
                         sweep,
                         &state.camera,
                         &params,
@@ -1533,7 +1798,7 @@ impl RadarEngine {
             }
         }
 
-        self.ensure_detections(&frame, state);
+        self.ensure_detections(&current, state);
     }
 
     pub fn ensure_volume_3d_texture(
@@ -1591,7 +1856,7 @@ impl RadarEngine {
     }
 
     pub fn ensure_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
-        let (Some(frame), Some(line)) = (self.current_frame(state).cloned(), state.rhi_line) else {
+        let (Some(frame), Some(line)) = (self.focused_frame(state), state.rhi_line) else {
             self.rhi_texture = None;
             self.rhi_cache_key = None;
             return;
@@ -1712,7 +1977,7 @@ impl RadarEngine {
     }
 
     fn refresh_tracks(&mut self, state: &UiState) {
-        let frames = self.ring.frames();
+        let frames = self.timeline(state).frames();
         let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
             self.track_key = None;
             self.rotation_tracks.clear();
@@ -1731,6 +1996,7 @@ impl RadarEngine {
         {
             return;
         }
+        let frames = frames.to_vec();
         // Coalesce rapid archive arrivals into a single subsequent Rayon pass.
         if self
             .track_key
@@ -1740,7 +2006,6 @@ impl RadarEngine {
         }
         self.tracks_pending = true;
         self.track_key = Some(key);
-        let frames = frames.to_vec();
         let ctx = self.repaint_ctx.clone();
         let tx = self.background_tx.clone();
         thread::spawn(move || {
@@ -1799,6 +2064,7 @@ impl RadarEngine {
     }
 
     fn switch_feed(&mut self, state: &mut UiState) {
+        self.obs_request = None;
         self.cancel_active_job();
         self.auto_play_armed = false;
         if self.current_meso_grid.is_some() {
@@ -1809,6 +2075,8 @@ impl RadarEngine {
 
     fn start_arwen(&mut self, state: &mut UiState) {
         self.switch_feed(state);
+        self.sim_ring.clear();
+        self.sim_grids.clear();
         state.loading_progress = None;
         state.playing = false;
         let cfg = state.arwen_config.clone();
@@ -1885,7 +2153,7 @@ impl RadarEngine {
     }
 
     fn active_site_lat_lon(&self, state: &UiState) -> (f64, f64) {
-        if let Some(frame) = self.ring.get(state.current_frame_idx) {
+        if let Some(frame) = self.current_frame(state) {
             return (frame.site_lat, frame.site_lon);
         }
         if let Some(site) = rs_ingest::find_site(&state.current_site_id) {
@@ -2384,6 +2652,165 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matching_window_uses_the_run_or_configured_cycle_and_live_fallback() {
+        let mut cfg = ArwenRunConfig {
+            site_id: "KTLX".into(),
+            reanalysis_cycle_utc: "latest".into(),
+            duration_hours: 1.5,
+            ..Default::default()
+        };
+        let ring = FrameRing::new(10);
+        assert!(matches!(
+            ObsWindow::for_sim(&ring, &cfg),
+            Ok((_, ObsWindow::Live))
+        ));
+        cfg.reanalysis_cycle_utc = "2013-05-20 23:00Z".into();
+        let (site, ObsWindow::Archive(start, end)) = ObsWindow::for_sim(&ring, &cfg).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(site, "KTLX");
+        assert_eq!(start.to_rfc3339(), "2013-05-20T23:00:00+00:00");
+        assert_eq!(end.to_rfc3339(), "2013-05-21T00:30:00+00:00");
+        cfg.reanalysis_cycle_utc.clear();
+        assert!(ObsWindow::for_sim(&ring, &cfg).is_err());
+    }
+
+    #[test]
+    fn compare_stream_preserves_the_run_and_pairs_nearest_utc_with_independent_textures() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        state.renderer_user_selected = true;
+        state.overlays.show_rotation_tracks = false;
+        state.overlays.show_detections = false;
+        seed_test_scan(&mut engine);
+        let base = engine.ring.get(0).unwrap().clone();
+        engine.ring.clear();
+        let scan = |seconds: i64, source: &str| {
+            let mut f = (*base).clone();
+            f.id = rs_core::frame::next_frame_id();
+            f.timestamp_utc += chrono::Duration::seconds(seconds);
+            f.source_label = source.into();
+            Arc::new(f)
+        };
+        let first = scan(-600, "LIVE");
+        engine
+            .tx_events
+            .send(EngineEvent::PushFrame {
+                frame: first.clone(),
+                progress: None,
+                jump_to_new: true,
+                clear_ring_first: true,
+            })
+            .unwrap();
+        engine.poll_events(&mut state);
+        let (obs, sim, delta) = engine.compare_frame_pair(&state);
+        assert_eq!(obs.unwrap().id, first.id);
+        assert!(sim.is_none() && delta.is_none());
+
+        engine.switch_feed(&mut state);
+        engine.ring.clear();
+        state.feed_mode = DataFeedMode::ArwenSim;
+        state.toggle_compare_mode();
+        let run_cancel = Arc::new(AtomicBool::new(false));
+        engine.arwen_cancel = Some(run_cancel.clone());
+        engine.arwen_status.running = true;
+        let early = scan(0, "ArWen");
+        let late = scan(300, "ArWen");
+        for frame in [early.clone(), late.clone()] {
+            engine
+                .tx_events
+                .send(EngineEvent::ArwenScan {
+                    frame,
+                    analysis: None,
+                    lead: 0.0,
+                })
+                .unwrap();
+        }
+        engine.poll_events(&mut state);
+        assert_eq!(engine.obs_ring.len(), 1);
+        assert_eq!(engine.sim_ring.len(), 2);
+        state.arwen_config.site_id = "KOUN".into();
+        let (site, ObsWindow::Archive(start, end)) =
+            ObsWindow::for_sim(&engine.sim_ring, &state.arwen_config).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(site, early.site_id);
+        assert_eq!(start, early.timestamp_utc - chrono::Duration::minutes(15));
+        assert_eq!(end, late.timestamp_utc + chrono::Duration::minutes(15));
+
+        // Exercise the matching channel without a network dependency.
+        let (tx, rx) = mpsc::channel();
+        engine.obs_request = Some(ObsRequest {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            received: false,
+        });
+        let after = scan(330, "AWS");
+        let before = scan(-90, "AWS");
+        for frame in [after.clone(), before.clone()] {
+            tx.send(EngineEvent::ObsCompareFrame(frame)).unwrap();
+        }
+        tx.send(EngineEvent::ObsCompareDone("Matched".into()))
+            .unwrap();
+        engine.poll_events(&mut state);
+        assert!(!run_cancel.load(Ordering::Acquire) && engine.arwen_status.running);
+        assert_eq!(engine.obs_ring.len(), 2);
+        assert_eq!(engine.ring.len(), 2);
+        assert!(Arc::ptr_eq(engine.ring.get(1).unwrap(), &late));
+        assert_eq!(state.current_frame_idx, 1);
+        let (obs, sim, delta) = engine.compare_frame_pair(&state);
+        assert_eq!(
+            (obs.unwrap().id, sim.unwrap().id, delta),
+            (after.id, late.id, Some(-0.5))
+        );
+        state.current_frame_idx = 0;
+        let (obs, sim, delta) = engine.compare_frame_pair(&state);
+        assert_eq!(
+            (obs.unwrap().id, sim.unwrap().id, delta),
+            (before.id, early.id, Some(1.5))
+        );
+        let sizes = [(0, (120, 90)), (1, (120, 90))];
+        engine.ensure_pane_textures(&ctx, &state, &sizes);
+        let left = engine.pane_slot(0).unwrap();
+        let right = engine.pane_slot(1).unwrap();
+        assert_ne!(left.texture.id(), right.texture.id());
+        assert_eq!(
+            (left.cache_key.frame_id, left.cache_key.product),
+            (before.id, Product::Reflectivity)
+        );
+        assert_eq!(
+            (right.cache_key.frame_id, right.cache_key.product),
+            (early.id, Product::CompositeReflectivity)
+        );
+        engine.obs_ring.clear();
+        state.current_frame_idx = usize::MAX;
+        let (obs, sim, delta) = engine.compare_frame_pair(&state);
+        assert!(obs.is_none() && delta.is_none());
+        assert_eq!(sim.unwrap().id, late.id);
+        engine.ensure_pane_textures(&ctx, &state, &sizes);
+        assert!(engine.pane_slot(0).is_none());
+        assert_eq!(engine.pane_slot(1).unwrap().cache_key.frame_id, late.id);
+        engine
+            .tx_events
+            .send(EngineEvent::ReplaceFrames {
+                frames: vec![first],
+                status: String::new(),
+                focus_site: false,
+                jump_to_last: false,
+            })
+            .unwrap();
+        engine.poll_events(&mut state);
+        assert_eq!(engine.obs_ring.len(), 1);
+        assert_eq!(engine.sim_ring.len(), 2);
+        assert_eq!(engine.timeline(&state).len(), 2);
+        state.toggle_compare_mode();
+        assert_eq!(engine.timeline(&state).len(), 1);
+    }
+
+    #[test]
     fn parse_archive_window_same_day_and_cross_midnight() {
         let (s1, e1) =
             parse_archive_window_utc("2013-05-20", "19:45", "21:00").expect("same-day window");
@@ -2634,6 +3061,31 @@ mod tests {
         engine.execute_command(UiCommand::ProbeSoundingAt(0.0, 0.0), &mut state, &ctx);
         assert!(!state.sounding_open);
 
+        // Switching the main feed releases the sounding volume. Comparison
+        // can still scrub the SIM field even with OBS at the same valid time.
+        let grid_id = engine.grid_for_frame(&state).unwrap().id;
+        engine.switch_feed(&mut state);
+        let mut obs = (*original).clone();
+        obs.id = rs_core::frame::next_frame_id();
+        obs.source_label = "LIVE".into();
+        let obs = Arc::new(obs);
+        engine.ring.replace_all(vec![obs.clone()]);
+        engine.obs_ring.replace_all(vec![obs.clone()]);
+        state.feed_mode = DataFeedMode::Live;
+        assert!(engine.grid_for_frame(&state).is_none());
+        state.toggle_compare_mode();
+        assert_eq!(engine.grid_for_frame(&state).unwrap().id, grid_id);
+        assert!(!engine.analysis_matches_frame(&state));
+        state.meso.enabled = true;
+        state.meso.plot_only = true;
+        engine.ensure_meso_layers(&ctx, &state, (160, 120));
+        engine.ensure_pane_textures(&ctx, &state, &[(0, (160, 120)), (1, (160, 120))]);
+        assert_eq!(engine.pane_slot(0).unwrap().cache_key.frame_id, obs.id);
+        assert!(engine.pane_slot(1).is_none());
+        assert!(engine.meso_fill().is_some());
+        state.toggle_compare_mode();
+        state.meso.plot_only = false;
+
         state.arwen_config.arwen_python_or_dir = state.arwen_config.export_dir.clone();
         state.arwen_config.export_radar_files = false;
         engine.execute_command(UiCommand::StartArwenSim, &mut state, &ctx);
@@ -2641,6 +3093,8 @@ mod tests {
             e.arwen_status.frames_generated == 1
         });
         assert!(engine.current_meso_grid.is_none() && !engine.arwen_status.meso_ready);
+        assert_eq!(engine.obs_ring.get(0).unwrap().id, obs.id);
+        assert!(engine.grid_for_frame(&state).is_none());
         let restored = engine.current_frame(&state).unwrap();
         assert_eq!(restored.timestamp_utc, original.timestamp_utc);
         assert_ne!(restored.id, original.id);

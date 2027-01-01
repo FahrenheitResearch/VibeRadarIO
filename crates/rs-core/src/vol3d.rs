@@ -235,9 +235,9 @@ impl Default for ArwenTileConfig {
     fn default() -> Self {
         Self {
             mode: ArwenTileMode::Auto,
-            tile_nx: 256,
-            tile_ny: 256,
-            nbuffers: 2,
+            tile_nx: 128,
+            tile_ny: 128,
+            nbuffers: 1,
             store: ArwenTileStore::Host,
             write_mode: ArwenTileWriteMode::Ring,
         }
@@ -466,8 +466,8 @@ impl Default for ArwenRunConfig {
             hunt_minutes: default_hunt_minutes(),
             hunt_storms: default_hunt_storms(),
             dx_m: 1000,
-            domain_nx: 240,
-            domain_ny: 240,
+            domain_nx: 600,
+            domain_ny: 600,
             physics: ArwenPhysicsSuite::Nssl2Mom,
             tiles: ArwenTileConfig::default(),
             scenario_idx: 0,

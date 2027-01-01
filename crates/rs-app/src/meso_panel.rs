@@ -1,4 +1,4 @@
-//! SPC-style controls and domain maxima for a live ArWen snapshot.
+//! WOOF / ArWen plot presets, mesoanalysis controls, and domain maxima.
 
 use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
 use rs_core::{MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset};
@@ -35,17 +35,22 @@ pub fn draw_meso_toolbar(
                 .inner_margin(Margin::symmetric(8, 6)),
         )
         .show_inside(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
-            ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+            ui.spacing_mut().button_padding = vec2(5.0, 3.0);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_wrapped(|ui| {
                 for &preset in MesoPreset::ALL {
                     let label = match preset {
-                        MesoPreset::SupercellStp => "Supercell",
-                        MesoPreset::InstabilityCape => "MLCAPE",
-                        MesoPreset::KinematicsShear => "Shear/SRH",
-                        MesoPreset::SurfaceTempTd => "Surface",
+                        MesoPreset::SurfaceTemp => "TMP",
+                        MesoPreset::SurfaceTempTd => "DP",
+                        MesoPreset::SurfaceRh => "RH",
+                        MesoPreset::SurfaceWind => "WND",
+                        MesoPreset::SupercellStp => "STP",
+                        MesoPreset::InstabilityCape => "CAPE",
+                        MesoPreset::KinematicsShear => "Shear",
                         MesoPreset::UpdraftHelicity => "UH",
+                        MesoPreset::EhiSevere => "EHI",
+                        MesoPreset::Vorticity500 => "500 Vort",
                         MesoPreset::RadarOnly => "Off",
                     };
                     // Derive the highlight from the same rules as the click, including barbs.
@@ -64,10 +69,24 @@ pub fn draw_meso_toolbar(
                 if fill_changed || contour_changed {
                     settings.enabled = true;
                 }
-                if pill(ui, "Wind Barbs", settings.show_wind_barbs).clicked() {
-                    settings.show_wind_barbs = !settings.show_wind_barbs;
-                    settings.enabled = true;
-                }
+                // Keep both display switches on the same row when the toolbar wraps.
+                ui.allocate_ui_with_layout(
+                    vec2(142.0, ui.spacing().interact_size.y),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if pill(ui, "Wind Barbs", settings.show_wind_barbs).clicked() {
+                            settings.show_wind_barbs = !settings.show_wind_barbs;
+                            settings.enabled = true;
+                        }
+                        if pill(ui, "Plot Only", settings.plot_only)
+                            .on_hover_text("Show full WOOF model plot without radar echoes")
+                            .clicked()
+                        {
+                            settings.plot_only = !settings.plot_only;
+                            settings.enabled = true;
+                        }
+                    },
+                );
                 opacity_slider(ui, &mut settings.opacity);
                 ui.separator();
                 if pill(ui, "Sounding", settings.sounding_click_mode)
@@ -82,12 +101,13 @@ pub fn draw_meso_toolbar(
                         .clicked();
                 }
                 if let Some(grid) = grid {
-                    ui.label(
-                        RichText::new(grid.timestamp_utc.format("%H:%MZ").to_string())
-                            .monospace()
-                            .small()
-                            .color(TEXT_MUTED),
+                    let valid = grid.timestamp_utc.format("%H:%MZ").to_string();
+                    ui.allocate_ui_with_layout(
+                        vec2(55.0, ui.spacing().interact_size.y),
+                        Layout::left_to_right(Align::Center),
+                        |ui| pill_badge(ui, &valid, BG_SURFACE, ACCENT_CYAN),
                     )
+                    .response
                     .on_hover_text(format!(
                         "Analysis valid {} UTC",
                         grid.timestamp_utc.format("%Y-%m-%d %H:%M")
@@ -133,15 +153,18 @@ fn pill(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
 fn field_combo(ui: &mut Ui, label: &str, field: &mut Option<MesoField>) -> bool {
     let before = *field;
     ui.allocate_ui_with_layout(
-        vec2(130.0, ui.spacing().interact_size.y),
+        vec2(120.0, ui.spacing().interact_size.y),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.label(RichText::new(label).small().color(TEXT_MUTED));
             egui::ComboBox::from_id_salt(label)
-                .width(80.0)
-                .height(340.0)
+                .width(76.0)
+                .height(380.0)
                 .selected_text(RichText::new(field.map_or("None", MesoField::code)).size(11.5))
                 .show_ui(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 19.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().button_padding.y = 2.0;
                     ui.selectable_value(field, None, "None");
                     for &choice in MesoField::ALL {
                         ui.selectable_value(field, Some(choice), choice.code())
@@ -251,16 +274,20 @@ mod tests {
             refl_comp_dbz: vec![0.0; 2],
             sbcape: vec![f32::NAN, 2750.0],
             mlcape: vec![1500.0; 2],
+            cape03: vec![150.0; 2],
             sbcin: vec![0.0; 2],
             srh01: vec![320.0, 100.0],
             srh03: vec![400.0; 2],
             shear06_kt: vec![0.0; 2],
             stp: vec![1.0, 6.26],
+            ehi: vec![2.0, 4.0],
             uh25: vec![43.0, -100.0],
             t2_f: vec![0.0; 2],
             td2_f: vec![0.0; 2],
+            rh2m: vec![55.0; 2],
             mslp_hpa: vec![1000.0; 2],
             wind10_kt: vec![0.0; 2],
+            vort500: vec![-20.0, 40.0],
         }
     }
 
@@ -339,24 +366,72 @@ mod tests {
     #[test]
     fn every_preset_applies_and_highlights_its_overlay() {
         let mut bar = Toolbar::new(1600.0);
-        for (label, preset) in [
-            ("Supercell", MesoPreset::SupercellStp),
-            ("MLCAPE", MesoPreset::InstabilityCape),
-            ("Shear/SRH", MesoPreset::KinematicsShear),
-            ("Surface", MesoPreset::SurfaceTempTd),
-            ("UH", MesoPreset::UpdraftHelicity),
-            ("Off", MesoPreset::RadarOnly),
+        for (label, preset, fill, plot_only) in [
+            ("TMP", MesoPreset::SurfaceTemp, MesoField::Temp2m, true),
+            ("DP", MesoPreset::SurfaceTempTd, MesoField::Dewpoint2m, true),
+            ("RH", MesoPreset::SurfaceRh, MesoField::Rh2m, true),
+            ("WND", MesoPreset::SurfaceWind, MesoField::Wind10m, true),
+            ("STP", MesoPreset::SupercellStp, MesoField::Stp, false),
+            (
+                "CAPE",
+                MesoPreset::InstabilityCape,
+                MesoField::MlCape,
+                false,
+            ),
+            (
+                "Shear",
+                MesoPreset::KinematicsShear,
+                MesoField::Shear06,
+                false,
+            ),
+            ("UH", MesoPreset::UpdraftHelicity, MesoField::Uh25, false),
+            ("EHI", MesoPreset::EhiSevere, MesoField::Ehi, false),
+            (
+                "500 Vort",
+                MesoPreset::Vorticity500,
+                MesoField::RelVort500,
+                true,
+            ),
         ] {
             let mut expected = bar.settings;
             preset.apply(&mut expected);
             assert!(bar.click(label).changed, "{label}");
             assert_eq!(bar.settings, expected);
+            assert!(bar.settings.enabled);
+            assert_eq!(bar.settings.fill_field, Some(fill));
+            assert_eq!(bar.settings.plot_only, plot_only);
             let (output, idle) = bar.frame(vec![]);
             assert!(!idle.changed);
             assert_eq!(
                 text(&output, label).galley.job.sections[0].format.color,
                 ACCENT_CYAN
             );
+        }
+        assert!(bar.click("Off").changed);
+        assert!(!bar.settings.enabled && !bar.settings.plot_only);
+        let output = bar.frame(vec![]).0;
+        assert_eq!(
+            text(&output, "Off").galley.job.sections[0].format.color,
+            ACCENT_CYAN
+        );
+    }
+
+    #[test]
+    fn plot_only_toggles_independently_and_enables_the_overlay() {
+        let mut bar = Toolbar::new(360.0);
+        let mut expected = bar.settings;
+        for plot_only in [true, false] {
+            assert!(bar.click("Plot Only").changed);
+            expected.enabled = true;
+            expected.plot_only = plot_only;
+            assert_eq!(bar.settings, expected);
+            let output = bar.frame(vec![]).0;
+            let toggle = text(&output, "Plot Only");
+            assert_eq!(
+                toggle.galley.job.sections[0].format.color,
+                if plot_only { ACCENT_CYAN } else { TEXT_PRIMARY }
+            );
+            assert_eq!(toggle.pos.y, text(&output, "Wind Barbs").pos.y);
         }
     }
 
@@ -365,6 +440,7 @@ mod tests {
         let mut bar = Toolbar::new(1600.0);
         let (output, _) = bar.frame(vec![]);
         assert_eq!(bar.height, 34.0);
+        text(&output, "00:00Z");
         for (label, color) in [
             ("MAX CAPE 2750", ACCENT_WARN_SVR),
             ("MAX SRH 320", ACCENT_WARN_TOR),
@@ -430,16 +506,18 @@ mod tests {
     #[test]
     fn custom_fields_barbs_and_sounding_actions_are_independent() {
         let mut bar = Toolbar::new(800.0);
-        bar.click("STP");
+        // Start with a fill code distinct from the preset pills.
+        bar.click("CAPE");
+        bar.click("MLCAPE");
         let menu = bar.frame(vec![]).0;
         text(&menu, "None");
         for field in MesoField::ALL {
             text(&menu, field.code());
         }
-        assert!(bar.click("T2M").changed);
-        assert_eq!(bar.settings.fill_field, Some(MesoField::Temp2m));
+        assert!(bar.click("RH2M").changed);
+        assert_eq!(bar.settings.fill_field, Some(MesoField::Rh2m));
         assert!(bar.settings.enabled);
-        bar.click("SRH01");
+        bar.click("SBCIN");
         assert!(bar.click("None").changed);
         assert_eq!(bar.settings.contour_field, None);
         assert!(bar.click("Wind Barbs").changed);

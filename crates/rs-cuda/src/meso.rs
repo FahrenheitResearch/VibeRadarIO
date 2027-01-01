@@ -1,16 +1,124 @@
 //! Mercator shading of a resident ArWen mesoanalysis frame. Keep the owning
 //! CUDA context current through construction, rendering and destruction.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, take};
 use std::ptr;
 use std::time::Instant;
 
-use rs_core::{MercatorCamera, MesoField, MesoGrid2D, merc_norm_to_lat_lon, spc_lut_256};
+use rs_core::{MercatorCamera, MesoField, MesoGrid2D, merc_norm_to_lat_lon, sample_meso_color};
 
 use crate::driver::{CUdeviceptr, CUfunction, CUmodule, CudaDriver, CudaError};
 
-const PTX: &str = include_str!("meso.ptx");
+// Each entry holds the first f32 with this color and its packed RGBA bytes.
+// Split at palette stops so each channel is monotone within a search interval.
+// This preserves even the narrow dryline transitions without duplicating colors.
+fn color_transitions(field: MesoField) -> Vec<[u32; 2]> {
+    let (lo, mut hi) = field.range();
+    let intervals = match field {
+        MesoField::SbCape | MesoField::MlCape => 95, // 50 J/kg
+        MesoField::Stp => 950,                       // 0.01
+        MesoField::Temp2m => 1300,                   // 0.1 F
+        MesoField::Dewpoint2m => 190,                // 0.5 F
+        MesoField::Rh2m => 200,                      // 0.5 %
+        MesoField::RelVort500 => 20,                 // 5 units
+        MesoField::SbCin => {
+            hi = -15.0;
+            2
+        }
+        _ => 1000, // Normalized stops at multiples of 0.001.
+    };
+    let color = |v| u32::from_le_bytes(sample_meso_color(field, v));
+    let mut start = lo;
+    let mut current = color(lo);
+    let mut entries = vec![[lo.to_bits(), current]];
+    for i in 1..=intervals {
+        let end = lo + (hi - lo) * i as f32 / intervals as f32;
+        let last = color(end);
+        while current != last {
+            let mut next = end;
+            while start.next_up() < next {
+                let mid = start.midpoint(next);
+                if color(mid) == current {
+                    start = mid;
+                } else {
+                    next = mid;
+                }
+            }
+            current = color(next);
+            entries.push([next.to_bits(), current]);
+            start = next;
+        }
+        start = end;
+    }
+    entries
+}
+
+// Reuse the geographic inversion and bilinear sampling in meso.ptx. Replace
+// its uniform 8-bit lookup with a search over exact f32 color transitions.
+fn render_ptx() -> Option<String> {
+    let (header, rest) = include_str!("meso.ptx").split_once(".param .f64 p_lo,")?;
+    let (_, body) = rest.split_once('{')?;
+    let (before_min, _) = body.split_once("[p_visible_min]")?;
+    let (sampling, _) = before_min.rsplit_once('\n')?;
+    Some(
+        [
+            header,
+            r#".param .f32 p_visible_min,
+    .param .f32 p_visible_max,
+    .param .u32 p_count,
+    .param .f32 p_opacity
+)
+{"#,
+            sampling,
+            r#"
+    cvt.rn.f32.f64 %s00, %a;
+    ld.param.f32   %s01, [p_visible_min];
+    ld.param.f32   %s10, [p_visible_max];
+    setp.ltu.f32   %p, %s00, %s01;
+    setp.gtu.or.f32 %p, %s00, %s10, %p;
+    ld.param.f32   %s11, [p_opacity];
+    setp.le.or.f32 %p, %s11, 0.0, %p;
+    @%p bra STORE;
+
+    // Find the last threshold <= value, saturating at entry zero.
+    ld.param.u64   %addr, [p_lut];
+    mov.u32        %i, 0;
+    ld.param.u32   %j, [p_count];
+SEARCH:
+    add.u32        %index, %i, %j;
+    shr.u32        %index, %index, 1;
+    setp.eq.u32    %p, %index, %i;
+    @%p bra COLOR;
+    mad.wide.u32   %row0, %index, 8, %addr;
+    ld.global.f32  %s01, [%row0];
+    setp.le.f32    %p, %s01, %s00;
+    selp.u32       %i, %index, %i, %p;
+    selp.u32       %j, %j, %index, %p;
+    bra SEARCH;
+COLOR:
+    mad.wide.u32   %row0, %i, 8, %addr;
+    ld.global.u32  %rgba, [%row0+4];
+    // Match Rust's f32 alpha product and round positive ties upward.
+    shr.u32        %i, %rgba, 24;
+    cvt.rn.f32.u32 %s00, %i;
+    mul.rn.f32     %s00, %s00, %s11;
+    cvt.f64.f32    %a, %s00;
+    add.f64        %a, %a, 0.5;
+    cvt.rzi.u32.f64 %i, %a;
+    shl.b32        %i, %i, 24;
+    and.b32        %rgba, %rgba, 0x00ffffff;
+    or.b32         %rgba, %rgba, %i;
+STORE:
+    st.global.u32  [%out], %rgba;
+    ret;
+}
+"#,
+        ]
+        .concat(),
+    )
+}
 
 #[derive(Default)]
 struct Buffer {
@@ -67,7 +175,8 @@ pub struct MesoGpu {
     cached_grid: Option<(u64, u32, u32)>,
     cached_field: Option<MesoField>,
     seed: [f64; 6],
-    last_code: u32,
+    palettes: HashMap<MesoField, Vec<[u32; 2]>>,
+    lut: Buffer,
     viewport: Buffer,
     cached_camera: Option<(MercatorCamera, u32, u32)>,
     coordinates: Vec<f64>,
@@ -75,7 +184,10 @@ pub struct MesoGpu {
 
 impl MesoGpu {
     pub fn new(driver: &CudaDriver) -> Result<Self, CudaError> {
-        let module = driver.module_load_ptx(PTX)?;
+        let ptx = render_ptx().ok_or_else(|| {
+            CudaError::InvalidArgument("missing meso PTX shading parameters".into())
+        })?;
+        let module = driver.module_load_ptx(&ptx)?;
         let render = driver
             .module_get_function(module, "rs_render_meso_mercator")
             .inspect_err(|_| {
@@ -88,7 +200,8 @@ impl MesoGpu {
             cached_grid: None,
             cached_field: None,
             seed: [0.0; 6],
-            last_code: 0,
+            palettes: HashMap::new(),
+            lut: Buffer::default(),
             viewport: Buffer::default(),
             cached_camera: None,
             coordinates: Vec::new(),
@@ -178,8 +291,7 @@ impl MesoGpu {
             let seed = inverse_seed(grid)?;
             self.cached_grid = None;
             self.cached_field = None;
-            self.frame
-                .reserve(driver, 3 * plane_bytes + size_of::<[[u8; 4]; 256]>())?;
+            self.frame.reserve(driver, 3 * plane_bytes)?;
             driver.memcpy_htod(self.frame.ptr, &grid.lats)?;
             driver.memcpy_htod(self.frame.ptr + plane_bytes as u64, &grid.lons)?;
             self.seed = seed;
@@ -188,15 +300,16 @@ impl MesoGpu {
         let d_lats = self.frame.ptr;
         let d_lons = d_lats + plane_bytes as u64;
         let d_field = d_lons + plane_bytes as u64;
-        let d_lut = d_field + plane_bytes as u64;
+        let palette = self
+            .palettes
+            .entry(field)
+            .or_insert_with(|| color_transitions(field));
+        let palette_len = palette.len() as u32;
         if self.cached_field != Some(field) {
             self.cached_field = None;
-            let lut = spc_lut_256(field);
+            self.lut.reserve(driver, size_of_val(palette.as_slice()))?;
             driver.memcpy_htod(d_field, values)?;
-            driver.memcpy_htod(d_lut, &lut)?;
-            // CIN's upper cutoff falls between bins. Round visible values
-            // to the nearest visible entry even right at the cutoff.
-            self.last_code = lut.iter().rposition(|c| c[3] != 0).unwrap_or(0) as u32;
+            driver.memcpy_htod(self.lut.ptr, palette)?;
             self.cached_field = Some(field);
         }
 
@@ -206,17 +319,16 @@ impl MesoGpu {
         let d_cols = d_rows + u64::from(height) * 8;
         let d_out = d_cols + u64::from(width) * 8;
         let [a0, a1, a2, b0, b1, b2] = self.seed;
-        let (lo, hi) = field.range();
-        let lo = f64::from(lo);
-        let inv_span = (f64::from(hi) - lo).recip();
-        // Match sample_meso_color: temperature and pressure saturate on
-        // both ends, CIN is negative, other fields have a lower threshold.
         let (visible_min, visible_max) = match field {
-            MesoField::Temp2m | MesoField::Mslp => (f64::MIN, f64::MAX),
-            MesoField::SbCin => (f64::MIN, -15.0),
-            _ => (lo, f64::MAX),
+            _ if field.saturates_both_ends() => (f32::MIN, f32::MAX),
+            MesoField::SbCin => (f32::MIN, -15.0),
+            _ => (field.range().0, f32::MAX),
         };
-        let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         fn arg<T>(value: &T) -> *mut c_void {
             ptr::from_ref(value).cast_mut().cast()
         }
@@ -224,7 +336,7 @@ impl MesoGpu {
             arg(&d_field),
             arg(&d_lats),
             arg(&d_lons),
-            arg(&d_lut),
+            arg(&self.lut.ptr),
             arg(&d_out),
             arg(&nx),
             arg(&ny),
@@ -242,12 +354,10 @@ impl MesoGpu {
             arg(&b0),
             arg(&b1),
             arg(&b2),
-            arg(&lo),
-            arg(&inv_span),
             arg(&visible_min),
             arg(&visible_max),
-            arg(&self.last_code),
-            arg(&opacity_u8),
+            arg(&palette_len),
+            arg(&opacity),
         ];
         let block = (32, 8, 1);
         let blocks = (width.div_ceil(block.0), height.div_ceil(block.1), 1);
@@ -263,6 +373,8 @@ impl MesoGpu {
     pub fn destroy(&mut self, driver: &CudaDriver) {
         self.invalidate();
         let _ = driver.mem_free(take(&mut self.frame).ptr);
+        let _ = driver.mem_free(take(&mut self.lut).ptr);
+        self.palettes.clear();
         let _ = driver.mem_free(take(&mut self.viewport).ptr);
         let _ = driver.module_unload(take(&mut self.module));
         self.render = ptr::null_mut();
@@ -274,11 +386,11 @@ impl MesoGpu {
 mod tests {
     use super::*;
 
-    fn arwen_grid() -> MesoGrid2D {
-        let mut grid = MesoGrid2D {
+    fn empty_grid(nx: usize, ny: usize) -> MesoGrid2D {
+        MesoGrid2D {
             id: 1,
-            nx: 240,
-            ny: 240,
+            nx,
+            ny,
             dx_m: 3000.0,
             timestamp_utc: chrono::Utc::now(),
             source_label: "Synthetic ArWen".into(),
@@ -295,17 +407,25 @@ mod tests {
             refl_comp_dbz: vec![],
             sbcape: vec![],
             mlcape: vec![],
+            cape03: vec![],
             sbcin: vec![],
             srh01: vec![],
             srh03: vec![],
             shear06_kt: vec![],
             stp: vec![],
+            ehi: vec![],
             uh25: vec![],
             t2_f: vec![],
             td2_f: vec![],
+            rh2m: vec![],
             mslp_hpa: vec![],
             wind10_kt: vec![],
-        };
+            vort500: vec![],
+        }
+    }
+
+    fn arwen_grid() -> MesoGrid2D {
+        let mut grid = empty_grid(240, 240);
         for j in 0..grid.ny {
             for i in 0..grid.nx {
                 // Curved rows and diverging columns. All node coordinates
@@ -331,13 +451,7 @@ mod tests {
 
     // Independently invert the fixture at double precision by eliminating v.
     // Between nodes u^2 is a chord, u^2 + fraction*(1-fraction)/32^2.
-    fn reference_pixel(
-        grid: &MesoGrid2D,
-        field: MesoField,
-        lut: &[[u8; 4]; 256],
-        lat: f64,
-        lon: f64,
-    ) -> [u8; 4] {
+    fn reference_pixel(grid: &MesoGrid2D, field: MesoField, lat: f64, lon: f64) -> [u8; 4] {
         let mut u = lon + 97.0;
         let mut v = lat - 35.0;
         for _ in 0..10 {
@@ -359,13 +473,8 @@ mod tests {
             + at(i + 1, j) * x * (1.0 - y)
             + at(i, j + 1) * (1.0 - x) * y
             + at(i + 1, j + 1) * x * y;
-        let (lo, hi) = field.range();
-        if value < f64::from(lo) || !value.is_finite() {
-            return [0; 4];
-        }
-        let t = (value - f64::from(lo)) / f64::from(hi - lo);
-        let mut rgba = lut[1 + (254.0 * t.min(1.0)).round() as usize];
-        rgba[3] = ((u32::from(rgba[3]) * 158 + 127) / 255) as u8;
+        let mut rgba = sample_meso_color(field, value as f32);
+        rgba[3] = (rgba[3] as f32 * 0.62).round() as u8;
         rgba
     }
 
@@ -400,12 +509,11 @@ mod tests {
                 times[4]
             );
             assert_eq!(out.len(), 1280 * 720 * 4);
-            let lut = spc_lut_256(field);
             for (k, pixel) in out.chunks_exact(4).enumerate() {
                 let (x, y) = (k % 1280, k / 1280);
                 let (lat, lon) =
                     camera.screen_to_lat_lon(x as f64 + 0.5, y as f64 + 0.5, 1280.0, 720.0);
-                let expected = reference_pixel(&grid, field, &lut, lat, lon);
+                let expected = reference_pixel(&grid, field, lat, lon);
                 assert_eq!(pixel, expected, "{field:?} at ({x}, {y})");
             }
         }
@@ -415,13 +523,7 @@ mod tests {
         camera.pan_by_pixels(40.0, -30.0);
         camera.zoom += 1.0;
         let field = MesoField::SbCape;
-        let center = reference_pixel(
-            &grid,
-            field,
-            &spc_lut_256(field),
-            camera.center_lat,
-            camera.center_lon,
-        );
+        let center = reference_pixel(&grid, field, camera.center_lat, camera.center_lon);
         assert_ne!(center[3], 0);
         grid.sbcape.fill(f32::NAN);
         gpu.render_meso_mercator(&driver, &grid, field, &camera, 1301, 731, 0.62, &mut out)?;
@@ -433,7 +535,69 @@ mod tests {
         grid.id += 1;
         grid.sbcape.fill(5100.0);
         gpu.render_meso_mercator(&driver, &grid, field, &camera, 1, 1, 1.0, &mut out)?;
-        assert_eq!(out, spc_lut_256(field)[255]);
+        assert_eq!(out, sample_meso_color(field, 5100.0));
+        gpu.destroy(&driver);
+        driver.ctx_destroy(ctx)
+    }
+
+    #[test]
+    fn meso_all_field_ramps_match_sampler_across_cutoffs_and_dryline() -> Result<(), CudaError> {
+        let driver = CudaDriver::load()?;
+        driver.init()?;
+        let ctx = driver.ctx_create(driver.device_get(0)?)?;
+        let mut gpu = MesoGpu::new(&driver)?;
+        let mut g = empty_grid(2, 2);
+        // At zoom 10 the two columns are exactly 4096 pixels apart.
+        // Sweep from half a span below lo to half a span above hi.
+        let camera = MercatorCamera {
+            center_lat: 0.0,
+            center_lon: 0.0,
+            zoom: 10.0,
+        };
+        g.lats = vec![-1.0, -1.0, 1.0, 1.0];
+        g.lons = vec![-2.8125, 2.8125, -2.8125, 2.8125];
+        g.lat_min = -1.0;
+        g.lat_max = 1.0;
+        g.lon_min = -2.8125;
+        g.lon_max = 2.8125;
+        let ramp = |field: MesoField| {
+            let (lo, hi) = field.range();
+            let half = (hi - lo) * 0.5;
+            [lo - half, hi + half].repeat(2)
+        };
+        g.sbcape = ramp(MesoField::SbCape);
+        g.mlcape = ramp(MesoField::MlCape);
+        g.cape03 = ramp(MesoField::Cape03);
+        g.sbcin = ramp(MesoField::SbCin);
+        g.srh01 = ramp(MesoField::Srh01);
+        g.srh03 = ramp(MesoField::Srh03);
+        g.shear06_kt = ramp(MesoField::Shear06);
+        g.stp = ramp(MesoField::Stp);
+        g.ehi = ramp(MesoField::Ehi);
+        g.uh25 = ramp(MesoField::Uh25);
+        g.t2_f = ramp(MesoField::Temp2m);
+        g.td2_f = ramp(MesoField::Dewpoint2m);
+        g.rh2m = ramp(MesoField::Rh2m);
+        g.mslp_hpa = ramp(MesoField::Mslp);
+        g.wind10_kt = ramp(MesoField::Wind10m);
+        g.vort500 = ramp(MesoField::RelVort500);
+        let mut rgba = Vec::new();
+        for &field in MesoField::ALL {
+            let (lo, hi) = field.range();
+            gpu.render_meso_mercator(&driver, &g, field, &camera, 4095, 1, 1.0, &mut rgba)?;
+            assert_eq!(rgba.len(), 4095 * 4);
+            for (x, pixel) in rgba.chunks_exact(4).enumerate() {
+                let value = lo + (hi - lo) * ((x as f32 - 1023.0) / 2048.0);
+                assert_eq!(
+                    pixel,
+                    sample_meso_color(field, value),
+                    "{field:?} at {value}"
+                );
+                if field == MesoField::Dewpoint2m {
+                    assert_ne!(pixel[3], 0, "dryline gap at {value} F");
+                }
+            }
+        }
         gpu.destroy(&driver);
         driver.ctx_destroy(ctx)
     }
@@ -456,15 +620,22 @@ mod tests {
         grid.sbcin = vec![-15.0; grid.nx * grid.ny];
         grid.t2_f = vec![0.0; grid.nx * grid.ny];
         gpu.render_meso_mercator(&driver, &grid, cin, &camera, 1, 1, 1.0, &mut out)?;
-        let lut = spc_lut_256(cin);
-        assert_eq!(out, *lut.iter().rfind(|c| c[3] != 0).unwrap());
+        assert_eq!(out, sample_meso_color(cin, -15.0));
         grid.id += 1;
         grid.sbcin.fill(-14.99);
         gpu.render_meso_mercator(&driver, &grid, cin, &camera, 1, 1, 1.0, &mut out)?;
         assert_eq!(out, [0; 4]);
         let temp = MesoField::Temp2m;
         gpu.render_meso_mercator(&driver, &grid, temp, &camera, 1, 1, 1.0, &mut out)?;
-        assert_eq!(out, spc_lut_256(temp)[1]);
+        assert_eq!(out, sample_meso_color(temp, 0.0));
+        let dewpoint = MesoField::Dewpoint2m;
+        grid.td2_f = vec![0.0; grid.nx * grid.ny];
+        for value in [10.0, 39.5, 40.0] {
+            grid.id += 1;
+            grid.td2_f.fill(value);
+            gpu.render_meso_mercator(&driver, &grid, dewpoint, &camera, 1, 1, 1.0, &mut out)?;
+            assert_eq!(out, sample_meso_color(dewpoint, value));
+        }
         assert_eq!(
             gpu.render_meso_mercator(&driver, &grid, temp, &camera, 0, 1, 1.0, &mut out)?,
             (0.0, 0)

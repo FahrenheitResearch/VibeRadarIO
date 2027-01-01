@@ -29,7 +29,6 @@ struct RecastScopeApp {
     state: UiState,
     engine: RadarEngine,
     tile_cache: TileTextureCache,
-    last_pane_sizes: Vec<(usize, (u32, u32))>,
     last_step_at: Instant,
     commands: Vec<UiCommand>,
 }
@@ -47,7 +46,6 @@ impl RecastScopeApp {
             state,
             engine,
             tile_cache: TileTextureCache::new(),
-            last_pane_sizes: vec![(0, (800, 720)), (1, (800, 720))],
             last_step_at: Instant::now(),
             commands: Vec::with_capacity(16),
         }
@@ -116,7 +114,7 @@ impl RecastScopeApp {
         }
         if pressed(egui::Key::M) {
             self.state
-                .toggle_meso(self.engine.current_meso_grid.is_some());
+                .toggle_meso(self.engine.grid_for_frame(&self.state).is_some());
         }
         if pressed(egui::Key::S) {
             self.state
@@ -125,7 +123,12 @@ impl RecastScopeApp {
         if pressed(egui::Key::X) {
             self.state.begin_rhi_line();
         }
-        let frame_count = self.engine.ring.len();
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
+            self.commands.push(UiCommand::RecenterOnSite);
+        } else if pressed(egui::Key::C) {
+            self.state.toggle_compare_mode();
+        }
+        let frame_count = self.engine.timeline(&self.state).len();
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Space) && frame_count > 1 {
                 self.state.playing = !self.state.playing;
@@ -146,12 +149,13 @@ impl RecastScopeApp {
                 self.step_tilt(-1);
             }
             if i.key_pressed(egui::Key::Num1) {
-                self.state.layout = PaneLayout::Single;
+                self.state.set_layout(PaneLayout::Single);
             }
             if i.key_pressed(egui::Key::Num2) {
-                self.state.layout = PaneLayout::Dual;
+                self.state.set_layout(PaneLayout::Dual);
             }
             if i.key_pressed(egui::Key::Num3) {
+                self.state.set_layout(self.state.layout);
                 self.state.view_mode = match self.state.view_mode {
                     ViewMode::Map2D => ViewMode::Split2D3D,
                     ViewMode::Split2D3D => ViewMode::Volume3D,
@@ -159,16 +163,13 @@ impl RecastScopeApp {
                 };
             }
             if i.key_pressed(egui::Key::Num4) {
-                self.state.layout = PaneLayout::Quad;
+                self.state.set_layout(PaneLayout::Quad);
             }
             if i.key_pressed(egui::Key::G) && self.engine.is_cuda_available() {
                 self.state.toggle_renderer();
             }
             if i.key_pressed(egui::Key::R) {
                 self.state.toggle_ruler();
-            }
-            if i.key_pressed(egui::Key::C) {
-                self.commands.push(UiCommand::RecenterOnSite);
             }
             if i.key_pressed(egui::Key::Home) {
                 self.commands.push(UiCommand::ResetZoom);
@@ -177,7 +178,7 @@ impl RecastScopeApp {
     }
 
     fn step_tilt(&mut self, delta: isize) {
-        let Some(frame) = self.engine.current_frame(&self.state) else {
+        let Some(frame) = self.engine.focused_frame(&self.state) else {
             return;
         };
         let product = self.state.active_product();
@@ -203,7 +204,7 @@ impl RecastScopeApp {
     }
 
     fn tick_playback(&mut self, ctx: &egui::Context) {
-        let frame_count = self.engine.ring.len();
+        let frame_count = self.engine.timeline(&self.state).len();
         if !self.state.playing || frame_count <= 1 {
             return;
         }
@@ -232,38 +233,37 @@ impl eframe::App for RecastScopeApp {
         self.handle_shortcuts(&ctx);
         self.tick_playback(&ctx);
 
-        if self.state.view_mode != ViewMode::Volume3D {
-            self.engine
-                .ensure_pane_textures(&ctx, &self.state, &self.last_pane_sizes);
-        }
-
-        // 3. Snapshot shared state for chrome & overlays.
+        // 2. Snapshot shared state for chrome & overlays.
         let telemetry = self.engine.telemetry(&self.state);
         let alerts = self.engine.alert_manager.alerts();
         let alerts_updating = self.engine.alert_manager.is_refreshing();
-        let current_frame_arc = self.engine.current_frame(&self.state).cloned();
-        let frame_count = self.engine.ring.len();
-        let ram_bytes = self.engine.ring.total_ram_bytes();
-        let detection_count = self.engine.detections.len();
-
-        // 4. RadarScope chrome: top bar, bottom playback transport, collapsible right drawer.
+        // 3. RadarScope chrome: top bar, bottom playback transport, collapsible right drawer.
         {
+            let mut style = self.engine.basemap_style;
             let mut cctx = ChromeContext {
-                frame: current_frame_arc.as_deref(),
-                frame_count,
-                ram_bytes,
+                frame: self.engine.current_frame(&self.state).map(AsRef::as_ref),
+                frame_count: self.engine.timeline(&self.state).len(),
+                ram_bytes: self.engine.timeline(&self.state).total_ram_bytes(),
                 telemetry: &telemetry,
-                basemap_style: &mut self.engine.basemap_style,
+                basemap_style: &mut style,
                 alert_count: alerts.len(),
-                detection_count,
+                detection_count: self.engine.detections.len(),
                 alerts_updating,
                 arwen_running: self.engine.arwen_status.running,
-                meso_ready: self.engine.current_meso_grid.is_some(),
+                meso_ready: self.engine.grid_for_frame(&self.state).is_some(),
                 mping: &self.engine.mping_manager,
             };
             draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
+            let timeline = self.engine.timeline(&self.state);
+            self.state.current_frame_idx = self
+                .state
+                .current_frame_idx
+                .min(timeline.len().saturating_sub(1));
+            cctx.frame_count = timeline.len();
+            cctx.frame = self.engine.current_frame(&self.state).map(AsRef::as_ref);
+            let grid = self.engine.grid_for_frame(&self.state).map(AsRef::as_ref);
+            cctx.meso_ready = grid.is_some();
             if self.state.meso_bar_open || cctx.meso_ready {
-                let grid = self.engine.current_meso_grid.as_deref();
                 let has_analysis = grid.is_some();
                 let sounding = self.state.meso.sounding_click_mode;
                 let action = meso_panel::draw_meso_toolbar(
@@ -286,16 +286,15 @@ impl eframe::App for RecastScopeApp {
                 }
             }
             draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
+            let focused = self.engine.focused_frame(&self.state);
+            cctx.frame = focused.as_deref();
             draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+            self.engine.basemap_style = style;
         }
 
-        let show_meso = self.state.view_mode != ViewMode::Volume3D
-            && self.state.meso.enabled
-            && self.engine.analysis_matches_frame(&self.state);
-        if show_meso && let Some(&(_, size)) = self.last_pane_sizes.first() {
-            self.engine.ensure_meso_layers(&ctx, &self.state, size);
-        }
+        let current_frame_arc = self.engine.current_frame(&self.state).cloned();
 
+        // 4. Reserve the RHI dock before sizing map textures.
         let rhi = self.state.rhi_open.then(|| {
             let action = rhi_panel::draw_rhi_dock(
                 ui,
@@ -314,21 +313,6 @@ impl eframe::App for RecastScopeApp {
         });
 
         // 5. Lay out the map and volume in independent, clipped viewports.
-        let pane_count = self.state.layout.pane_count();
-        let mut panes_data = Vec::with_capacity(pane_count);
-        for idx in 0..pane_count {
-            let product = self.state.pane_products[idx];
-            let slot = self.engine.pane_slot(idx);
-            panes_data.push(PaneViewData {
-                pane_index: idx,
-                product,
-                radar_texture: slot.map(|s| s.texture.id()),
-                radar_rect_bounds: slot.map(|s| s.bounds),
-                sweep_tilt_deg: slot.and_then(|s| s.sweep_tilt_deg),
-                sweep_nyquist_mps: slot.and_then(|s| s.sweep_nyquist_mps),
-            });
-        }
-
         let site_lat_lon = current_frame_arc
             .as_deref()
             .map(|f| (f.site_lat, f.site_lon))
@@ -340,9 +324,42 @@ impl eframe::App for RecastScopeApp {
             .frame(panel_frame)
             .show_inside(ui, |ui| {
                 let mut draw_map = |ui: &mut egui::Ui, state: &mut UiState| {
+                    // Size both sources from this pass, including the first pass after
+                    // changing layout or opening the drawer.
+                    let sizes = viewport::pane_sizes(ui.available_rect_before_wrap(), state);
+                    self.engine.ensure_pane_textures(&ctx, state, &sizes);
+                    let show_meso =
+                        state.meso.enabled && self.engine.grid_for_frame(state).is_some();
+                    if show_meso {
+                        let idx = usize::from(state.comparing());
+                        self.engine.ensure_meso_layers(&ctx, state, sizes[idx].1);
+                    }
+                    let panes_data: Vec<_> = (0..state.pane_count())
+                        .map(|idx| {
+                            let slot = self.engine.pane_slot(idx);
+                            PaneViewData {
+                                pane_index: idx,
+                                product: state.pane_product(idx),
+                                radar_texture: slot.map(|s| s.texture.id()),
+                                radar_rect_bounds: slot.map(|s| s.bounds),
+                                sweep_tilt_deg: slot.and_then(|s| s.sweep_tilt_deg),
+                                sweep_nyquist_mps: slot.and_then(|s| s.sweep_nyquist_mps),
+                            }
+                        })
+                        .collect();
+                    let (obs, sim, compare_delta_min) = if state.comparing() {
+                        self.engine.compare_frame_pair(state)
+                    } else {
+                        (None, None, None)
+                    };
                     let reports = self.engine.mping_manager.reports();
                     let render_input = PaneRenderInput {
                         panes: &panes_data,
+                        obs_frame: obs.as_deref(),
+                        sim_frame: sim.as_deref(),
+                        compare_delta_min,
+                        obs_count: self.engine.obs_ring.len(),
+                        sim_count: self.engine.sim_ring.len(),
                         meso_fill: if show_meso {
                             self.engine.meso_fill()
                         } else {
@@ -369,17 +386,13 @@ impl eframe::App for RecastScopeApp {
                         current_frame: current_frame_arc.as_deref(),
                         site_lat_lon,
                     };
-                    let new_sizes = draw_multi_pane_viewport(
+                    draw_multi_pane_viewport(
                         ui,
                         state,
                         &mut self.tile_cache,
                         &render_input,
                         &mut self.commands,
                     );
-                    if !new_sizes.is_empty() && new_sizes != self.last_pane_sizes {
-                        self.last_pane_sizes = new_sizes;
-                        ctx.request_repaint();
-                    }
                 };
                 let rect = ui.available_rect_before_wrap();
                 let mut volume_rect = rect;
@@ -550,7 +563,6 @@ mod tests {
             engine,
             state,
             tile_cache: TileTextureCache::new(),
-            last_pane_sizes: vec![(0, (480, 520)), (1, (480, 520))],
             last_step_at: Instant::now(),
             commands: Vec::new(),
         };
@@ -571,6 +583,14 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         tick(&mut app, vec![]);
+        let products = app.state.pane_products;
+        tick(&mut app, vec![key(Key::C, true), key(Key::C, false)]);
+        assert_eq!(app.state.compare_mode, state::CompareMode::SideBySide);
+        app.state.compare_mode = state::CompareMode::Swipe;
+        tick(&mut app, vec![key(Key::C, true), key(Key::C, false)]);
+        assert_eq!(app.state.compare_mode, state::CompareMode::Off);
+        assert_eq!(app.state.layout, PaneLayout::Dual);
+        assert_eq!(app.state.pane_products, products);
         for key_name in [Key::M, Key::S, Key::Tab, Key::A] {
             tick(&mut app, vec![key(key_name, true), key(key_name, false)]);
         }
