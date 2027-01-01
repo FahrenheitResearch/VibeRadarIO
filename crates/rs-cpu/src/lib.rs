@@ -1,14 +1,18 @@
 //! Multi-threaded Rayon CPU reference polar renderer, dealiaser, signature detector & stress synthesizer.
 
 pub mod dealias;
+pub mod derived;
 pub mod detect;
 pub mod render;
 pub mod synth;
+pub mod volume3d;
 
 pub use dealias::dealias_sweep_cpu;
+pub use derived::{compute_rotation_tracks, render_derived_mercator_cpu};
 pub use detect::detect_signatures_cpu;
 pub use render::render_sweep_cpu;
 pub use synth::{synthesize_demo_supercell, synthesize_stress_loop};
+pub use volume3d::{CpuVolume3dCache, render_cross_section_cpu, render_volume_3d_cpu};
 
 #[cfg(test)]
 mod tests {
