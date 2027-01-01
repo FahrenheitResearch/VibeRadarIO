@@ -1,0 +1,87 @@
+name: CI and release
+
+'on':
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }}, x64)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            binary: VibeRadarIO.exe
+          - os: ubuntu-24.04
+            binary: VibeRadarIO
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Ubuntu GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libgtk-3-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+
+      - name: Install Rust 1.94
+        run: rustup toolchain install 1.94.0 --profile minimal
+
+      - name: Build release binary
+        run: cargo +1.94.0 build --locked --release --bin VibeRadarIO
+
+      - name: Run workspace tests without a GPU
+        run: cargo +1.94.0 test --locked --release --workspace --exclude rs-cuda -- --test-threads=1
+
+      # The rs-cuda tests initialize a real CUDA device, unavailable on these runners.
+      - name: Compile CUDA tests
+        run: cargo +1.94.0 test --locked --release -p rs-cuda --no-run
+
+      - name: Save tagged binary
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.os }}-x64
+          path: target/release/${{ matrix.binary }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*-x64
+          merge-multiple: true
+
+      - name: Name Linux binary and compute SHA-256 checksums
+        run: |
+          mv VibeRadarIO VibeRadarIO-linux-x64
+          sha256sum VibeRadarIO.exe VibeRadarIO-linux-x64 > SHA256SUMS
+
+      - name: Publish binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(VibeRadarIO.exe VibeRadarIO-linux-x64 SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes
+          fi
