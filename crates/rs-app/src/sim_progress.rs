@@ -1,13 +1,13 @@
 //! Floating ArWen and FlashDA telemetry, anchored below the top toolbar.
 
 use egui::{
-    Align, Align2, Area, Color32, FontId, Id, Layout, Order, Rect, Sense, Stroke, StrokeKind, Ui,
-    pos2, vec2,
+    Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Order, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, emath::GuiRounding, pos2, vec2,
 };
 
 use crate::theme::{
-    ACCENT_AMBER as AMBER, ACCENT_CRIMSON as CRIMSON, ACCENT_CYAN as SKY,
-    ACCENT_EMERALD as EMERALD, GLASS_SPECULAR, TEXT_MUTED as SLATE, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_CRIMSON as CRIMSON, ACCENT_CYAN as SKY, ACCENT_EMERALD as EMERALD, BG_CANVAS,
+    GLASS_SPECULAR, TEXT_MUTED as SLATE, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui_kit::{
     glass_frame, paint_glass_panel, paint_meter_bar, paint_pulse_dot, pill_button,
@@ -15,8 +15,49 @@ use crate::ui_kit::{
 
 const MAX_WIDTH: f32 = 520.0;
 const RADIUS: f32 = 11.0;
-const STEPS: [&str; 5] = ["DOM", "FETCH", "PREP", "DA", "WRF"];
+const STEPS: [&str; 4] = ["INIT", "ASSIM", "SOLVE", "STREAM"];
+const MARKER_WIDTH: f32 = 19.0;
 const LOG_LINES: usize = 6;
+const LOG_ROW: f32 = 15.0;
+const LOG_HEIGHT: f32 = LOG_LINES as f32 * LOG_ROW + 14.0;
+// Chrome may translate the island below the toolbar after this pass.
+const BELOW_TOOLBAR: f32 = 66.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Init,
+    Assim,
+    Solve,
+    Stream,
+}
+
+impl SimProgressView<'_> {
+    fn pipeline_stage(&self) -> Stage {
+        // Rapid cycles can run independently of a previous forecast's counters.
+        if self.da_active && !self.running && self.stage != "error" {
+            return Stage::Assim;
+        }
+        match self.phase_step {
+            // Integration and frame delivery share step 5. Tiling only describes
+            // the model's memory plan, even when no scans have been published.
+            5 if self.frames_generated == 0 => Stage::Solve,
+            5.. => Stage::Stream,
+            4 => Stage::Assim,
+            _ if self.da_active && self.stage != "error" => Stage::Assim,
+            _ => Stage::Init,
+        }
+    }
+
+    fn accent(&self) -> Color32 {
+        if self.stage == "error" {
+            CRIMSON
+        } else if matches!(self.pipeline_stage(), Stage::Assim | Stage::Stream) {
+            EMERALD
+        } else {
+            SKY
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SimProgressAction {
@@ -77,7 +118,19 @@ impl<'a> From<(&'a rs_core::ArwenStatus, f32)> for SimProgressView<'a> {
             eta_secs: status.eta_secs,
             current_valid_utc: status.current_valid_utc.as_deref(),
             tile_streaming: status.tile_streaming_active,
-            estimated_vram_gb: status.estimated_vram_gb,
+            // Standalone DA has no model allocation. Only use a CUDA sample
+            // there, never the tile plan left behind by a previous run.
+            estimated_vram_gb: if status.running
+                && (da.used_cuda || (!da.active && status.phase_step != 4))
+                && status.estimated_vram_gb.is_finite()
+                && status.estimated_vram_gb > 0.0
+            {
+                status.estimated_vram_gb
+            } else if da.used_cuda && da.peak_vram_mb.is_finite() {
+                da.peak_vram_mb / 1024.0
+            } else {
+                0.0
+            },
             da_active: da.active,
             da_summary,
             last_message: &status.last_message,
@@ -118,18 +171,25 @@ pub fn draw_sim_progress_strip(
         .default_width(width)
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            let island = glass_frame(RADIUS, true).show(ui, |ui| {
+            // Keep the body above the map center even at 960x540 with 2x scaling.
+            let compact = bounds.height() < 320.0;
+            ui.spacing_mut().item_spacing = vec2(5.0, if compact { 1.0 } else { 3.0 });
+            let scale = ui.painter().pixels_per_point();
+            let px = scale.recip();
+            let mut frame = glass_frame(RADIUS, true)
+                .inner_margin(Margin::symmetric(10, if compact { 2 } else { 5 }));
+            frame.stroke.width = px;
+            let island = frame.show(ui, |ui| {
                 let action = draw_header(ui, view, log_expanded);
                 draw_readouts(ui, view);
                 draw_status(ui, view);
                 action
             });
-            let rect = island.response.rect;
+            let rect = island.response.rect.round_to_pixels(scale);
             ui.painter().hline(
                 rect.left() + RADIUS..=rect.right() - RADIUS,
-                rect.top() + 0.5,
-                Stroke::new(1.0, GLASS_SPECULAR),
+                rect.top() + 0.5 * px,
+                Stroke::new(px, GLASS_SPECULAR),
             );
 
             let open = ui.ctx().animate_bool_with_time_and_easing(
@@ -139,7 +199,16 @@ pub fn draw_sim_progress_strip(
                 egui::emath::easing::cubic_in_out,
             );
             if open > 0.0 {
-                draw_log(ui, view.recent_log, open);
+                // On short displays tuck the drawer under the left half of
+                // the island. Size it for the whole animation to avoid reflow.
+                let bottom =
+                    BELOW_TOOLBAR + rect.height() + ui.spacing().item_spacing.y + LOG_HEIGHT;
+                let log_width = if bottom + 12.0 > bounds.height() * 0.5 {
+                    width * 0.5 - 24.0
+                } else {
+                    width
+                };
+                draw_log(ui, view.recent_log, open, log_width);
             }
             island.inner
         })
@@ -153,6 +222,20 @@ fn draw_header(
 ) -> SimProgressAction {
     let mut action = SimProgressAction::default();
     let mut wrap = false;
+    let active = view.pipeline_stage() as usize;
+    let accent = view.accent();
+    let steps = std::array::from_fn::<_, { STEPS.len() }, _>(|i| {
+        let color = match i.cmp(&active) {
+            std::cmp::Ordering::Less => EMERALD,
+            std::cmp::Ordering::Equal => accent,
+            std::cmp::Ordering::Greater => SLATE,
+        };
+        ui.painter()
+            .layout_no_wrap(STEPS[i].into(), FontId::monospace(11.5), color)
+    });
+    let content_width = steps.iter().map(|s| s.size().x + MARKER_WIDTH).sum::<f32>();
+    let pipeline = |ui: &Ui, rect| draw_pipeline(ui, rect, &steps, content_width, active, accent);
+
     // Measure the actual pills first so the tracker can move to its own row.
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 24.0),
@@ -172,25 +255,9 @@ fn draw_header(
             if action.toggle_log {
                 *log_expanded = !*log_expanded;
             }
-
             let mut space = ui.available_rect_before_wrap();
-            let pulse = if view.stage == "error" {
-                CRIMSON
-            } else if view.da_active || view.phase_step == 5 {
-                EMERALD
-            } else {
-                AMBER
-            };
-            paint_pulse_dot(
-                ui.painter(),
-                space.left_center() + vec2(10.0, 0.0),
-                3.5,
-                pulse,
-                ui.input(|i| i.time),
-            );
-            space.min.x += 24.0;
-            space.max.x -= 3.0;
-            wrap = space.width() < 218.0;
+            space.max.x -= 6.0;
+            wrap = space.width() < content_width + (steps.len() - 1) as f32 * 12.0;
             if wrap {
                 let title = if view.stage == "error" {
                     "Error"
@@ -199,110 +266,206 @@ fn draw_header(
                 } else {
                     "ArWen"
                 };
-                let text = single_line(ui, title, 11.5, pulse, space.width());
+                let text = single_line(ui, title, FontId::monospace(11.5), accent, space.width());
                 ui.painter().galley(
                     space.left_center() - vec2(0.0, text.size().y / 2.0),
                     text,
-                    pulse,
+                    accent,
                 );
             } else {
-                draw_pipeline(ui, view, space);
+                pipeline(ui, space);
             }
         },
     );
     if wrap {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-        draw_pipeline(ui, view, rect);
+        pipeline(ui, rect);
     }
     action
 }
 
-fn draw_pipeline(ui: &Ui, view: &SimProgressView<'_>, rect: Rect) {
-    let step = if view.da_active && !view.running && view.stage != "error" {
-        4
-    } else {
-        view.phase_step.clamp(1, 5)
-    };
-    let pitch = (rect.width() + 4.0) / STEPS.len() as f32;
+fn draw_pipeline(
+    ui: &Ui,
+    rect: Rect,
+    steps: &[std::sync::Arc<egui::Galley>],
+    content_width: f32,
+    active: usize,
+    accent: Color32,
+) {
     let painter = ui.painter();
-    for (i, name) in STEPS.iter().enumerate() {
-        let index = i as u8 + 1;
-        let active = index == step;
-        let color = match index.cmp(&step) {
-            std::cmp::Ordering::Less => EMERALD,
-            std::cmp::Ordering::Equal if view.stage == "error" => CRIMSON,
-            std::cmp::Ordering::Equal => SKY,
-            std::cmp::Ordering::Greater => SLATE,
-        };
-        let x = rect.left() + (i as f32 + 0.5) * pitch - 2.0;
-        let pill = Rect::from_center_size(pos2(x, rect.center().y), vec2(pitch - 4.0, 19.0));
-        if active {
-            painter.rect_filled(pill.expand(2.0), 12, color.gamma_multiply_u8(30));
+    let px = painter.pixels_per_point().recip();
+    let gap = (rect.width() - content_width) / (steps.len() - 1) as f32;
+    let y = rect.center().y;
+    let mut x = rect.left();
+    for (i, label) in steps.iter().enumerate() {
+        let dot = pos2(x + 7.0, y);
+        if i < active {
+            painter.circle_filled(dot, 5.5, EMERALD);
+            painter.add(Shape::line(
+                vec![
+                    dot + vec2(-2.8, 0.0),
+                    dot + vec2(-0.8, 2.0),
+                    dot + vec2(2.9, -2.1),
+                ],
+                Stroke::new(1.5, BG_CANVAS),
+            ));
+        } else if i == active {
+            paint_pulse_dot(painter, dot, 3.5, accent, ui.input(|i| i.time));
+        } else {
+            painter.circle_stroke(dot, 3.5, Stroke::new(px, SLATE));
         }
-        painter.rect(
-            pill,
-            10,
-            color.gamma_multiply_u8(if active { 42 } else { 22 }),
-            Stroke::new(1.0, color.gamma_multiply_u8(if active { 190 } else { 48 })),
-            StrokeKind::Inside,
+        x += MARKER_WIDTH;
+        painter.galley(
+            pos2(x, y - label.size().y / 2.0),
+            label.clone(),
+            TEXT_PRIMARY,
         );
-        let text = single_line(ui, name, 11.0, color, pill.width() - 2.0);
-        painter.galley(pill.center() - text.size() * 0.5, text, color);
+        x += label.size().x;
+        if i + 1 < steps.len() {
+            let color = if i < active {
+                EMERALD
+            } else {
+                SLATE.gamma_multiply_u8(145)
+            };
+            let mid = pos2(x + gap * 0.5, y);
+            painter.add(Shape::line(
+                vec![
+                    mid + vec2(-1.5, -3.0),
+                    mid + vec2(1.5, 0.0),
+                    mid + vec2(-1.5, 3.0),
+                ],
+                Stroke::new(1.2, color),
+            ));
+            x += gap;
+        }
     }
 }
 
 fn draw_readouts(ui: &mut Ui, view: &SimProgressView<'_>) {
-    let fraction = view
-        .progress_fraction
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(0.0, 1.0));
-    let percent = fraction.map_or_else(|| "--%".into(), |f| format!("{:.0}%", f * 100.0));
-    let eta = view
-        .eta_secs
-        .map_or_else(|| "--:--".into(), format_duration_clock);
-    let accent = if view.stage == "error" { CRIMSON } else { SKY };
-    let (mut rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
-    let small = rect.width() < 340.0;
-    let size = if small { 10.5 } else { 11.5 };
-    let gap = if small { 7.0 } else { 13.0 };
-    for (value, color) in [
-        (format!("ETA {eta}"), TEXT_SECONDARY),
-        (format!("+{:.0}m", view.sim_lead_minutes), TEXT_PRIMARY),
+    let lead = |minutes: f32| {
+        if minutes.is_finite() && minutes >= 0.0 {
+            format!("+{minutes:.0}m")
+        } else {
+            "--".into()
+        }
+    };
+    let horizon = if view.duration_minutes > 0.0 {
+        lead(view.duration_minutes)
+    } else {
+        "--".into()
+    };
+    let expected = if view.expected_frames > 0 {
+        view.expected_frames.to_string()
+    } else {
+        "--".to_owned()
+    };
+    let vram = view.estimated_vram_gb;
+    let gpu = vram.is_finite() && vram > 0.0;
+    let readings = [
         (
-            format!("{}/{}", view.frames_generated, view.expected_frames),
-            TEXT_PRIMARY,
-        ),
-        (percent, accent),
-    ] {
-        let text = single_line(ui, &value, size, color, rect.width());
-        let pos = rect.right_center() - vec2(text.size().x, text.size().y * 0.5);
-        ui.painter().galley(pos, text, color);
-        rect.max.x = pos.x - gap;
-    }
-    if rect.width() > 4.0 {
-        draw_meter(
-            ui,
-            Rect::from_center_size(rect.center(), vec2(rect.width(), 8.0)),
-            fraction,
-            accent,
-        );
-    }
-    response.on_hover_ui(|ui| {
-        ui.label(view.phase);
-        ui.monospace(format!(
-            "Elapsed {}   Horizon {:.0}m",
+            "ELAPSED",
             format_duration_clock(view.elapsed_secs),
-            view.duration_minutes
-        ));
-        if let Some(utc) = view.current_valid_utc.filter(|s| !s.is_empty()) {
-            ui.monospace(format!("Valid {utc}"));
-        }
-        ui.monospace(format!("VRAM {:.1} GB", view.estimated_vram_gb));
-        if view.tile_streaming {
-            ui.monospace("Tile streaming");
-        }
+            TEXT_PRIMARY,
+            6,
+        ),
+        (
+            "LEAD",
+            format!("{} / {horizon}", lead(view.sim_lead_minutes)),
+            SKY,
+            2 * horizon.len() + 3,
+        ),
+        (
+            "FRAMES",
+            format!("{}/{expected}", view.frames_generated),
+            TEXT_PRIMARY,
+            2 * expected.len() + 1,
+        ),
+        ("VRAM", format!("~{vram:.1} GB"), EMERALD, 0),
+    ];
+    // Reserve the counter's final digit count so the columns don't move as
+    // the lead and delivered frame count cross powers of ten.
+    let value_size = if ui.available_width() < 460.0 {
+        11.0
+    } else {
+        12.0
+    };
+    let digit = ui
+        .painter()
+        .layout_no_wrap("0".into(), FontId::monospace(value_size), TEXT_PRIMARY)
+        .size()
+        .x;
+    let cells = readings.map(|(label, value, color, chars)| {
+        let badge = label == "VRAM";
+        let label = ui.painter().layout_no_wrap(
+            label.into(),
+            FontId::monospace(10.0),
+            if badge { EMERALD } else { SLATE },
+        );
+        let value = ui
+            .painter()
+            .layout_no_wrap(value, FontId::monospace(value_size), color);
+        let slot = value.size().x.max(digit * chars as f32);
+        let width = label.size().x + 5.0 + slot + if badge { 14.0 } else { 0.0 };
+        (label, value, width, badge)
     });
+    let cells = &cells[..if gpu { 4 } else { 3 }];
+    let needed = cells.iter().map(|c| c.2).sum::<f32>() + 10.0 * (cells.len() - 1) as f32;
+    let columns = if needed <= ui.available_width() {
+        cells.len()
+    } else {
+        2
+    };
+    for row in cells.chunks(columns) {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        let used = row.iter().map(|c| c.2).sum::<f32>();
+        let gap = (rect.width() - used) / (row.len() - 1).max(1) as f32;
+        let mut x = rect.left();
+        let painter = ui.painter();
+        for (label, value, width, badge) in row {
+            if *badge {
+                let badge = Rect::from_min_size(pos2(x, rect.top()), vec2(*width, rect.height()));
+                paint_badge(ui, badge);
+            }
+            let pad = if *badge { 7.0 } else { 0.0 };
+            for (g, start) in [(label, x + pad), (value, x + width - pad - value.size().x)] {
+                painter.galley(
+                    pos2(start, rect.center().y - g.size().y * 0.5),
+                    g.clone(),
+                    TEXT_PRIMARY,
+                );
+            }
+            x += width + gap;
+        }
+        response.on_hover_ui(|ui| {
+            if !view.phase.is_empty() {
+                ui.label(view.phase);
+            }
+            if let Some(utc) = view.current_valid_utc.filter(|s| !s.is_empty()) {
+                ui.monospace(format!("Valid {utc}"));
+            }
+            if gpu {
+                ui.monospace(format!("Estimated GPU memory {vram:.2} GB"));
+            }
+            if view.tile_streaming {
+                ui.monospace("Tile streaming");
+            }
+        });
+    }
+}
+
+fn paint_badge(ui: &Ui, rect: Rect) {
+    let painter = ui.painter();
+    painter.rect(
+        rect.round_to_pixels(painter.pixels_per_point()),
+        9,
+        EMERALD.gamma_multiply_u8(26),
+        Stroke::new(
+            painter.pixels_per_point().recip(),
+            EMERALD.gamma_multiply_u8(95),
+        ),
+        StrokeKind::Inside,
+    );
 }
 
 fn draw_meter(ui: &Ui, rect: Rect, fraction: Option<f32>, accent: Color32) {
@@ -338,26 +501,58 @@ fn draw_status(ui: &mut Ui, view: &SimProgressView<'_>) {
         ("", phase, _) => phase,
         (message, _, _) => message,
     };
-    if message.is_empty() && view.da_summary.is_empty() {
-        return;
+    let accent = view.accent();
+    let fraction = view
+        .progress_fraction
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    let percent = fraction.map_or_else(|| "--%".into(), |f| format!("{:.0}%", f * 100.0));
+    let eta = view
+        .eta_secs
+        .map_or_else(|| "--:--".into(), format_duration_clock);
+    let (mut row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let meter_width = if message.is_empty() && view.da_summary.is_empty() {
+        (row.width() - 120.0).max(40.0)
+    } else if view.da_summary.is_empty() {
+        row.width() * 0.18
+    } else {
+        40.0
+    };
+    let meter = Rect::from_center_size(
+        row.left_center() + vec2(meter_width / 2.0, 0.0),
+        vec2(meter_width, 7.0),
+    );
+    draw_meter(ui, meter, fraction, accent);
+    row.min.x = meter.right() + 6.0;
+    for (value, color) in [(percent, accent), (format!("ETA {eta}"), TEXT_SECONDARY)] {
+        let g = single_line(ui, &value, FontId::monospace(11.0), color, row.width());
+        let pos = row.left_center() - vec2(0.0, g.size().y / 2.0);
+        row.min.x += g.size().x + 7.0;
+        ui.painter().galley(pos, g, color);
     }
-    let (mut row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 19.0), Sense::hover());
+
     if !view.da_summary.is_empty() {
-        let width = if message.is_empty() {
+        let reserve = if message.is_empty() { 0.0 } else { 82.0 };
+        let available = if ui.available_width() >= 420.0 {
             row.width()
         } else {
-            row.width() - 82.0
+            ui.available_width()
         };
-        let text = single_line(ui, &view.da_summary, 10.5, EMERALD, width - 14.0);
+        let text = single_line(
+            ui,
+            &view.da_summary,
+            FontId::monospace(10.5),
+            EMERALD,
+            available - reserve - 14.0,
+        );
+        if row.width() < text.size().x + 14.0 + reserve {
+            row = ui
+                .allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover())
+                .0;
+        }
         let mut badge = row;
         badge.min.x = badge.right() - text.size().x - 14.0;
-        ui.painter().rect(
-            badge,
-            10,
-            EMERALD.gamma_multiply_u8(26),
-            Stroke::new(1.0, EMERALD.gamma_multiply_u8(95)),
-            StrokeKind::Inside,
-        );
+        paint_badge(ui, badge);
         ui.painter()
             .galley(badge.center() - text.size() * 0.5, text, EMERALD);
         ui.interact(badge, ui.id().with("da"), Sense::hover())
@@ -370,7 +565,7 @@ fn draw_status(ui: &mut Ui, view: &SimProgressView<'_>) {
         } else {
             TEXT_SECONDARY
         };
-        let text = single_line(ui, message, 11.0, color, row.width());
+        let text = single_line(ui, message, FontId::proportional(11.0), color, row.width());
         if text.elided {
             ui.interact(row, ui.id().with("message"), Sense::hover())
                 .on_hover_text(message);
@@ -386,20 +581,17 @@ fn draw_status(ui: &mut Ui, view: &SimProgressView<'_>) {
 fn single_line(
     ui: &Ui,
     value: &str,
-    size: f32,
+    font: FontId,
     color: Color32,
     width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job =
-        egui::text::LayoutJob::simple_singleline(value.into(), FontId::monospace(size), color);
+    let mut job = egui::text::LayoutJob::simple_singleline(value.into(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
     ui.painter().layout_job(job)
 }
 
-fn draw_log(ui: &mut Ui, lines: &[String], open: f32) {
-    const ROW: f32 = 15.0;
-    let height = (LOG_LINES as f32 * ROW + 14.0) * open;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+fn draw_log(ui: &mut Ui, lines: &[String], open: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(0.0), LOG_HEIGHT * open), Sense::hover());
     paint_glass_panel(ui.painter(), rect, RADIUS, false);
     let clip = rect.shrink2(vec2(11.0, 7.0));
     if !clip.is_positive() {
@@ -408,17 +600,17 @@ fn draw_log(ui: &mut Ui, lines: &[String], open: f32) {
     let painter = ui.painter().with_clip_rect(clip);
     let tail = &lines[lines.len().saturating_sub(LOG_LINES)..];
     for (index, line) in tail.iter().enumerate() {
-        let y = clip.top() + index as f32 * ROW;
+        let y = clip.top() + index as f32 * LOG_ROW;
         if y >= clip.bottom() {
             break;
         }
-        let row = Rect::from_min_size(pos2(clip.left(), y), vec2(clip.width(), ROW));
+        let row = Rect::from_min_size(pos2(clip.left(), y), vec2(clip.width(), LOG_ROW));
         let color = if index + 1 == tail.len() {
             EMERALD
         } else {
             TEXT_SECONDARY
         };
-        let text = single_line(ui, line, 11.0, color, row.width());
+        let text = single_line(ui, line, FontId::monospace(11.0), color, row.width());
         if text.elided {
             ui.interact(row.intersect(clip), ui.id().with(index), Sense::hover())
                 .on_hover_text(line);
@@ -466,6 +658,7 @@ mod tests {
     struct Hud {
         ctx: Context,
         expanded: bool,
+        scale: Option<f32>,
     }
 
     impl Hud {
@@ -476,11 +669,19 @@ mod tests {
             events: Vec<Event>,
         ) -> (FullOutput, SimProgressAction) {
             crate::theme::apply_radarscope_theme(&self.ctx);
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.0))),
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(width, width * 9.0 / 16.0),
+                )),
                 events,
                 ..Default::default()
             };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = self.scale;
             let mut action = SimProgressAction::default();
             let output = self.ctx.run_ui(input, |ui| {
                 let before = ui.available_rect_before_wrap();
@@ -547,7 +748,9 @@ mod tests {
             ..Default::default()
         };
         let mut status = running();
-        hud.render(&SimProgressView::from((&status, 3.0)), 960.0);
+        let active = hud.render(&SimProgressView::from((&status, 3.0)), 960.0);
+        text(&active, "ASSIM");
+        text(&active, "Stop");
         status.running = false;
         status.da.active = false;
         for stage in ["idle", "done", "stopped"] {
@@ -555,6 +758,71 @@ mod tests {
             let (output, action) = hud.frame(&SimProgressView::from((&status, 3.0)), 960.0, vec![]);
             assert_eq!(action, SimProgressAction::default());
             assert_eq!(labels(&output).count(), 0);
+        }
+    }
+
+    #[test]
+    fn pipeline_checks_follow_the_solver_and_first_published_frame() {
+        let mut hud = Hud::default();
+        let mut view = SimProgressView {
+            running: true,
+            tile_streaming: true,
+            ..Default::default()
+        };
+        for _ in 0..12 {
+            hud.frame(&view, 960.0, vec![]);
+        }
+        for (step, frames, stage, color) in [
+            (0, 0, Stage::Init, SKY),
+            (1, 0, Stage::Init, SKY),
+            (2, 0, Stage::Init, SKY),
+            (3, 0, Stage::Init, SKY),
+            (4, 0, Stage::Assim, EMERALD),
+            (5, 0, Stage::Solve, SKY),
+            (5, 1, Stage::Stream, EMERALD),
+        ] {
+            view.phase_step = step;
+            view.frames_generated = frames;
+            assert_eq!(view.pipeline_stage(), stage);
+            let output = hud.render(&view, 960.0);
+            assert_pulse(&output, color);
+            let completed = output.shapes.iter().filter(|s| {
+                matches!(&s.shape, Shape::Circle(c) if c.radius == 5.5 && c.fill == EMERALD)
+            }).count();
+            assert_eq!(completed, stage as usize);
+            let label = text(&output, STEPS[completed]);
+            assert_eq!(label.galley.job.sections[0].format.color, color);
+            assert!(output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Circle(c) if c.radius == 3.5 && c.fill == color
+                    && (label.pos.x - c.center.x - 12.0).abs() < 1.0)
+            }));
+        }
+        view.running = false;
+        view.stage = "error";
+        assert_pulse(&hud.render(&view, 960.0), CRIMSON);
+        assert_eq!(view.pipeline_stage(), Stage::Stream);
+        view.stage = "done";
+        view.da_active = true;
+        assert_eq!(view.pipeline_stage(), Stage::Assim);
+    }
+
+    #[test]
+    fn cpu_assimilation_and_invalid_estimates_hide_the_gpu_badge() {
+        let mut hud = Hud::default();
+        let mut status = running();
+        status.estimated_vram_gb = 4.5;
+        let mut render = |status: &rs_core::ArwenStatus| {
+            hud.render(&SimProgressView::from((status, 1.0)), 480.0)
+        };
+        assert!(!labels(&render(&status)).any(|t| t.galley.text() == "VRAM"));
+        status.da.used_cuda = true;
+        text(&render(&status), "~4.5 GB");
+        status.da.active = false;
+        status.phase_step = 5;
+        text(&render(&status), "VRAM");
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            status.estimated_vram_gb = bad;
+            assert!(!labels(&render(&status)).any(|t| t.galley.text() == "VRAM"));
         }
     }
 
@@ -570,18 +838,21 @@ mod tests {
             hud.frame(&view, 960.0, vec![]);
         }
         let output = hud.render(&view, 960.0);
-        assert_eq!(text(&output, "DA").galley.job.sections[0].format.color, SKY);
+        assert_eq!(
+            text(&output, "ASSIM").galley.job.sections[0].format.color,
+            EMERALD
+        );
         assert_pulse(&output, EMERALD);
         view.da_active = false;
         view.running = true;
         view.phase_step = 2;
-        assert_pulse(&hud.render(&view, 960.0), AMBER);
+        assert_pulse(&hud.render(&view, 960.0), SKY);
         view.running = false;
         view.stage = "error";
         let output = hud.render(&view, 960.0);
         assert_pulse(&output, CRIMSON);
         assert_eq!(
-            text(&output, "FETCH").galley.job.sections[0].format.color,
+            text(&output, "INIT").galley.job.sections[0].format.color,
             CRIMSON
         );
         text(&output, "Simulation error");
@@ -593,6 +864,7 @@ mod tests {
         let mut status = running();
         status.phase_step = 5;
         status.phase = "Integration".into();
+        status.frames_generated = 0;
         status.da.active = false;
         status.da.bg_refl_rms_dbz = 40.8;
         status.da.an_refl_rms_dbz = 1.9;
@@ -600,60 +872,96 @@ mod tests {
         let output = Hud::default().render(&SimProgressView::from((&status, 3.0)), 960.0);
         text(&output, "DA: 40.8 -> 1.9 dBZ | 0.3s");
         assert_eq!(
-            text(&output, "DA").galley.job.sections[0].format.color,
+            text(&output, "ASSIM").galley.job.sections[0].format.color,
             EMERALD
         );
         assert_eq!(
-            text(&output, "WRF").galley.job.sections[0].format.color,
+            text(&output, "SOLVE").galley.job.sections[0].format.color,
             SKY
         );
     }
 
     #[test]
     fn centered_island_fits_pipeline_and_live_telemetry() {
-        let status = running();
-        let view = SimProgressView::from((&status, 3.0));
+        let mut status = running();
+        status.sim_lead_minutes = 15.0;
+        status.da.used_cuda = true;
+        status.da.peak_vram_mb = 6144.0;
+        let view = SimProgressView::from((&status, 1.0));
         let mut hud = Hud::default();
-        for width in [320.0, 480.0, 960.0, 1600.0] {
-            let output = hud.render(&view, width);
-            let rect = area_rect(&hud);
-            assert_eq!(rect.width(), MAX_WIDTH.min(width - 16.0));
-            assert_eq!(rect.center().x, width * 0.5);
-            assert_eq!(rect.top(), 12.0);
-            for (name, color) in STEPS.iter().zip([EMERALD, EMERALD, EMERALD, SKY, SLATE]) {
-                let step = text(&output, name);
-                assert_eq!(step.galley.job.sections[0].format.color, color);
-                assert!(!step.galley.elided);
-            }
-            for label in [
-                "42%",
-                "15/36",
-                "+75m",
-                "ETA 01:42",
-                "DA: 14.2 -> 3.1 dBZ | 4.8s",
-                "Log",
-                "Studio",
-                "Stop",
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            hud.scale = Some(scale);
+            for width in [
+                320.0,
+                960.0 / scale,
+                1280.0 / scale,
+                1920.0 / scale,
+                3840.0 / scale,
             ] {
+                let output = hud.render(&view, width);
+                assert_eq!(output.pixels_per_point, scale);
+                let rect = area_rect(&hud);
+                assert!((rect.width() - MAX_WIDTH.min(width - 16.0)).abs() < 1.0);
                 assert!(
-                    !text(&output, label).galley.elided,
-                    "{label} elided at {width}"
+                    (rect.center().x - width * 0.5).abs() < 1.0,
+                    "{rect:?} at {width} and {scale}x"
                 );
-            }
-            let mut occupied = Vec::new();
-            for label in labels(&output) {
-                let bounds = label.visual_bounding_rect();
-                assert!(
-                    rect.contains_rect(bounds),
-                    "{} outside {rect:?}",
-                    label.galley.text()
-                );
-                assert!(
-                    !occupied.iter().any(|r| bounds.intersects(*r)),
-                    "{} overlaps at {width}",
-                    label.galley.text()
-                );
-                occupied.push(bounds);
+                assert_eq!(rect.top(), 12.0);
+                if width >= 480.0 {
+                    assert!(rect.height() <= 80.0, "{rect:?} at {scale}x");
+                    assert!(BELOW_TOOLBAR + rect.height() < width * 9.0 / 32.0);
+                    assert!(
+                        !text(&output, view.last_message).galley.elided,
+                        "status elided at {width} and {scale}x"
+                    );
+                }
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::LineSegment { points, stroke }
+                        if (stroke.width * scale - 1.0).abs() < 0.001
+                        && (points[0].y * scale - (rect.top() * scale).round() - 0.5).abs() < 0.001
+                        && points[1].x - points[0].x > rect.width() - 24.0
+                )));
+                for (name, color) in STEPS.iter().zip([EMERALD, EMERALD, SLATE, SLATE]) {
+                    let step = text(&output, name);
+                    assert_eq!(step.galley.job.sections[0].format.color, color);
+                    assert!(!step.galley.elided);
+                }
+                for label in [
+                    "42%",
+                    "15/36",
+                    "ELAPSED",
+                    "01:14",
+                    "LEAD",
+                    "+15m / +60m",
+                    "FRAMES",
+                    "VRAM",
+                    "~6.0 GB",
+                    "ETA 01:42",
+                    "DA: 14.2 -> 3.1 dBZ | 4.8s",
+                    "Log",
+                    "Studio",
+                    "Stop",
+                ] {
+                    assert!(
+                        !text(&output, label).galley.elided,
+                        "{label} elided at {width}"
+                    );
+                }
+                let mut occupied = Vec::new();
+                for label in labels(&output) {
+                    let bounds = label.visual_bounding_rect();
+                    assert!(
+                        rect.contains_rect(bounds),
+                        "{} outside {rect:?}",
+                        label.galley.text()
+                    );
+                    assert!(
+                        !occupied.iter().any(|r| bounds.intersects(*r)),
+                        "{} overlaps at {width}",
+                        label.galley.text()
+                    );
+                    occupied.push(bounds);
+                }
             }
         }
     }
@@ -685,6 +993,47 @@ mod tests {
         );
         assert_eq!(hud.click(&view, "Log"), toggle);
         assert!(!hud.expanded);
+    }
+
+    #[test]
+    fn expanded_log_leaves_the_radar_center_clear_on_short_displays() {
+        let mut status = running();
+        status.phase_step = 5;
+        status.da.active = false;
+        status.estimated_vram_gb = 12.5;
+        status.elapsed_secs = 7380.0;
+        status.sim_lead_minutes = 360.0;
+        status.frames_generated = 361;
+        status.expected_frames = 721;
+        let mut hud = Hud {
+            expanded: true,
+            scale: Some(2.0),
+            ..Default::default()
+        };
+        let view = SimProgressView::from((&status, 12.0));
+        let output = hud.render(&view, 480.0);
+        for label in [
+            "2h 03m",
+            "+360m / +720m",
+            "361/721",
+            "~12.5 GB",
+            "message 3",
+            "message 8",
+        ] {
+            assert!(!text(&output, label).galley.elided);
+        }
+        let panel = area_rect(&hud);
+        let center = pos2(240.0, 135.0 - BELOW_TOOLBAR + panel.top());
+        assert!(panel.contains(center));
+        for shape in &output.shapes {
+            if let Shape::Rect(body) = &shape.shape {
+                assert!(
+                    !body.rect.contains(center),
+                    "panel covers map center: {body:?}"
+                );
+            }
+        }
+        assert!(text(&output, "message 8").visual_bounding_rect().right() < center.x);
     }
 
     #[test]

@@ -465,6 +465,7 @@ pub fn draw_multi_pane_viewport(
     ui.painter().rect_filled(total_rect, 0.0, BG_CANVAS);
 
     let swipe = state.compare_mode == CompareMode::Swipe;
+    let mut divider_highlighted = false;
     state.compare_swipe_pos = if state.compare_swipe_pos.is_finite() {
         state.compare_swipe_pos.clamp(0.05, 0.95)
     } else {
@@ -504,6 +505,7 @@ pub fn draw_multi_pane_viewport(
                 .interact(strip, ui.id().with("compare_divider"), Sense::drag())
                 .union(ui.interact(grip, ui.id().with("compare_grip"), Sense::drag()))
                 .on_hover_cursor(CursorIcon::ResizeHorizontal);
+            divider_highlighted = handle.hovered() || handle.dragged();
             if handle.dragged_by(PointerButton::Primary)
                 || handle.drag_stopped_by(PointerButton::Primary)
             {
@@ -1005,7 +1007,7 @@ pub fn draw_multi_pane_viewport(
         }
 
         if swipe {
-            draw_divider(&pane_painter, total_rect, split_x);
+            draw_divider(&pane_painter, total_rect, split_x, divider_highlighted);
         }
     }
 
@@ -1025,6 +1027,7 @@ pub fn draw_multi_pane_viewport(
             header_top = header_top.max(sim.bottom() + 8.0);
         }
     }
+    let grip = swipe.then(|| swipe_grip_rect(total_rect, split_x));
     if state.comparing()
         && let Some(rep) = &state.verify_report
     {
@@ -1040,15 +1043,18 @@ pub fn draw_multi_pane_viewport(
                 Some(area)
             }
         };
-        if let Some(area) = area
-            && let Some(strip) = draw_verification_strip(ui.painter(), area, rep)
-        {
-            let reserved = if hud_slots.is_some() { area } else { strip };
-            header_top = header_top.max(reserved.bottom() + 8.0);
+        if let Some(area) = area {
+            let mut available = area.intersect(total_rect);
+            if let Some(grip) = grip.filter(|g| g.intersects(available)) {
+                available.max.y = grip.top() - 4.0;
+            }
+            if let Some(strip) = draw_verification_strip(ui, available, rep, commands) {
+                let reserved = if hud_slots.is_some() { area } else { strip };
+                header_top = header_top.max(reserved.bottom() + 8.0);
+            }
         }
     }
 
-    let grip = swipe.then(|| swipe_grip_rect(total_rect, split_x));
     if let Some(layer) = state.active_tactical_layer
         && let Some((pill, close)) =
             draw_tactical_layer_pill(ui, total_rect, header_top, hud_slots, grip, layer)
@@ -1259,6 +1265,7 @@ pub fn draw_multi_pane_viewport(
                 sample.meso_primary_value = None;
             }
         }
+        sample.dualpol = Some(&state.dualpol_report);
         draw_cursor_probe(ui.painter(), resp.rect, pos, &sample);
     }
     // Keep the detailed inspector available without sampling a second time on every hover.
@@ -1608,11 +1615,38 @@ fn verification_color(score: f32) -> Color32 {
     }
 }
 
+// Match badge_pill's font and horizontal padding, plus a gap to the next control.
+fn compare_action_space(painter: &egui::Painter, label: &str) -> f32 {
+    let text = painter.layout_no_wrap(label.into(), FontId::monospace(11.0), Color32::PLACEHOLDER);
+    text.size().x.ceil() + 16.0 + 8.0
+}
+
+fn compare_action(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    anchor: Pos2,
+    label: &str,
+    accent: Color32,
+    hint: &str,
+) -> bool {
+    let rect = badge_pill(ui.painter(), anchor, label, accent);
+    // Capture drags too, so a press on a pill cannot pan the map or move the curtain.
+    let response = ui
+        .interact(rect.expand(2.0), id, Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
+    response.clicked()
+}
+
 fn draw_verification_strip(
-    painter: &egui::Painter,
+    ui: &mut egui::Ui,
     area: Rect,
     rep: &rs_arwen::storm_verify::PairVerificationReport,
+    commands: &mut Vec<UiCommand>,
 ) -> Option<Rect> {
+    let painter = ui.painter();
+    let area = area.intersect(ui.clip_rect());
     let scores = rep.scores_35dbz;
     let fss25 = rep.fss_35dbz_25km.fss;
     let layout = |separator: &str, tail_separator: &str| {
@@ -1673,9 +1707,15 @@ fn draw_verification_strip(
         );
         galley = painter.layout_job(compact);
     }
-    let size = galley.size() + padding;
+    let mut size = galley.size() + padding;
     if size.x > area.width() || size.y > area.height() {
         return None;
+    }
+    // Keep the existing score detail and wrapping when the action cannot fit.
+    let png_space = compare_action_space(painter, "PNG");
+    let show_png = size.x + png_space <= area.width();
+    if show_png {
+        size.x += png_space;
     }
     let scale = painter.pixels_per_point();
     let rect = Rect::from_min_size(area.center_top() - vec2(size.x * 0.5, 0.0), size)
@@ -1693,6 +1733,18 @@ fn draw_verification_strip(
         galley,
         TEXT_PRIMARY,
     );
+    if show_png
+        && compare_action(
+            ui,
+            ui.id().with("verify_png"),
+            rect.right_center() - vec2(png_space, 0.0),
+            "PNG",
+            ACCENT_CYAN,
+            "Export verification snapshot as PNG",
+        )
+    {
+        commands.push(UiCommand::ExportSnapshotPng);
+    }
     Some(rect)
 }
 
@@ -1700,10 +1752,12 @@ fn swipe_grip_rect(area: Rect, split_x: f32) -> Rect {
     Rect::from_center_size(pos2(split_x, area.center().y), SWIPE_GRIP_SIZE).intersect(area)
 }
 
-fn draw_divider(painter: &egui::Painter, total_rect: Rect, split_x: f32) {
+fn draw_divider(painter: &egui::Painter, total_rect: Rect, split_x: f32, highlighted: bool) {
     let scale = painter.pixels_per_point();
     let x = split_x.round_to_pixel_center(scale);
-    for (width, alpha) in [(10.0, 18), (5.0, 48), (1.5, 255)] {
+    let glow = [(24.0, 12), (16.0, 24)];
+    let core = [(10.0, 18), (5.0, 48), (1.5, 255)];
+    for (width, alpha) in glow.into_iter().filter(|_| highlighted).chain(core) {
         painter.vline(
             x,
             total_rect.y_range(),
@@ -1823,7 +1877,14 @@ fn draw_compare_header(
     let mut job = LayoutJob::simple_singleline(label, FontId::monospace(12.0), accent);
     job.wrap = TextWrapping::truncate_at_width(max_width - reserved);
     let galley = ui.painter().layout_job(job);
-    let width = (galley.size().x.ceil() + reserved).min(max_width);
+    // Leave the full selector in place, even when the shortcut won't fit.
+    let mut width = (galley.size().x.ceil() + reserved).min(max_width);
+    // Reserve the widest code throughout the cycle to keep the controls stationary.
+    let cycle_space = compare_action_space(ui.painter(), "Next VEL");
+    let show_cycle = width + cycle_space <= max_width;
+    if show_cycle {
+        width += cycle_space;
+    }
     let x = if sim {
         area.right() - 8.0 - width
     } else {
@@ -1836,9 +1897,14 @@ fn draw_compare_header(
         pos2(rect.right() - combo_offset, rect.top() + 4.0),
         combo_size,
     );
+    let cycle_anchor = combo_rect.left_center() - vec2(cycle_space, 0.0);
     let mut text_rect = rect.shrink(4.0);
     text_rect.min.x = rect.left() + label_start;
-    text_rect.max.x = combo_rect.left() - 5.0;
+    text_rect.max.x = if show_cycle {
+        cycle_anchor.x
+    } else {
+        combo_rect.left()
+    } - 5.0;
     let text_pos = pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5)
         .round_to_pixels(ui.painter().pixels_per_point());
     let badge = ui
@@ -1866,6 +1932,27 @@ fn draw_compare_header(
     ui.painter()
         .with_clip_rect(text_rect)
         .galley(text_pos, galley, accent);
+
+    if show_cycle {
+        let next = match (sim, state.pane_product(side)) {
+            (_, Reflectivity) => Velocity,
+            (false, Velocity) => CorrelationCoefficient,
+            (false, CorrelationCoefficient) => DifferentialReflectivity,
+            _ => Reflectivity,
+        };
+        if compare_action(
+            ui,
+            ui.id().with(("compare_cycle", side)),
+            cycle_anchor,
+            &format!("Next {}", next.short_code()),
+            accent,
+            next.display_name(),
+        ) {
+            state.active_pane = side;
+            state.set_active_product(next);
+            ui.ctx().request_repaint();
+        }
+    }
 
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -2409,7 +2496,7 @@ mod tests {
         for (width, rows) in [(380.0, 3), (540.0, 2), (960.0, 1)] {
             let area = Rect::from_min_size(pos2(8.0, COMMAND_CLEARANCE), vec2(width, 80.0));
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let strip = draw_verification_strip(ui.painter(), area, &rep).unwrap();
+                let strip = draw_verification_strip(ui, area, &rep, &mut Vec::new()).unwrap();
                 assert!(area.contains_rect(strip));
                 assert!(strip.top() >= COMMAND_CLEARANCE);
                 assert!((strip.center().x - area.center().x).abs() <= 0.5);
@@ -2446,7 +2533,8 @@ mod tests {
         let grip = swipe_grip_rect(pane, pane.center().x);
         let area = Rect::from_center_size(pos2(360., 184.), vec2(320., 44.));
         let _ = ctx.run_ui(Default::default(), |ui| {
-            let strip = draw_verification_strip(ui.painter(), area, &Default::default()).unwrap();
+            let strip =
+                draw_verification_strip(ui, area, &Default::default(), &mut Vec::new()).unwrap();
             assert!(area.contains_rect(strip));
             let (pill, _) = draw_tactical_layer_pill(
                 ui,
@@ -2504,7 +2592,7 @@ mod tests {
         for scale in [1.0, 1.5, 2.0] {
             ctx.set_pixels_per_point(scale);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                draw_divider(ui.painter(), area, 210.1);
+                draw_divider(ui.painter(), area, 210.1, false);
             });
             let line = egui::Shape::vline(210.0 + 0.5 / scale, area.y_range(), (1.5, ACCENT_CYAN));
             assert!(output.shapes.iter().any(|s| s.shape == line));
@@ -2855,6 +2943,14 @@ mod tests {
         ctx: &egui::Context,
         screen: Rect,
     ) -> impl FnMut(&mut UiState, Vec<egui::Event>) -> egui::FullOutput {
+        let mut render = map_frames_with_commands(ctx, screen);
+        move |state, events| render(state, events).0
+    }
+
+    fn map_frames_with_commands(
+        ctx: &egui::Context,
+        screen: Rect,
+    ) -> impl FnMut(&mut UiState, Vec<egui::Event>) -> (egui::FullOutput, Vec<UiCommand>) {
         let folder = rs_ingest::default_cache_dir().join("tiles");
         let tiles = TileManager::new(folder.clone());
         let vectors = VectorTileManager::new(folder);
@@ -2868,9 +2964,245 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ui| {
-                draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut Vec::new());
+            let mut commands = Vec::new();
+            let out = ctx.run_ui(raw, |ui| {
+                draw_multi_pane_viewport(ui, state, &mut cache, &input, &mut commands);
+            });
+            (out, commands)
+        }
+    }
+
+    #[test]
+    fn cursor_probe_tracks_live_dualpol_even_with_map_badges_hidden() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 640.));
+        let mut tick = map_frames(&ctx, screen);
+        let mut state = UiState {
+            show_dualpol_badges: false,
+            cursor_probe_enabled: true,
+            ..Default::default()
+        };
+        tick(&mut state, vec![]);
+        tick(&mut state, vec![egui::Event::PointerMoved(screen.center())]);
+        let (lat, lon) = state.hover_lat_lon.unwrap();
+        state.dualpol_report.freezing_level_km_agl = 3.8;
+        state
+            .dualpol_report
+            .zdr_columns
+            .push(rs_arwen::ZdrColumnSignature {
+                lat,
+                lon,
+                max_height_above_0c_km: 1.3,
+                peak_zdr_db: 3.4,
+                area_km2: 6.,
+                tilts_detected: 3,
+            });
+        let (y, x) = rs_core::destination_lat_lon(lat, lon, 14., 90.);
+        state.dualpol_report.tds_3d.push(rs_arwen::Tds3DSignature {
+            lat: y,
+            lon: x,
+            debris_top_km_agl: 4.8,
+            min_cc: 0.58,
+            peak_ref_dbz: 56.,
+            max_delta_vr_mps: 34.,
+            tilts_detected: 3,
+        });
+        // Refresh the live report under a stationary pointer.
+        let mut callouts = |state: &mut UiState| {
+            tick(state, vec![])
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    let egui::Shape::Text(t) = s.shape else {
+                        return None;
+                    };
+                    let label = t.galley.text();
+                    (label.starts_with("TDS ") || label.starts_with("ZDR COL "))
+                        .then(|| (label.to_owned(), t.galley.job.sections[0].format.color))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            callouts(&mut state),
+            [(
+                "TDS 4.8 km AGL · CC 0.58 · 14.0 km".into(),
+                Color32::from_rgb(255, 101, 123)
+            )]
+        );
+        state.dualpol_report.tds_3d.clear();
+        assert_eq!(
+            callouts(&mut state),
+            [(
+                "ZDR COL +3.4 dB · TOP 5.1 km".into(),
+                Color32::from_rgb(255, 187, 80)
+            )]
+        );
+        let column = &mut state.dualpol_report.zdr_columns[0];
+        (column.lat, column.lon) = rs_core::destination_lat_lon(lat, lon, 14.1, 90.);
+        assert!(callouts(&mut state).is_empty());
+    }
+
+    fn primary_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_at(pos: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            primary_button(pos, true),
+            primary_button(pos, false),
+        ]
+    }
+
+    #[test]
+    fn swipe_glow_follows_hover_and_drag_capture() {
+        use egui::Event::PointerMoved;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 540.));
+        let mut tick = map_frames(&ctx, screen);
+        let mut state = UiState {
+            compare_mode: CompareMode::Swipe,
+            compare_swipe_pos: 0.5,
+            ..Default::default()
+        };
+        let mut glowing = |events| {
+            let out = tick(&mut state, events);
+            let x = (screen.width() * state.compare_swipe_pos)
+                .round_to_pixel_center(out.pixels_per_point);
+            let halo = egui::Shape::vline(
+                x,
+                screen.y_range(),
+                (24., ACCENT_CYAN.gamma_multiply_u8(12)),
+            );
+            out.shapes.iter().any(|s| s.shape == halo)
+        };
+        let start = screen.center();
+        let end = start + vec2(180., 0.);
+        assert!(!glowing(vec![]));
+        assert!(glowing(vec![PointerMoved(start)]));
+        assert!(glowing(vec![primary_button(start, true)]));
+        assert!(glowing(vec![PointerMoved(end)]));
+        assert_eq!(state.compare_swipe_pos, end.x / screen.width());
+    }
+
+    #[test]
+    fn verification_png_click_exports_once_and_clears_swipe_grip() {
+        use crate::layout_engine::{HudLayoutInput, solve_hud_layout};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 540.));
+        let mut tick = map_frames_with_commands(&ctx, screen);
+        let mut state = UiState {
+            compare_mode: CompareMode::Swipe,
+            compare_swipe_pos: 0.5,
+            verify_report: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut slots = solve_hud_layout(HudLayoutInput {
+            screen,
+            rhi_dock_height: 0.,
+            sim_island_active: true,
+            compare_verify_active: true,
+            meso_dock_open: false,
+            right_inspector_open: false,
+            toasts_count: 0,
+        });
+        let mut render = |state: &mut UiState, area, events| {
+            slots.verify_strip = Some(area);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("hud_slot_rects"), slots));
+            tick(state, events)
+        };
+        let area = Rect::from_center_size(pos2(480., 180.), vec2(320., 44.));
+        let (out, commands) = render(&mut state, area, vec![]);
+        assert!(commands.is_empty());
+        let png = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "PNG" => {
+                    assert!(
+                        s.clip_rect
+                            .contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+                    );
+                    Some(s.clip_rect)
+                }
+                _ => None,
             })
+            .unwrap();
+        assert!(area.contains_rect(png));
+        assert!(!png.intersects(swipe_grip_rect(screen, screen.center().x)));
+        let (_, commands) = render(&mut state, area, click_at(png.center()));
+        assert!(matches!(
+            commands.as_slice(),
+            [UiCommand::ExportSnapshotPng]
+        ));
+        assert_eq!(state.compare_swipe_pos, 0.5);
+
+        // Keep the compact scores alone when even the small action won't fit.
+        let narrow = Rect::from_center_size(area.center(), vec2(210., 44.));
+        let (out, _) = render(&mut state, narrow, vec![]);
+        assert!(out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("CSI35"))
+        ));
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "PNG"))
+        );
+        let blocked = Rect::from_center_size(screen.center(), area.size());
+        let (out, _) = render(&mut state, blocked, vec![]);
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "PNG"))
+        );
+    }
+
+    #[test]
+    fn compare_shortcuts_cycle_only_the_clicked_source() {
+        use Product::*;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 640.));
+        for compare_mode in [CompareMode::Swipe, CompareMode::SideBySide] {
+            let ctx = egui::Context::default();
+            let mut tick = map_frames(&ctx, screen);
+            let mut state = UiState {
+                compare_mode,
+                ..Default::default()
+            };
+            for (side, next) in [
+                (0, Velocity),
+                (0, CorrelationCoefficient),
+                (0, DifferentialReflectivity),
+                (0, Reflectivity),
+                (1, Reflectivity),
+                (1, Velocity),
+                (1, Reflectivity),
+            ] {
+                let other = state.pane_product(1 - side);
+                let label = format!("Next {}", next.short_code());
+                let out = tick(&mut state, vec![]);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text() == label
+                                && (t.pos.x > screen.center().x) == (side == 1) =>
+                        {
+                            Some(s.clip_rect.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} for side {side}"));
+                tick(&mut state, click_at(pos));
+                assert_eq!(state.active_pane, side);
+                assert_eq!(state.pane_product(side), next);
+                assert_eq!(state.pane_product(1 - side), other);
+            }
         }
     }
 

@@ -21,16 +21,15 @@ use crate::ui_kit::{
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+K", "Universal Command Palette"),
-    ("Ctrl+P", "Export High-DPI Snapshot PNG"),
+    ("Ctrl+P", "Export a branded high-DPI PNG snapshot"),
     ("S", "SHARPpyRS Sounding & Hodograph (RAOB or WRF)"),
     ("B", "Barnes Surface Mesoanalysis (ASOS/METAR)"),
     ("F", "Launch 7s FlashDA + 4DEnVar Nowcast"),
-    ("D", "Toggle FlashDA & 4DEnVar Telemetry Card"),
+    ("D", "Toggle FlashDA telemetry and 4DEnVar diagnostics"),
     ("A", "ArWen & FlashDA Mission Control"),
     ("M", "SOTA Mesoanalysis Floating Dock"),
     ("C", "OBS | SIM Split & Swipe Compare"),
     ("I", "Toggle Floating Cursor Telemetry Probe"),
-    ("Right-Click", "5-Min Forecast Point Meteogram"),
     ("T", "Toggle Storm Forecast Cones & Mesoscale Boundaries"),
     ("3", "3D Volumetric Storm View"),
     ("X", "RHI Cross-Section"),
@@ -42,12 +41,21 @@ const SHORTCUTS: &[(&str, &str)] = &[
 const NAVIGATION: &[(&str, &str)] = &[
     ("Left / Right", "Previous / next frame"),
     ("Up / Down", "Higher / lower tilt"),
-    ("1 / 2 / 4", "Single / dual / quad"),
+    ("1 / 2 / 4", "Single / Dual / Quad"),
     ("Shift+C", "Recenter on site"),
     ("Home", "Reset zoom"),
     ("G", "Switch CPU / CUDA"),
     ("F1", "Keyboard shortcuts"),
     ("Esc", "Dismiss or cancel"),
+];
+
+const MAP_GESTURES: &[(&str, &str)] = &[
+    (
+        "Hover pane",
+        "Synced crosshairs in Dual, Quad and side-by-side Compare",
+    ),
+    ("Click", "Fly to a storm with its Active Threat pill"),
+    ("Right-Click", "Open a 5-min meteogram at the cursor"),
 ];
 
 /// Use a single modal layer for both the dim and the sheet so clicks cannot reach the map.
@@ -88,11 +96,30 @@ fn sheet_header(ui: &mut Ui, title: &str, focus_close: bool, detail: impl FnOnce
 }
 
 fn shortcut_rows(ui: &mut Ui, title: &str, shortcuts: &[(&str, &str)]) {
-    section_eyebrow(ui, title);
+    // Leave room for the last glyph to overhang its advance in Segoe UI Variable.
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(10.0)
+            .extra_letter_spacing(1.4)
+            .color(TEXT_MUTED),
+    );
     ui.spacing_mut().item_spacing.y = 4.0;
+    let font = FontId::monospace(11.5);
+    let cap_size = shortcuts.iter().fold(vec2(90.0, 21.0), |size, &(key, _)| {
+        let text = ui
+            .painter()
+            .layout_no_wrap(key.into(), font.clone(), ACCENT_CYAN);
+        size.max(text.size() + vec2(12.0, 4.0))
+    });
     for &(key, action) in shortcuts {
-        ui.horizontal(|ui| {
-            let (cap, _) = ui.allocate_exact_size(vec2(90.0, 21.0), Sense::hover());
+        // Stack the description when the remaining column would split words.
+        let layout = if ui.available_width() < cap_size.x + 135.0 {
+            Layout::top_down(Align::Min)
+        } else {
+            Layout::left_to_right(Align::Center)
+        };
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), cap_size.y), layout, |ui| {
+            let (cap, _) = ui.allocate_exact_size(cap_size, Sense::hover());
             ui.painter().rect(
                 cap,
                 RADIUS_CHIP,
@@ -104,12 +131,18 @@ fn shortcut_rows(ui: &mut Ui, title: &str, shortcuts: &[(&str, &str)]) {
                 cap.center(),
                 Align2::CENTER_CENTER,
                 key,
-                FontId::monospace(11.5),
+                font.clone(),
                 ACCENT_CYAN,
             );
             ui.add(egui::Label::new(RichText::new(action).size(13.0).color(TEXT_PRIMARY)).wrap());
         });
     }
+}
+
+fn navigation_rows(ui: &mut Ui) {
+    shortcut_rows(ui, "Navigation & display", NAVIGATION);
+    ui.add_space(10.0);
+    shortcut_rows(ui, "Map gestures", MAP_GESTURES);
 }
 
 fn draw_about_modal(ctx: &egui::Context, state: &UiState) {
@@ -145,36 +178,48 @@ fn draw_about_modal(ctx: &egui::Context, state: &UiState) {
     }
 
     let closed = sheet(ctx, id, 790.0, |ui| {
-        sheet_header(ui, "VibeRadarIO", !was_open, |ui| {
+        let version = |ui: &mut Ui| {
             pill_badge(
                 ui,
                 concat!("v", env!("CARGO_PKG_VERSION")),
                 BG_ACTIVE,
                 ACCENT_CYAN,
             );
-        });
+        };
+        if ui.available_width() >= 250.0 {
+            sheet_header(ui, "VibeRadarIO", !was_open, version);
+        } else {
+            sheet_header(ui, "VibeRadarIO", !was_open, |_| {});
+            version(ui);
+        }
         ui.label(RichText::new("Radar analysis and nowcasting workstation").color(TEXT_SECONDARY));
         ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() - 135.0).max(50.0))
+            .max_height(ui.available_height())
             .show(ui, |ui| {
                 let width = ui.available_width();
                 if width >= 700.0 {
+                    let card = card_frame().inner_margin(10);
+                    let side_width = 288.0;
+                    let main_width = width
+                        - side_width
+                        - card.total_margin().sum().x
+                        - ui.spacing().item_spacing.x;
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(width - 248.0);
+                            ui.set_width(main_width);
                             shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS);
                         });
-                        card_frame().inner_margin(10).show(ui, |ui| {
+                        card.show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.set_width(212.0);
-                                shortcut_rows(ui, "Navigation & display", NAVIGATION);
+                                ui.set_width(side_width);
+                                navigation_rows(ui);
                             });
                         });
                     });
                 } else {
                     shortcut_rows(ui, "Keyboard shortcuts", SHORTCUTS);
                     ui.add_space(8.0);
-                    shortcut_rows(ui, "Navigation & display", NAVIGATION);
+                    navigation_rows(ui);
                 }
             });
     });
@@ -1022,13 +1067,69 @@ mod tests {
                 .iter()
                 .any(|s| s == concat!("v", env!("CARGO_PKG_VERSION")))
         );
-        for &(key, action) in SHORTCUTS.iter().chain(NAVIGATION) {
+        for &(key, action) in SHORTCUTS.iter().chain(NAVIGATION).chain(MAP_GESTURES) {
             assert!(labels.iter().any(|s| s == key), "{key}");
             assert!(labels.iter().any(|s| s == action), "{action}");
         }
         assert!(frame(Some(Key::Escape)).is_empty());
         assert!(!state.site_picker.open);
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn f1_text_fits_stacked_and_two_column_layouts() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let state = UiState::default();
+        let id = Id::new("viberadario_about");
+        ctx.data_mut(|d| d.insert_temp(id, true));
+        // Use a tall viewport to inspect every row, including those normally below the fold.
+        for width in [260.0, 320.0, 760.0, 860.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 2100.0));
+            let frame = || {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| draw_about_modal(ui.ctx(), &state),
+                )
+            };
+            frame();
+            frame();
+            let output = frame();
+            let sheet = ctx.memory(|m| m.area_rect(id)).unwrap();
+            assert!(screen.contains_rect(sheet), "{width}: {sheet:?}");
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let label = text.galley.text();
+                let rect = text.visual_bounding_rect();
+                assert!(!text.galley.elided, "{width}: {label}");
+                assert!(
+                    shape.clip_rect.contains_rect(rect) && sheet.contains_rect(rect),
+                    "{width}: {label} {rect:?} outside {:?} or {sheet:?}",
+                    shape.clip_rect
+                );
+                for &(other, bounds) in &labels {
+                    assert!(
+                        !rect.intersects(bounds),
+                        "{width}: {label} overlaps {other}"
+                    );
+                }
+                labels.push((label, rect));
+            }
+            for &(key, action) in SHORTCUTS.iter().chain(NAVIGATION).chain(MAP_GESTURES) {
+                for expected in [key, action] {
+                    assert!(
+                        labels.iter().any(|&(s, _)| s == expected),
+                        "{width}: missing {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

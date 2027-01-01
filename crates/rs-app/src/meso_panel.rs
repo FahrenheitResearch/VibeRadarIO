@@ -110,7 +110,8 @@ const DOCK_WIDTH: f32 = 430.0;
 const DOCK_ID: &str = "meso_analysis_dock";
 const TITLE: &str = "SOTA MESOANALYSIS";
 
-/// The dock lives above the map without reserving any of the parent UI's space.
+/// Exercise the action-based SCIT path without a bound tracking switch.
+#[cfg(test)]
 pub fn draw_meso_toolbar(
     ui: &mut egui::Ui,
     settings: &mut MesoOverlaySettings,
@@ -419,9 +420,96 @@ fn footer(
         ui.spacing_mut().interact_size.y = 18.0;
         ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
         ui.horizontal_wrapped(|ui| draw_maxima(ui, settings, show_storm_cones, grid));
+        // A peak click can change the active fill on this same pass.
+        if settings.enabled
+            && let Some(field) = settings.fill_field.or(settings.contour_field)
+        {
+            active_field_footer(ui, grid, field);
+        }
     } else {
         action.open_arwen_studio = ui_kit::pill_button(ui, LAUNCH, false, ACCENT_AMBER).clicked();
     }
+}
+
+fn field_source(grid: &MesoGrid2D, field: MesoField) -> (String, Color32) {
+    let barnes = is_barnes(grid);
+    let (source, accent) = if barnes {
+        ("BARNES ASOS".to_owned(), ACCENT_EMERALD)
+    } else {
+        let dx = grid.dx_m.round();
+        let source = if !dx.is_finite() || dx <= 0.0 {
+            "ARWEN WRF".to_owned()
+        } else if dx % 1000.0 == 0.0 {
+            format!("ARWEN {}KM", dx / 1000.0)
+        } else {
+            format!("ARWEN {dx}M")
+        };
+        (source, ACCENT_AMBER)
+    };
+    // Barnes zero-fills diagnostics that require a model column.
+    let available = !barnes
+        || matches!(
+            field,
+            MesoField::Temp2m
+                | MesoField::Dewpoint2m
+                | MesoField::Rh2m
+                | MesoField::Mslp
+                | MesoField::Wind10m
+                | MesoField::Mfc
+                | MesoField::Frontogenesis
+        );
+    let unit = match field.unit() {
+        _ if !available => "N/A",
+        "" => "unitless",
+        unit => unit,
+    };
+    (format!("{source} · {unit}"), accent)
+}
+
+fn active_field_footer(ui: &mut Ui, grid: &MesoGrid2D, field: MesoField) {
+    let (caption, accent) = field_source(grid, field);
+    ui.horizontal(|ui| {
+        let scale = ui.painter().pixels_per_point();
+        let width = ui.available_width();
+        let font = FontId::monospace(11.0);
+        let mut galley = ui.painter().layout_no_wrap(caption, font, accent);
+        // Keep even the longest native units intact on a narrow dock.
+        if galley.size().x > width - 12.0 {
+            let size = 11.0 * (width - 12.0) / galley.size().x;
+            galley =
+                ui.painter()
+                    .layout_no_wrap(galley.text().into(), FontId::monospace(size), accent);
+        }
+        let size = vec2((galley.size().x + 12.0).min(width), 18.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
+        });
+        let rect = rect.round_to_pixels(scale);
+        ui.painter().rect(
+            rect,
+            9.0,
+            accent.gamma_multiply(0.13),
+            egui::Stroke::new(scale.recip(), accent.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        let pos = (rect.center() - galley.size() * 0.5).round_to_pixels(scale);
+        ui.painter().galley(pos, galley, accent);
+        response.on_hover_ui(|ui| {
+            ui.label(field.label());
+            ui.label(&grid.source_label);
+        });
+        if ui.available_width() >= 48.0 {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(field.label())
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .truncate(),
+            );
+        }
+    });
 }
 
 fn field_picker(
@@ -1319,6 +1407,73 @@ mod tests {
         let action = bar.click(LAUNCH);
         assert!(action.open_arwen_studio);
         assert!(!action.changed && !action.clear_sounding);
+    }
+
+    #[test]
+    fn footer_tracks_active_layer_grid_spacing_and_barnes_availability() {
+        let mut dock = Dock::new(1280.0);
+        dock.barnes_status = Some("Fetching observations".into());
+        dock.click("Max ECAPE 1750");
+        text(&dock.frame(vec![]).0, "ARWEN 1KM · J/kg");
+        dock.grid.as_mut().unwrap().dx_m = 750.0;
+        dock.settings.fill_field = None;
+        dock.settings.contour_field = Some(MesoField::Vppgf);
+        text(&dock.frame(vec![]).0, "ARWEN 750M · 1e-2 m/s²");
+        dock.settings.fill_field = Some(MesoField::StpEff);
+        text(&dock.frame(vec![]).0, "ARWEN 750M · unitless");
+
+        dock.grid.as_mut().unwrap().source_label = "Barnes ASOS/METAR (138 stations)".into();
+        text(&dock.frame(vec![]).0, "BARNES ASOS · N/A");
+        dock.click("Dryline");
+        text(&dock.frame(vec![]).0, "BARNES ASOS · °F");
+        for enabled in [false, true] {
+            dock.settings.enabled = enabled;
+            if enabled {
+                dock.settings.fill_field = None;
+                dock.settings.contour_field = None;
+            }
+            assert!(!dock.frame(vec![]).0.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("BARNES ASOS ·"))
+            }));
+        }
+    }
+
+    #[test]
+    fn source_pill_preserves_native_units_and_pixel_alignment_across_dpi() {
+        let mut dock = Dock::new(1280.0);
+        dock.settings.enabled = true;
+        dock.height = 1080.0;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            dock.scale = scale;
+            for width in [250.0, 360.0, 1280.0] {
+                dock.width = width;
+                for (source, field, caption, accent) in [
+                    ("ArWen", MesoField::Srh05, "ARWEN 1KM · m²/s²", ACCENT_AMBER),
+                    (
+                        "Barnes ASOS/METAR",
+                        MesoField::Frontogenesis,
+                        "BARNES ASOS · K/100km/3h",
+                        ACCENT_EMERALD,
+                    ),
+                ] {
+                    dock.grid.as_mut().unwrap().source_label = source.into();
+                    dock.settings.fill_field = Some(field);
+                    let output = dock.frame(vec![]).0;
+                    let pill = text(&output, caption);
+                    let format = &pill.galley.job.sections[0].format;
+                    assert_eq!(format.font_id.family, egui::FontFamily::Monospace);
+                    assert_eq!(format.color, accent);
+                    assert!(pill.galley.rows.len() == 1 && !pill.galley.elided);
+                    let ink = pill.visual_bounding_rect();
+                    assert!(dock.rect().contains_rect(ink) && dock.rect().right() <= width);
+                    assert!(output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(r) if r.rect.shrink(1.0 / scale).contains_rect(ink)
+                            && r.rect == r.rect.round_to_pixels(scale)
+                            && r.stroke == egui::Stroke::new(1.0 / scale, accent.gamma_multiply(0.5)))
+                    }), "{scale}x {width} {caption} {ink:?}");
+                }
+            }
+        }
     }
 
     #[test]

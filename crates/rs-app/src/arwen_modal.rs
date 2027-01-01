@@ -34,6 +34,8 @@ pub enum ArwenStudioAction {
 }
 
 const ACTION_HEIGHT: f32 = 38.0;
+const INLINE_STORAGE_WIDTH: f32 = 820.0;
+const STORAGE_BADGE: &str = "C: AUTO-PRUNE ON · ZERO DISK BLOAT";
 const FULL_SETUP: &str = "One-Click Setup ArWen 3.1.5 + WRF Geog (~1.3 GB)";
 const FLASH_DA: &str = "FlashDA + 4DEnVar (7s)";
 const FLASH_GPU: &str = "Built-in FlashDA + 4DEnVar targets < 7s on 8–10 GB consumer NVIDIA GPUs, including the RTX 3080.";
@@ -75,7 +77,10 @@ pub fn draw_arwen_studio_modal(
             }
             ui.separator();
             // Keep transport and validation outside the scrolling workspace.
-            let footer_height = ACTION_HEIGHT + 20.0 + 3.0 * ui.spacing().item_spacing.y;
+            let mut footer_height = ACTION_HEIGHT + 20.0 + 3.0 * ui.spacing().item_spacing.y;
+            if ui.available_width() < INLINE_STORAGE_WIDTH {
+                footer_height += 24.0 + ui.spacing().item_spacing.y;
+            }
             ScrollArea::both()
                 .id_salt("arwen_settings")
                 .auto_shrink([false, false])
@@ -91,7 +96,7 @@ pub fn draw_arwen_studio_modal(
                         && status.bootstrap.ready_for_real_runs());
                     if forecast {
                         preset_heading(ui, gpu_vram_gb);
-                        gpu_preset_strip(ui, cfg);
+                        gpu_preset_strip(ui, cfg, gpu_vram_gb);
                         vram_gauge(ui, cfg, status, gpu_vram_gb);
                     }
                     mode_cards(ui, cfg);
@@ -1087,7 +1092,6 @@ fn tiles_toml(tiles: &ArwenTileConfig) -> String {
 struct GpuPreset {
     label: &'static str,
     detail: &'static str,
-    note: &'static str,
     edge_km: u32,
     source: Option<ArwenInitSource>,
     min_gb: Option<u32>,
@@ -1096,24 +1100,21 @@ struct GpuPreset {
 const GPU_PRESETS: [GpuPreset; 4] = [
     GpuPreset {
         label: "8 GB Fast 5m",
-        detail: "200 km · Resident",
-        note: "~4.8 GB",
+        detail: "200 km · RTX 3070/4060",
         edge_km: 200,
         source: Some(ArwenInitSource::HrrrPrs),
         min_gb: Some(8),
     },
     GpuPreset {
         label: "10 GB RTX 3080 5m",
-        detail: "260 km · Resident",
-        note: "~5.8 GB · ~15-35s/5m",
+        detail: "260 km · ~15-35s/5m",
         edge_km: 260,
         source: Some(ArwenInitSource::HrrrPrs),
         min_gb: Some(10),
     },
     GpuPreset {
         label: "16 GB+ 5m",
-        detail: "380 km · Resident",
-        note: "Full model levels",
+        detail: "380 km · RTX 4080/5080",
         edge_km: 380,
         source: Some(ArwenInitSource::Hrrr),
         min_gb: Some(16),
@@ -1121,8 +1122,7 @@ const GPU_PRESETS: [GpuPreset; 4] = [
     // Coverage only. Keep the selected forecast source, including archived data.
     GpuPreset {
         label: "600 km Regional",
-        detail: "600 km · Tiled Auto",
-        note: "Host Stream",
+        detail: "600 km · Host Stream",
         edge_km: 600,
         source: None,
         min_gb: None,
@@ -1155,24 +1155,50 @@ impl GpuPreset {
     }
 }
 
-fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
+fn vram_headroom(resident: f32, gb: f32) -> (&'static str, Color32) {
+    if !gb.is_finite() || gb <= 0.0 || !resident.is_finite() || resident <= 0.0 {
+        ("VRAM UNKNOWN", TEXT_MUTED)
+    } else if resident < 0.80 * gb {
+        ("SAFE HEADROOM", ACCENT_PHOSPHOR)
+    } else if resident <= 0.95 * gb {
+        ("TIGHT · TILE STREAM", ACCENT_AMBER)
+    } else {
+        ("REQUIRES TILES", ACCENT_WARN_TOR)
+    }
+}
+
+fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig, gb: f32) {
+    // Preview each full domain before auto-tiling, independently of the running worker.
+    let mut preview = cfg.clone();
     let count = if ui.available_width() < 740.0 { 2 } else { 4 };
     let width = (ui.available_width() + ui.spacing().item_spacing.x) / count as f32
         - ui.spacing().item_spacing.x;
     for row in GPU_PRESETS.chunks(count) {
         ui.horizontal(|ui| {
             for preset in row {
-                let (rect, response) = ui.allocate_exact_size(vec2(width, 78.0), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 100.0), Sense::click());
                 if response.clicked() {
                     preset.apply(cfg);
                 }
                 let selected = preset.matches(cfg);
+                preset.apply(&mut preview);
+                let resident = rs_arwen::plan_arwen_tiles(&preview, gb).resident_vram_gb;
+                let reading = if gb.is_finite() && gb > 0.0 {
+                    format!("Resident {resident:.1} / {gb:.1} GB")
+                } else {
+                    format!("Resident ~{resident:.1} GB")
+                };
+                let (badge, accent) = if preset.min_gb.is_some() {
+                    vram_headroom(resident, gb)
+                } else {
+                    ("AUTO TILES", ACCENT_CYAN)
+                };
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::RadioButton,
                         ui.is_enabled(),
                         selected,
-                        preset.label,
+                        format!("{} · {} · {reading} · {badge}", preset.label, preset.detail),
                     )
                 });
                 let painter = ui.painter();
@@ -1208,12 +1234,12 @@ fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                 }
                 for (y, text, font, color) in [
                     (17.0, preset.label, FontId::proportional(14.5), ink),
-                    (40.0, preset.detail, FontId::monospace(12.0), TEXT_SECONDARY),
+                    (38.0, preset.detail, FontId::monospace(12.0), TEXT_SECONDARY),
                     (
-                        60.0,
-                        preset.note,
+                        57.0,
+                        reading.as_str(),
                         FontId::monospace(11.5),
-                        if selected { ACCENT_CYAN } else { TEXT_MUTED },
+                        TEXT_SECONDARY,
                     ),
                 ] {
                     painter.text(
@@ -1224,6 +1250,7 @@ fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                         color,
                     );
                 }
+                ui_kit::badge_pill(painter, rect.left_top() + vec2(13.0, 81.0), badge, accent);
                 response.on_hover_ui(|ui| {
                     let km = preset.edge_km;
                     ui.monospace(format!("{km} × {km} km · 1 km grid · 5 min · Auto tiles"));
@@ -1236,9 +1263,13 @@ fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
                         Some(_) => "HRRR · Full model levels",
                         None => "Keeps the current source. Streams from host RAM if needed.",
                     });
-                    ui.label(
-                        "Preset estimates are approximate. The gauge uses the current tile plan.",
-                    );
+                    ui.label(format!("Estimated peak before tiling: {resident:.2} GB."));
+                    if gb.is_finite() && gb > 0.0 {
+                        ui.label(format!(
+                            "{:.1}% of detected VRAM. Auto tiles remain enabled.",
+                            100.0 * resident / gb
+                        ));
+                    }
                 });
             }
         });
@@ -1726,6 +1757,23 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
     });
 }
 
+fn storage_badge(ui: &mut Ui, mode: ArwenLaunchMode) {
+    let (label, hint) = if mode == ArwenLaunchMode::WatchWrfoutDir {
+        (
+            "Watch directory · Read only",
+            "Watched files are never pruned.",
+        )
+    } else {
+        (
+            STORAGE_BADGE,
+            "Generated wrfout scratch files are automatically pruned after decoding into RAM/VRAM. Hunts can retain them until completion. Radar exports and watched files are preserved.",
+        )
+    };
+    ui.scope(|ui| pill_badge(ui, label, BG_CANVAS, ACCENT_PHOSPHOR))
+        .response
+        .on_hover_text(hint);
+}
+
 fn action_row(
     ui: &mut Ui,
     cfg: &ArwenRunConfig,
@@ -1738,6 +1786,7 @@ fn action_row(
     } else {
         launch_error(cfg, &status.bootstrap)
     };
+    let inline_storage = ui.available_width() >= INLINE_STORAGE_WIDTH;
     ui.horizontal(|ui| {
         let label = match cfg.launch_mode {
             ArwenLaunchMode::Hrrr1kmLive => "Launch Live HRRR",
@@ -1748,7 +1797,6 @@ fn action_row(
             ArwenLaunchMode::WatchWrfoutDir => "Watch Directory",
         };
         let enabled = !status.running && error.is_none();
-        let wide = ui.available_width() >= 760.0;
         let width = (ui.available_width() - 243.0).clamp(140.0, 330.0);
         let color = ACCENT_PHOSPHOR.lerp_to_gamma(ACCENT_CYAN, 0.23);
         let primary = Button::new(
@@ -1792,21 +1840,15 @@ fn action_row(
         if ui_kit::pill_button(ui, "Return to live radar", false, ACCENT_CYAN).clicked() {
             action = Some(SwitchToLiveRadar);
         }
-        if wide {
+        if inline_storage {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let cleanup = if cfg.launch_mode == ArwenLaunchMode::WatchWrfoutDir {
-                    "Watch directory · Read only"
-                } else {
-                    "Zero-Disk-Bloat Auto-Cleanup: ON"
-                };
-                let hint = "Cleanup preserves radar exports and watched files.";
-                ui.add(
-                    Label::new(RichText::new(cleanup).size(12.0).color(ACCENT_PHOSPHOR)).truncate(),
-                )
-                .on_hover_text(hint);
+                storage_badge(ui, cfg.launch_mode);
             });
         }
     });
+    if !inline_storage {
+        storage_badge(ui, cfg.launch_mode);
+    }
     let stage = match status.stage.as_str() {
         "" if status.running => "Running",
         "" => "Idle",
@@ -1973,7 +2015,7 @@ mod tests {
         let initial = app.text();
         assert!(initial.contains("ARWEN & FLASHDA MISSION CONTROL"));
         assert!(initial.contains("SETUP NEEDED"));
-        assert!(initial.contains("Zero-Disk-Bloat Auto-Cleanup: ON"));
+        assert!(initial.contains("C: AUTO-PRUNE ON · ZERO DISK BLOAT"));
         app.status.bootstrap = ArwenBootstrapStatus {
             gpuwm_version: "3.1.5".into(),
             gpuwm_ok: true,
@@ -1993,6 +2035,123 @@ mod tests {
         assert!(GPU_PRESETS[1].matches(&app.cfg));
         assert_eq!(app.click("Close"), None);
         assert!(!app.open);
+    }
+
+    #[test]
+    fn headroom_tiers_follow_resident_plans_and_storage_respects_watch_mode() {
+        assert_eq!(
+            vram_headroom(7.99, 10.0),
+            ("SAFE HEADROOM", ACCENT_PHOSPHOR)
+        );
+        for peak in [8.0, 9.5] {
+            assert_eq!(
+                vram_headroom(peak, 10.0),
+                ("TIGHT · TILE STREAM", ACCENT_AMBER)
+            );
+        }
+        assert_eq!(
+            vram_headroom(9.51, 10.0),
+            ("REQUIRES TILES", ACCENT_WARN_TOR)
+        );
+        for gb in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(vram_headroom(4.0, gb), ("VRAM UNKNOWN", TEXT_MUTED));
+        }
+
+        let mut app = Studio::new();
+        // At 7 GB the three domains span all tiers, even though Auto tiles the largest.
+        app.gpu_vram_gb = 7.0;
+        let text = app.text();
+        assert!(text.contains("C: AUTO-PRUNE ON · ZERO DISK BLOAT"));
+        for (preset, badge) in
+            GPU_PRESETS
+                .iter()
+                .zip(["SAFE HEADROOM", "TIGHT · TILE STREAM", "REQUIRES TILES"])
+        {
+            let mut preview = app.cfg.clone();
+            preset.apply(&mut preview);
+            let resident = rs_arwen::plan_arwen_tiles(&preview, 7.0).resident_vram_gb;
+            assert!(text.contains(&format!(
+                "{}\nResident {resident:.1} / 7.0 GB\n{badge}",
+                preset.detail
+            )));
+        }
+        app.gpu_vram_gb = 16.0;
+        assert_eq!(app.text().matches("SAFE HEADROOM").count(), 3);
+        app.gpu_vram_gb = f32::NAN;
+        assert_eq!(app.text().matches("VRAM UNKNOWN").count(), 3);
+        app.click("Watch Dir");
+        let watch = app.text();
+        assert!(watch.contains("Watch directory · Read only"));
+        assert!(!watch.contains(STORAGE_BADGE));
+    }
+
+    #[test]
+    fn gpu_cards_and_storage_pill_fit_at_native_dpi() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            crate::theme::apply_radarscope_theme(&ctx);
+            for width in [480.0, 739.0, 740.0, 819.0, 820.0, 1008.0] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 450.0))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let out = ctx.run_ui(input, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+                    ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                    let mut cfg = ArwenRunConfig::default();
+                    gpu_preset_strip(ui, &mut cfg, 7.0);
+                    action_row(ui, &cfg, &ArwenStatus::default());
+                });
+                assert_eq!(out.pixels_per_point, scale);
+                #[cfg(windows)]
+                if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").is_file() {
+                    ctx.fonts(|fonts| {
+                        assert_eq!(
+                            fonts.definitions().families[&egui::FontFamily::Proportional][0],
+                            "SegUIVar.ttf"
+                        );
+                    });
+                }
+                let mut storage = false;
+                let mut card_texts = 0;
+                let mut card = Rect::NOTHING;
+                for shape in &out.shapes {
+                    if let Shape::Rect(r) = &shape.shape
+                        && (r.rect.height() - 100.0).abs() < 1.0
+                    {
+                        card = r.rect.shrink(4.0);
+                    }
+                    let Shape::Text(t) = &shape.shape else {
+                        continue;
+                    };
+                    let label = t.galley.text();
+                    let bounds = t.visual_bounding_rect();
+                    if label == STORAGE_BADGE {
+                        storage = true;
+                    } else if card_texts < 4 * GPU_PRESETS.len() {
+                        assert!(
+                            card.contains_rect(bounds),
+                            "{label} at {width} pt, {scale}x: {bounds:?} in {card:?}"
+                        );
+                        card_texts += 1;
+                    } else {
+                        continue;
+                    }
+                    assert!(
+                        !t.galley.elided
+                            && t.galley.rows.len() == 1
+                            && shape.clip_rect.contains_rect(bounds),
+                        "{label} at {width} pt, {scale}x: {bounds:?}"
+                    );
+                }
+                assert!(storage && card_texts == 4 * GPU_PRESETS.len());
+            }
+        }
     }
 
     #[test]

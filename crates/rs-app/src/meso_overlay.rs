@@ -7,7 +7,7 @@ use rs_core::{MercatorCamera, MesoField, SoundingLevel, SoundingProfile};
 use crate::overlays::{lat_lon_to_pos, rect_bounds};
 use crate::theme::{
     ACCENT_AMBER as AMBER, ACCENT_CRIMSON as RED, ACCENT_CYAN, ACCENT_EMERALD as GREEN, BG_CANVAS,
-    BORDER_SUBTLE, GLASS_BASE, GLASS_PILL, GLASS_RIM, GLASS_SPECULAR, TEXT_MUTED, TEXT_PRIMARY,
+    BORDER_SUBTLE, GLASS_PILL, GLASS_SPECULAR, TEXT_MUTED, TEXT_PRIMARY, card_frame,
     glass_window_frame, mono_readout,
 };
 
@@ -99,6 +99,7 @@ pub fn draw_meso_contours(
     let color = contour_color(field);
     let scale = painter.pixels_per_point();
     let pixel = scale.recip();
+    let badge_clip = clip.intersect(rect.shrink(4.0));
     let mut labels = Vec::new();
     for line in contours.iter().map(ContourLineRef::from) {
         if !line.level.is_finite() {
@@ -112,7 +113,7 @@ pub fn draw_meso_contours(
             }
             let path = std::mem::take(path);
             let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
-            if length >= 105.0 {
+            if length >= 105.0 && badge_clip.is_positive() {
                 let text = contour_label(field, line.level);
                 let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
                 let size = galley.size() + vec2(10.0, 6.0);
@@ -124,7 +125,7 @@ pub fn draw_meso_contours(
                         let badge = Rect::from_center_size(w[0].lerp(w[1], next / len), size)
                             .round_to_pixels(scale);
                         let halo = badge.expand(pixel);
-                        if clip.contains_rect(halo)
+                        if badge_clip.contains_rect(halo)
                             && !labels.iter().any(|(r, _)| badge.expand(8.0).intersects(*r))
                         {
                             labels.push((badge, galley.clone()));
@@ -156,6 +157,7 @@ pub fn draw_meso_contours(
         }
         finish(&mut path);
     }
+    let painter = painter.with_clip_rect(badge_clip);
     for (badge, galley) in labels {
         // Follow the rounded rim without darkening the translucent center.
         painter.rect_stroke(
@@ -185,7 +187,11 @@ pub fn draw_wind_barbs(
 ) {
     let painter = painter.with_clip_rect(rect);
     let bounds = rect_bounds(rect, camera);
-    let strokes = [Stroke::new(3.8, MAP_HALO), Stroke::new(1.6, TEXT_PRIMARY)];
+    let ink = Stroke::new(1.6, TEXT_PRIMARY);
+    // Centered strokes need one extra device pixel on each side of the ink.
+    let pixel = painter.pixels_per_point().recip();
+    let halo = Stroke::new(ink.width + 2.0 * pixel, Color32::from_black_alpha(180));
+    let strokes = [halo, ink];
     for &(lat, lon, u, v) in barbs {
         let speed = u.hypot(v);
         let knots = speed * KT;
@@ -445,27 +451,19 @@ fn label(p: &Painter, pos: Pos2, anchor: Align2, text: impl ToString, color: Col
 }
 
 const HEADER_HEIGHT: f32 = 24.0;
-const PANEL_RADIUS: u8 = 8;
 
 fn card(p: &Painter, rect: Rect, title: &str, legend: &[(&str, Color32)]) {
-    let rect = rect.round_to_pixels(p.pixels_per_point());
-    let pixel = p.pixels_per_point().recip();
+    let scale = p.pixels_per_point();
+    let rect = rect.round_to_pixels(scale);
+    let mut frame = card_frame();
+    frame.stroke.width = scale.recip();
     let (header, _) = rect.split_top_bottom_at_y(rect.top() + HEADER_HEIGHT);
-    p.rect_filled(rect, PANEL_RADIUS, GLASS_BASE);
+    p.rect_filled(rect, frame.corner_radius, frame.fill);
     // Clip the sheen to the header so the plots have an even background.
     p.with_clip_rect(header)
-        .rect_filled(rect, PANEL_RADIUS, Color32::from_white_alpha(12));
-    p.hline(
-        header.x_range(),
-        header.bottom(),
-        Stroke::new(pixel, GLASS_RIM),
-    );
-    p.rect_stroke(
-        rect,
-        PANEL_RADIUS,
-        Stroke::new(pixel, GLASS_SPECULAR),
-        StrokeKind::Inside,
-    );
+        .rect_filled(rect, frame.corner_radius, Color32::from_white_alpha(12));
+    p.hline(header.x_range(), header.bottom(), frame.stroke);
+    p.rect_stroke(rect, frame.corner_radius, frame.stroke, StrokeKind::Inside);
     let y = header.center().y;
     p.text(
         pos2(rect.left() + 10.0, y),
@@ -796,12 +794,11 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
         return;
     }
     let title = mono_readout("ArWen Live Point Sounding & Hodograph", TEXT_PRIMARY).size(13.0);
+    let mut frame = glass_window_frame();
+    frame.stroke.width = ctx.pixels_per_point().recip();
     egui::Window::new(title)
         .open(open)
-        .frame(
-            glass_window_frame()
-                .stroke(Stroke::new(ctx.pixels_per_point().recip(), GLASS_SPECULAR)),
-        )
+        .frame(frame)
         .default_size(vec2(852.0, 636.0))
         .min_size(vec2(330.0, 280.0))
         .scroll([true, true])
@@ -908,6 +905,8 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
 mod tests {
     use super::*;
 
+    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
     fn frame(
         ctx: &egui::Context,
         pointer: Option<Pos2>,
@@ -995,7 +994,59 @@ mod tests {
                 .collect();
             assert_eq!(badges.len(), 2);
             assert!(!badges[0].intersects(badges[1]));
-            assert!(badges.iter().all(|b| rect.contains_rect(*b)));
+            assert!(
+                badges
+                    .iter()
+                    .all(|b| rect.shrink(4.0).contains_rect(b.expand(1.0)))
+            );
+        }
+    }
+
+    #[test]
+    fn contour_badges_keep_their_halos_inside_the_pane_inset() {
+        let camera = MercatorCamera::default();
+        let rect = Rect::from_min_size(pos2(10.2, 20.3), vec2(300.0, 300.0));
+        let point = |x, y| camera.screen_to_lat_lon(x, y, 300.0, 300.0);
+        let contours = [
+            (70.0, vec![point(0.0, 12.0), point(300.0, 12.0)]),
+            (70.0, vec![point(0.0, 288.0), point(300.0, 288.0)]),
+            (70.0, vec![point(15.0, 0.0), point(15.0, 300.0)]),
+            (70.0, vec![point(285.0, 0.0), point(285.0, 300.0)]),
+            (70.0, vec![point(0.0, 150.0), point(300.0, 150.0)]),
+        ];
+        let ctx = egui::Context::default();
+        for scale in SCALES {
+            ctx.set_pixels_per_point(scale);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_meso_contours(
+                    ui.painter(),
+                    rect,
+                    &camera,
+                    MesoField::Dewpoint2m,
+                    &contours,
+                )
+            });
+            let mut paths = 0;
+            let mut labels = 0;
+            for item in out.shapes {
+                match item.shape {
+                    Shape::Path(_) => {
+                        assert_eq!(item.clip_rect, rect);
+                        paths += 1;
+                    }
+                    Shape::Rect(r) => {
+                        assert_eq!(item.clip_rect, rect.shrink(4.0));
+                        assert!(item.clip_rect.contains_rect(r.rect.expand(scale.recip())));
+                    }
+                    Shape::Text(_) => {
+                        assert_eq!(item.clip_rect, rect.shrink(4.0));
+                        labels += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(paths, 2 * contours.len());
+            assert_eq!(labels, 1);
         }
     }
 
@@ -1040,9 +1091,18 @@ mod tests {
 
     #[test]
     fn calm_and_upwind_barbs_encode_five_ten_and_fifty_knots() {
+        for scale in SCALES {
+            check_wind_barbs(scale);
+        }
+    }
+
+    fn check_wind_barbs(scale: f32) {
         let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
         let camera = MercatorCamera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let ink = Stroke::new(1.6, TEXT_PRIMARY);
+        let outline = Stroke::new(ink.width + 2.0 / scale, Color32::from_black_alpha(180));
         for speed in [0.0, 2.9, 5.0, 15.0, 65.0, 115.0] {
             let barbs = [(camera.center_lat, camera.center_lon, speed / KT, 0.0)];
             let shapes = frame(&ctx, None, |ui| {
@@ -1054,8 +1114,7 @@ mod tests {
                 match (halo, symbol) {
                     (Shape::Circle(a), Shape::Circle(b)) => {
                         assert_eq!((a.center, a.radius), (b.center, b.radius));
-                        assert_eq!(a.stroke.color, MAP_HALO);
-                        assert!(a.stroke.width > b.stroke.width);
+                        assert_eq!((a.stroke, b.stroke), (outline, ink));
                     }
                     (
                         Shape::LineSegment {
@@ -1068,13 +1127,13 @@ mod tests {
                         },
                     ) => {
                         assert_eq!(a, b);
-                        assert_eq!(dark.color, MAP_HALO);
-                        assert!(dark.width > light.width);
+                        assert_eq!((*dark, *light), (outline, ink));
                     }
                     (Shape::Path(a), Shape::Path(b)) => {
                         assert_eq!(a.points, b.points);
-                        assert_eq!(a.fill, MAP_HALO);
-                        assert!(a.stroke.width > b.stroke.width);
+                        assert_eq!((a.fill, b.fill), (outline.color, ink.color));
+                        assert_eq!(a.stroke, egui::epaint::PathStroke::from(outline));
+                        assert_eq!(b.stroke, egui::epaint::PathStroke::from(ink));
                     }
                     _ => panic!("wind symbol missing its matching halo"),
                 }
@@ -1287,26 +1346,33 @@ mod tests {
     fn sounding_glass_uses_single_pixel_rims_and_alternating_rows() {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
-        ctx.set_pixels_per_point(2.0);
         let profile = sounding();
         let mut open = true;
         let mut show = |_: &mut egui::Ui| draw_sounding_window(&ctx, &mut open, &profile);
-        frame(&ctx, None, &mut show);
-        let shapes = frame(&ctx, None, &mut show);
-        let rim = Stroke::new(0.5, GLASS_SPECULAR);
-        // Window frames group the shadow and surface together.
-        assert!(shapes.iter().any(|s| matches!(s, Shape::Vec(parts)
-            if parts.iter().any(|part| matches!(part, Shape::Rect(r)
-                if r.corner_radius == egui::CornerRadius::same(12) && r.stroke == rim)))));
-        let panels = shapes.iter().filter(|s| {
-            matches!(s, Shape::Rect(r)
-            if r.corner_radius == egui::CornerRadius::same(8) && r.stroke == rim)
-        });
-        assert_eq!(panels.count(), 4);
-        let stripes = shapes
-            .iter()
-            .filter(|s| matches!(s, Shape::Rect(r) if r.fill == ROW_STRIPE));
-        assert_eq!(stripes.count(), 8);
+        let window = glass_window_frame();
+        let panel = card_frame();
+        for scale in SCALES {
+            ctx.set_pixels_per_point(scale);
+            frame(&ctx, None, &mut show);
+            let shapes = frame(&ctx, None, &mut show);
+            let rim = |frame: egui::Frame| Stroke::new(scale.recip(), frame.stroke.color);
+            // Window frames group the shadow and surface together.
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Vec(parts)
+                if parts.iter().any(|part| matches!(part, Shape::Rect(r)
+                    if r.corner_radius == window.corner_radius && r.fill == window.fill
+                        && r.stroke == rim(window))))));
+            let panels = shapes.iter().filter(|s| {
+                matches!(s, Shape::Rect(r)
+                    if r.corner_radius == panel.corner_radius && r.stroke == rim(panel)
+                        && r.stroke_kind == StrokeKind::Inside
+                        && r.rect == r.rect.round_to_pixels(scale))
+            });
+            assert_eq!(panels.count(), 4);
+            let stripes = shapes
+                .iter()
+                .filter(|s| matches!(s, Shape::Rect(r) if r.fill == ROW_STRIPE));
+            assert_eq!(stripes.count(), 8);
+        }
     }
 
     #[test]

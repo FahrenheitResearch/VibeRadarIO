@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use egui::emath::GuiRounding;
 use egui::{
     Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea,
     Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
@@ -608,13 +609,14 @@ impl TimelineSource {
         if let Some(frame) = frame {
             if frame.source_label.starts_with("ArWen Nowcast")
                 || frame.source_label.starts_with("FlashDA")
+                || frame.source_label.starts_with("FLASHDA")
             {
                 return Self::Nowcast;
             }
-            if frame.is_arwen_model() {
+            if frame.is_arwen_model() || frame.source_label.starts_with("ARWEN") {
                 return Self::Forecast;
             }
-            if state.comparing() {
+            if state.comparing() || frame.source_label == "LIVE" {
                 return Self::Observed;
             }
         }
@@ -633,6 +635,84 @@ impl TimelineSource {
             Self::Forecast => ACCENT_AMBER,
             Self::Nowcast => ACCENT_EMERALD,
         }
+    }
+
+    fn tick_color(self) -> Color32 {
+        match self {
+            Self::Observed => ACCENT_EMERALD,
+            Self::Nowcast => ACCENT_AMBER,
+            Self::Forecast => ACCENT_CYAN,
+        }
+    }
+}
+
+const MAX_TICKS: usize = 48;
+
+// The host publishes all valid times but only the displayed frame's source.
+// Remember sampled leads as they play, including individual WRF replacements.
+#[derive(Clone)]
+struct TickSources {
+    times: std::sync::Weak<Vec<DateTime<Utc>>>,
+    samples: [Option<(usize, TimelineSource)>; MAX_TICKS],
+}
+
+fn paint_keyframes(
+    ui: &Ui,
+    track: Rect,
+    count: usize,
+    current: usize,
+    source: TimelineSource,
+    x_at: impl Fn(usize) -> f32,
+) {
+    let p = ui.painter();
+    let scale = p.pixels_per_point();
+    let ticks = count
+        .min(MAX_TICKS)
+        .min(1 + (track.width() * scale / 4.0) as usize);
+    let intervals = (ticks - 1).max(1);
+    // Sample actual frame indices, including both endpoints, without walking the ring.
+    let frame_at = |slot: usize| (slot * (count - 1) + intervals / 2) / intervals;
+    let colors = ui.data_mut(|data| {
+        let mut colors = [source; MAX_TICKS];
+        let Some(times) = data
+            .get_temp::<Arc<Vec<DateTime<Utc>>>>(Id::new("hud_frame_times"))
+            .filter(|times| times.len() == count)
+        else {
+            return colors;
+        };
+        let times = Arc::downgrade(&times);
+        let cache = data.get_temp_mut_or_insert_with(Id::new("hud_tick_sources"), || TickSources {
+            times: times.clone(),
+            samples: [None; MAX_TICKS],
+        });
+        if !cache.times.ptr_eq(&times) {
+            cache.times = times;
+            cache.samples.fill(None);
+        }
+        for (slot, color) in colors[..ticks].iter_mut().enumerate() {
+            let idx = frame_at(slot);
+            if idx == current {
+                cache.samples[slot] = Some((idx, source));
+            } else if let Some((saved, known)) = cache.samples[slot]
+                && saved == idx
+            {
+                *color = known;
+            }
+        }
+        colors
+    });
+    let y = track.center().y;
+    for (slot, source) in colors[..ticks].iter().enumerate() {
+        let major = slot.is_multiple_of(5) || slot == ticks - 1;
+        let h = if major { 5.0 } else { 3.0 };
+        let ink = source
+            .tick_color()
+            .gamma_multiply(if major { 0.72 } else { 0.48 });
+        p.vline(
+            x_at(frame_at(slot)).round_to_pixel_center(scale),
+            (y - h).round_to_pixels(scale)..=(y + h).round_to_pixels(scale),
+            Stroke::new(scale.recip(), ink),
+        );
     }
 }
 
@@ -665,15 +745,26 @@ fn paint_frame_preview(
 ) {
     let time = preview_time(ui, cctx, current, hovered);
     let offset = if let (Some(time), Some(frame)) = (time, cctx.frame) {
-        let delta = (time - frame.timestamp_utc).num_seconds();
-        let sign = if delta < 0 { '-' } else { '+' };
-        let seconds = delta.unsigned_abs();
-        format!(
-            "{sign}{:02}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
+        // Nowcast labels carry the actual lead at the displayed valid time.
+        let lead = frame
+            .source_label
+            .strip_prefix("ArWen Nowcast +")
+            .and_then(|s| s.strip_suffix('m'))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_default();
+        let delta = (time - frame.timestamp_utc).num_seconds() + i64::from(lead) * 60;
+        if delta % 60 == 0 {
+            format!("{:+}m", delta / 60)
+        } else {
+            let sign = if delta < 0 { '-' } else { '+' };
+            let seconds = delta.unsigned_abs();
+            format!(
+                "{sign}{:02}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        }
     } else {
         let delta = hovered as i64 - current as i64;
         let unit = if delta.abs() == 1 { "frame" } else { "frames" };
@@ -686,7 +777,7 @@ fn paint_frame_preview(
     ));
     let mut labels = vec![p.layout_no_wrap(
         format!("Frame {} / {}", hovered + 1, cctx.frame_count),
-        FontId::proportional(12.0),
+        FontId::monospace(11.5),
         TEXT_PRIMARY,
     )];
     if let Some(time) = time {
@@ -697,13 +788,18 @@ fn paint_frame_preview(
         ));
     }
     labels.push(p.layout_no_wrap(offset, FontId::monospace(11.5), accent));
-    let width = labels.iter().map(|g| g.size().x + 12.0).sum::<f32>() + 12.0;
-    let size = vec2(width, 30.0);
-    let bounds = ui.ctx().content_rect().shrink(6.0);
-    let mut center = anchor - vec2(0.0, size.y * 0.5);
-    if bounds.width() >= width {
-        center.x = bounds.shrink(width * 0.5).x_range().clamp(center.x);
+    let bounds = transport_bounds(ui.ctx()).shrink(6.0);
+    let mut width = labels.iter().map(|g| g.size().x + 12.0).sum::<f32>() + 12.0;
+    if width > bounds.width() && time.is_some() {
+        width -= labels.remove(0).size().x + 12.0;
     }
+    let size = vec2(width, 30.0);
+    if bounds.width() < width || bounds.height() < size.y {
+        return;
+    }
+    let center = bounds
+        .shrink2(size * 0.5)
+        .clamp(anchor - vec2(0.0, size.y * 0.5));
     let pill = Rect::from_center_size(center, size);
     paint_glass_panel(&p, pill, 15.0, true);
     p.rect_stroke(
@@ -737,7 +833,8 @@ fn scrubber(
         ui.allocate_exact_size(vec2(ui.available_width().max(20.0), 30.0), sense);
     response.widget_info(|| WidgetInfo::slider(last > 0, current as f64, "Radar frame"));
     let track = rect.shrink2(vec2(7.0, 12.0));
-    let accent = TimelineSource::for_frame(state, cctx.frame).accent();
+    let source = TimelineSource::for_frame(state, cctx.frame);
+    let accent = source.accent();
     let y = track.center().y;
     let x_at = |i: usize| egui::lerp(track.x_range(), i as f32 / last.max(1) as f32);
     if cctx.frame_count > 0
@@ -789,20 +886,7 @@ fn scrubber(
             Stroke::new(width, accent.gamma_multiply(alpha)),
         );
     }
-    // Retain one notch per scan until they would merge into a solid band.
-    let stride = ((last as f32 * 3.0 / track.width()).ceil() as usize).max(1);
-    for i in (0..=last).step_by(stride) {
-        let h = if i.is_multiple_of(5 * stride) {
-            5.0
-        } else {
-            2.5
-        };
-        p.vline(
-            x_at(i),
-            y - h..=y + h,
-            Stroke::new(1.0, Color32::from_white_alpha(95)),
-        );
-    }
+    paint_keyframes(ui, track, cctx.frame_count, current, source, x_at);
     let thumb = pos2(x, y);
     p.circle_filled(thumb, 9.0, accent.gamma_multiply(0.17));
     p.circle_filled(thumb, if response.dragged() { 7.0 } else { 5.5 }, accent);
@@ -909,20 +993,60 @@ fn transport_readouts(
     }
 }
 
-fn transport_width(ctx: &egui::Context) -> f32 {
-    let screen = ctx.content_rect();
-    let mut width = (screen.width() - 280.0).min(740.0);
-    // The toast host anchors the newest notification at bottom right. Reserve its
-    // actual footprint only while visible, keeping the filmstrip centered.
-    let toast = egui::LayerId::new(egui::Order::Foreground, Id::new(("system_toast", 0usize)));
-    if let Some(rect) = ctx.memory(|m| {
-        m.area_rect(toast.id)
-            .filter(|_| m.areas().is_visible(&toast))
-    }) && rect.bottom() > screen.bottom() - 90.0
-    {
-        width = width.min(2.0 * (rect.left() - screen.center().x - 8.0));
+const MIN_TRANSPORT_WIDTH: f32 = 280.0;
+
+fn visible_toasts(memory: &egui::Memory) -> Option<Rect> {
+    (0..4usize)
+        .filter_map(|slot| {
+            let layer =
+                egui::LayerId::new(egui::Order::Foreground, Id::new(("system_toast", slot)));
+            memory
+                .area_rect(layer.id)
+                .filter(|_| memory.areas().is_visible(&layer))
+        })
+        .reduce(Rect::union)
+}
+
+fn transport_bounds(ctx: &egui::Context) -> Rect {
+    let mut bounds = ctx.content_rect();
+    let Some(rect) = ctx.memory(visible_toasts) else {
+        return bounds;
+    };
+    // Every slot shares the same resting edge. The previous area may still
+    // be sliding in by up to eight points, or belong to a wider viewport.
+    let slots =
+        ctx.data(|d| d.get_temp::<crate::layout_engine::HudSlotRects>(Id::new("hud_slot_rects")));
+    let right = slots.map_or(rect.left() - 8.0, |s| s.toast_region().left()) - 8.0;
+    if right - bounds.left() >= MIN_TRANSPORT_WIDTH {
+        bounds.max.x = right;
+    } else {
+        // At high zoom the controls fit only above the stack.
+        bounds.max.y = rect.top();
     }
-    width.max(280.0)
+    bounds
+}
+
+// Toast areas are drawn after the transport. A previously dismissed slot can
+// reappear without egui's initial invisible sizing pass.
+#[derive(Default)]
+struct ToastClearance;
+
+impl egui::plugin::Plugin for ToastClearance {
+    fn debug_name(&self) -> &'static str {
+        "Timeline toast clearance"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut Ui) {
+        if ui.ctx().memory(|m| {
+            let layer = egui::LayerId::new(egui::Order::Middle, Id::new("hud_transport"));
+            m.areas().is_visible(&layer)
+                && m.area_rect(layer.id)
+                    .zip(visible_toasts(m))
+                    .is_some_and(|(bar, cards)| bar.expand(6.0).intersects(cards))
+        }) {
+            ui.ctx().request_discard("Make room for an incoming toast");
+        }
+    }
 }
 
 /// The host paints the simulation and meso areas between the top HUD and the
@@ -979,80 +1103,87 @@ pub fn draw_bottom_transport(
     commands: &mut Vec<UiCommand>,
 ) {
     place_sim_progress(ui.ctx(), state.show_right_drawer);
-    let width = transport_width(ui.ctx());
+    ui.ctx().plugin_or_default::<ToastClearance>();
+    let screen = ui.ctx().content_rect();
+    let bounds = transport_bounds(ui.ctx());
+    let width = (screen.width() - 280.0)
+        .min(2.0 * (bounds.right() - screen.center().x))
+        .clamp(MIN_TRANSPORT_WIDTH, 740.0);
+    let center = screen.center().x.min(bounds.right() - width * 0.5);
     let stacked = width < 460.0;
-    let transport = Area::new(Id::new("hud_transport"))
-        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -14.0))
+    let frame = glass_frame(12.0, true).inner_margin(Margin::symmetric(9, 7));
+    // Anchor using this pass's rows. Area::anchor uses the previous height,
+    // which can put the second row below the viewport when a toast arrives.
+    let extra_rows = usize::from(stacked) + usize::from(state.loading_progress.is_some());
+    let height = frame.total_margin().sum().y + 30.0 + extra_rows as f32 * (24.0 + 3.0);
+    if bounds.height() < height + 14.0 {
+        return;
+    }
+    Area::new(Id::new("hud_transport"))
+        .fixed_pos(pos2(center - width * 0.5, bounds.bottom() - 14.0 - height))
+        .constrain(false)
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
             ui.spacing_mut().interact_size.y = 24.0;
-            glass_frame(12.0, true)
-                .inner_margin(Margin::symmetric(9, 7))
-                .show(ui, |ui| {
-                    if let Some((done, total, status)) = &state.loading_progress {
-                        ui.horizontal(|ui| {
-                            let fraction = *done as f32 / (*total).max(1) as f32;
-                            let (rect, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width() - 72.0, 18.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(rect, 6.0, BG_CANVAS);
-                            let mut filled = rect;
-                            filled.max.x = egui::lerp(rect.x_range(), fraction.clamp(0.0, 1.0));
-                            ui.painter()
-                                .rect_filled(filled, 6.0, SKY.gamma_multiply(0.25));
-                            clipped_line(
-                                ui,
-                                rect.shrink2(vec2(6.0, 0.0)),
-                                status,
-                                FontId::monospace(11.0),
-                                TEXT_PRIMARY,
-                            );
-                            if pill_button(ui, "Cancel", false, ACCENT_CRIMSON).clicked() {
-                                commands.push(UiCommand::CancelLoading);
-                            }
-                        });
-                    }
+            frame.show(ui, |ui| {
+                if let Some((done, total, status)) = &state.loading_progress {
                     ui.horizontal(|ui| {
-                        let enabled = cctx.frame_count > 1;
-                        if transport_button(ui, Transport::Previous, enabled) {
-                            state.step_prev(cctx.frame_count);
-                            seek(state, state.current_frame_idx, commands);
-                        }
-                        if transport_button(
+                        let fraction = *done as f32 / (*total).max(1) as f32;
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width() - 72.0, 18.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(rect, 6.0, BG_CANVAS);
+                        let mut filled = rect;
+                        filled.max.x = egui::lerp(rect.x_range(), fraction.clamp(0.0, 1.0));
+                        ui.painter()
+                            .rect_filled(filled, 6.0, SKY.gamma_multiply(0.25));
+                        clipped_line(
                             ui,
-                            if state.playing {
-                                Transport::Pause
-                            } else {
-                                Transport::Play
-                            },
-                            enabled,
-                        ) {
-                            state.playing = !state.playing;
+                            rect.shrink2(vec2(6.0, 0.0)),
+                            status,
+                            FontId::monospace(11.0),
+                            TEXT_PRIMARY,
+                        );
+                        if pill_button(ui, "Cancel", false, ACCENT_CRIMSON).clicked() {
+                            commands.push(UiCommand::CancelLoading);
                         }
-                        if transport_button(ui, Transport::Next, enabled) {
-                            state.step_next(cctx.frame_count);
-                            seek(state, state.current_frame_idx, commands);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !stacked {
-                                transport_readouts(ui, state, cctx, commands, false);
-                            }
-                            scrubber(ui, state, cctx, commands);
-                        });
                     });
-                    if stacked {
-                        ui.horizontal(|ui| transport_readouts(ui, state, cctx, commands, true));
+                }
+                ui.horizontal(|ui| {
+                    let enabled = cctx.frame_count > 1;
+                    if transport_button(ui, Transport::Previous, enabled) {
+                        state.step_prev(cctx.frame_count);
+                        seek(state, state.current_frame_idx, commands);
                     }
+                    if transport_button(
+                        ui,
+                        if state.playing {
+                            Transport::Pause
+                        } else {
+                            Transport::Play
+                        },
+                        enabled,
+                    ) {
+                        state.playing = !state.playing;
+                    }
+                    if transport_button(ui, Transport::Next, enabled) {
+                        state.step_next(cctx.frame_count);
+                        seek(state, state.current_frame_idx, commands);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !stacked {
+                            transport_readouts(ui, state, cctx, commands, false);
+                        }
+                        scrubber(ui, state, cctx, commands);
+                    });
                 });
+                if stacked {
+                    ui.horizontal(|ui| transport_readouts(ui, state, cctx, commands, true));
+                }
+            });
         });
-    // Area anchors against its previous size. Reflow once when loading, a
-    // notification or a resize changes the width or number of rows.
-    let anchor = ui.ctx().content_rect().center_bottom() - vec2(0.0, 14.0);
-    if transport.response.rect.center_bottom().distance(anchor) > 1.0 {
-        ui.ctx().request_discard("Recenter radar transport");
-    }
 }
 
 fn toggle(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
@@ -1795,6 +1926,19 @@ mod tests {
                         mping: &self.mping,
                     };
                     let map = ui.available_rect_before_wrap();
+                    let slots = crate::layout_engine::solve_hud_layout(
+                        crate::layout_engine::HudLayoutInput {
+                            screen: self.screen,
+                            sim_island_active: self.sim,
+                            meso_dock_open: self.state.meso_bar_open,
+                            right_inspector_open: self.state.show_right_drawer,
+                            compare_verify_active: self.state.comparing()
+                                && self.state.verify_report.is_some(),
+                            rhi_dock_height: 0.0,
+                            toasts_count: self.toasts.len(),
+                        },
+                    );
+                    ui.data_mut(|d| d.insert_temp(Id::new("hud_slot_rects"), slots));
                     draw_top_bar(ui, &mut self.state, &cctx, &mut self.commands);
                     if self.sim {
                         let view = crate::sim_progress::SimProgressView {
@@ -1810,11 +1954,7 @@ mod tests {
                         draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
                     }
                     assert_eq!(map, ui.available_rect_before_wrap());
-                    crate::toasts::draw_toasts(
-                        ui.ctx(),
-                        &mut self.toasts,
-                        self.screen.right_bottom() - vec2(16.0, 24.0),
-                    );
+                    crate::toasts::draw_toasts(ui.ctx(), &mut self.toasts, slots.toast_anchor);
                 },
             )
         }
@@ -1828,6 +1968,30 @@ mod tests {
 
         fn area(&self, name: &str) -> Rect {
             self.ctx.memory(|m| m.area_rect(Id::new(name))).unwrap()
+        }
+
+        fn assert_toast_clearance(&self) {
+            let bar = self.area("hud_transport");
+            let slots = self
+                .ctx
+                .data(|d| {
+                    d.get_temp::<crate::layout_engine::HudSlotRects>(Id::new("hud_slot_rects"))
+                })
+                .unwrap();
+            assert!(self.screen.contains_rect(bar), "{bar:?}");
+            assert!(!self.toasts.is_empty());
+            for slot in 0..self.toasts.len() {
+                let card = self
+                    .ctx
+                    .memory(|m| m.area_rect(Id::new(("system_toast", slot))))
+                    .unwrap();
+                // Check both the moving card and its final position independently of the clock.
+                let resting = card.translate(vec2(slots.toast_anchor.x - card.right(), 0.0));
+                assert!(
+                    !bar.expand(7.0).intersects(card.union(resting)),
+                    "{bar:?} {card:?} {resting:?}"
+                );
+            }
         }
 
         fn click_at(&mut self, pos: Pos2) {
@@ -2264,10 +2428,7 @@ mod tests {
         hud.toasts.push_info("Frames ready");
         let out = hud.settle();
         let transport = hud.area("hud_transport");
-        assert!(
-            transport.right() < hud.screen.right() - 328.0,
-            "{transport:?}"
-        );
+        hud.assert_toast_clearance();
         for label in ["6000 / 6000", "SIM", "20:16:42Z", "12 fps"] {
             assert!(transport.contains_rect(text_rect(&out, label)), "{label}");
         }
@@ -2311,6 +2472,127 @@ mod tests {
         assert_eq!(hud.state.render_mode, RenderMode::CpuRayon);
     }
 
+    fn scrub_track(output: &FullOutput) -> Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() > 100.0 => {
+                    Some(r.rect.shrink(1.0))
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn timeline_ticks_follow_mixed_sources_and_bound_large_loops() {
+        let mut hud = Hud::new(1600.0);
+        hud.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let ticks = |out: &FullOutput| {
+            let track = scrub_track(out);
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::LineSegment {
+                        points: [a, b],
+                        stroke,
+                    } if a.x == b.x
+                        && a.y < track.center().y
+                        && b.y > track.center().y
+                        && stroke.width == out.pixels_per_point.recip() =>
+                    {
+                        Some((a.x, stroke.color))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        hud.count = 3;
+        let start = hud.frame.timestamp_utc;
+        let times = Arc::new(vec![
+            start,
+            start + chrono::Duration::minutes(5),
+            start + chrono::Duration::minutes(10),
+        ]);
+        hud.ctx
+            .data_mut(|d| d.insert_temp(Id::new("hud_frame_times"), times.clone()));
+        for (i, label) in ["LIVE", "ArWen Nowcast +5m", "ArWen WRF"]
+            .into_iter()
+            .enumerate()
+        {
+            hud.state.current_frame_idx = i;
+            hud.frame.source_label = label.into();
+            hud.frame.timestamp_utc = times[i];
+            hud.settle();
+        }
+        let mixed = ticks(&hud.render(vec![]));
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].1, ACCENT_EMERALD.gamma_multiply(0.72));
+        assert_eq!(mixed[1].1, ACCENT_AMBER.gamma_multiply(0.48));
+        assert_eq!(mixed[2].1, ACCENT_CYAN.gamma_multiply(0.72));
+        for count in [1, 48, 49, 6000] {
+            hud.count = count;
+            let out = hud.settle();
+            let track = scrub_track(&out);
+            let marks = ticks(&out);
+            assert_eq!(marks.len(), count.min(48));
+            assert!(marks.windows(2).all(|pair| pair[1].0 > pair[0].0));
+            assert!((marks[0].0 - track.left()).abs() <= 0.5);
+            if count > 1 {
+                assert!((marks.last().unwrap().0 - track.right()).abs() <= 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_preview_clamps_at_the_right_edge_and_keeps_the_nowcast_lead() {
+        let mut hud = Hud::new(360.0);
+        hud.screen = hud.screen.translate(vec2(25.0, 11.0));
+        hud.count = 2;
+        hud.frame.source_label = "ArWen Nowcast +5m".into();
+        let start = hud.frame.timestamp_utc;
+        hud.ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new("hud_frame_times"),
+                Arc::new(vec![start, start + chrono::Duration::minutes(10)]),
+            )
+        });
+        let track = scrub_track(&hud.settle());
+        hud.render(vec![Event::PointerMoved(track.right_center())]);
+        let preview = hud.render(vec![]);
+        for label in ["Frame 2 / 2", "20:26:42Z", "+15m"] {
+            assert!(
+                hud.screen
+                    .shrink(12.0)
+                    .contains_rect(text_rect(&preview, label))
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_clears_returning_toasts_and_stacked_details_on_resize() {
+        let mut hud = Hud::new(1280.0);
+        hud.settle();
+        hud.toasts.push_info("Ready");
+        hud.settle();
+        hud.toasts = Default::default();
+        hud.settle();
+        hud.state.loading_progress = Some((1, 2, "Loading".into()));
+        for i in 0..4 {
+            hud.toasts.push(
+                crate::toasts::ToastKind::Warn,
+                format!("Warning {i}"),
+                Some("Detail".into()),
+            );
+        }
+        for width in [960.0, 1280.0, 800.0, 480.0, 1600.0] {
+            hud.screen.max.x = width;
+            hud.render(vec![]);
+            hud.assert_toast_clearance();
+        }
+    }
+
     #[test]
     fn timeline_seeks_pauses_and_avoids_visible_toasts() {
         let mut hud = Hud::new(960.0);
@@ -2335,16 +2617,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let end_pos = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Rect(r) if r.rect.height() == 8.0 && r.rect.width() > 100.0 => {
-                    Some(r.rect.right_center() - vec2(1.0, 0.0))
-                }
-                _ => None,
-            })
-            .unwrap();
+        let end_pos = scrub_track(&output).right_center();
         assert!(end_pos.x - start_pos.x > 100.0);
         let middle = start_pos.lerp(end_pos, 0.5);
         hud.render(vec![Event::PointerMoved(middle)]);
@@ -2378,10 +2651,7 @@ mod tests {
         hud.render(vec![]);
         hud.render(vec![]);
         let transport = hud.area("hud_transport");
-        assert!(
-            transport.right() < hud.screen.right() - 328.0,
-            "{transport:?}"
-        );
+        hud.assert_toast_clearance();
         assert_eq!(transport.center().x, hud.screen.center().x);
     }
 

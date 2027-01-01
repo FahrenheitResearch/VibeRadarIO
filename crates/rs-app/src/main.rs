@@ -12,13 +12,6 @@ mod engine;
 mod layout_engine;
 mod loop_export;
 mod meso_overlay;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Only tests use the unbound draw_meso_toolbar entry point"
-    )
-)]
 mod meso_panel;
 mod meteogram;
 mod modals;
@@ -62,6 +55,74 @@ const RENDER_HISTORY_LEN: usize = 60;
 // The session key used by arwen_modal::rapid_cycle_config.
 const RAPID_SETTINGS: &str = "arwen_rapid_cycle";
 
+fn visible_area(memory: &egui::Memory, layer: egui::LayerId) -> Option<egui::Rect> {
+    let rect = memory
+        .area_rect(layer.id)
+        .filter(|_| memory.areas().is_visible(&layer))?;
+    Some(memory.to_global.get(&layer).map_or(rect, |t| *t * rect))
+}
+
+// The inspector measures its own scroll area against the whole window. Fit
+// both its paint and its hit targets above the stack, keeping the top right
+// fixed through the drawer's entrance. Layer transforms persist across frames.
+fn fit_inspector_above_toasts(ctx: &egui::Context, slot: egui::Rect, has_toasts: bool) {
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hud_inspector"));
+    let mut transform = egui::emath::TSTransform::IDENTITY;
+    if has_toasts
+        && let Some(rect) = ctx.memory(|m| m.area_rect(layer.id))
+        && rect.height() > slot.height()
+    {
+        transform.scaling = slot.height() / rect.height();
+        transform.translation = rect.right_top().to_vec2() * (1.0 - transform.scaling);
+    }
+    ctx.set_transform_layer(layer, transform);
+}
+
+// Compact labels clip to the typeset advance, but a glyph's side bearing
+// can extend beyond it. Allow the ink inside the panel without exposing
+// truncated labels or rows that have scrolled out of view.
+fn allow_hud_glyph_bearings(ctx: &egui::Context) {
+    use egui::Order::{Foreground, Middle};
+    let layers = [
+        (Middle, "hud_top_left"),
+        (Middle, "hud_top_right"),
+        (Middle, "hud_transport"),
+        (Middle, "hud_inspector"),
+        (Foreground, "flash_da_telemetry_card"),
+        (Foreground, "sim_progress_island"),
+    ];
+    let panels = ctx.memory(|m| {
+        layers.map(|(order, name)| {
+            let layer = egui::LayerId::new(order, egui::Id::new(name));
+            m.area_rect(layer.id).map(|rect| (layer, rect))
+        })
+    });
+    ctx.graphics_mut(|graphics| {
+        for (layer, panel) in panels.into_iter().flatten() {
+            let Some(list) = graphics.get_mut(layer) else {
+                continue;
+            };
+            for index in 0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(index), |entry| {
+                    if let egui::Shape::Text(text) = &entry.shape
+                        && !text.galley.elided
+                    {
+                        let ink = text.visual_bounding_rect();
+                        if panel.contains_rect(ink)
+                            && entry
+                                .clip_rect
+                                .expand2(egui::vec2(2.0, 0.0))
+                                .contains_rect(ink)
+                        {
+                            entry.clip_rect = entry.clip_rect.union(ink);
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
 fn threat_banner_slot(
     ctx: &egui::Context,
     slots: &layout_engine::HudSlotRects,
@@ -74,13 +135,7 @@ fn threat_banner_slot(
     // Chrome can translate the simulation island after layout. Reserve the
     // actual screen-space bounds of floating panels as well as their slots.
     let (meso, sim, da, inspector, ribbon) = ctx.memory(|m| {
-        let area = |order, name| {
-            let layer = egui::LayerId::new(order, egui::Id::new(name));
-            let rect = m
-                .area_rect(layer.id)
-                .filter(|_| m.areas().is_visible(&layer))?;
-            Some(m.to_global.get(&layer).map_or(rect, |t| *t * rect))
-        };
+        let area = |order, name| visible_area(m, egui::LayerId::new(order, egui::Id::new(name)));
         use egui::Order::{Foreground, Middle};
         (
             area(Foreground, "meso_analysis_dock"),
@@ -1008,6 +1063,9 @@ impl eframe::App for RecastScopeApp {
                     );
                 });
                 chrome::draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
+                if let Some(slot) = slots.right_inspector {
+                    fit_inspector_above_toasts(&ctx, slot, !self.toasts.is_empty());
+                }
             }
             self.engine.basemap_style = style;
         });
@@ -1204,6 +1262,7 @@ impl eframe::App for RecastScopeApp {
             toasts::draw_toasts(&ctx, &mut self.toasts, slots.toast_anchor);
         });
 
+        allow_hud_glyph_bearings(&ctx);
         crash_guard::set_ui_breadcrumb("commands");
         if !self.commands.is_empty() {
             // The canvas has already been painted with the previous state.
@@ -1670,7 +1729,12 @@ mod tests {
                 hazard: rs_core::SharpHazardType::Tor,
                 ..Default::default()
             });
-            for (da_open, stress) in [(false, false), (true, false), (true, true)] {
+            for (da_open, stress, compare) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, size.y >= 1080.0, true),
+            ] {
                 // At 720p the inspector scrolls through partially visible rows.
                 if stress && size.y < 1080.0 {
                     continue;
@@ -1683,17 +1747,38 @@ mod tests {
                 app.state.show_right_drawer = stress;
                 let layer = stress.then_some(TacticalRasterLayer::FlashDaDeltaDbz);
                 app.state.active_tactical_layer = layer;
+                if compare {
+                    let scan = app.engine.current_frame(&app.state).unwrap().clone();
+                    app.engine.obs_ring.replace_all(vec![scan.clone()]);
+                    app.engine.sim_ring.replace_all(vec![scan]);
+                    app.state.toggle_compare_mode();
+                    app.engine.arwen_status.running = true;
+                    // Build the verification report and both pane textures
+                    // before starting the notifications' wall-clock timers.
+                    let _ = render_at(&ctx, &mut app, input.clone());
+                    for i in 0..4 {
+                        app.toasts.push(
+                            toasts::ToastKind::Warn,
+                            format!("Storm update {i}"),
+                            Some("Cleveland County".into()),
+                        );
+                    }
+                }
                 // Floating areas measure themselves invisibly on their first pass.
                 let _ = render_at(&ctx, &mut app, input.clone());
                 let output = render_at(&ctx, &mut app, input.clone());
                 let report = visual_qa::audit_egui_output(&output, screen);
-                let case = format!("{size:?} at {scale}x, DA open = {da_open}, stress = {stress}");
+                let case = format!(
+                    "{size:?} at {scale}x, DA open = {da_open}, stress = {stress}, compare = {compare}"
+                );
                 assert_eq!(output.pixels_per_point, scale, "{case}");
                 assert_eq!(app.state.da_hud_open, da_open, "{case}");
                 assert_eq!(app.state.active_tactical_layer, layer, "{case}");
                 assert!(!app.state.onboarding.hint_dismissed, "{case}");
                 assert!(report.text_shapes_checked > 0, "{case}");
                 assert_eq!(report.non_finite_geometry_count, 0, "{case}");
+                assert_eq!(report.negative_size_count, 0, "{case}: {report:?}");
+                assert!(report.local_clip_overhangs.is_empty(), "{case}: {report:?}");
                 assert!(
                     report.non_ascii_emoji_found.is_empty(),
                     "{case}: {report:?}"
@@ -1709,13 +1794,14 @@ mod tests {
                 assert!(overlaps.is_ok(), "{case}: {overlaps:?}");
                 assert_eq!(slots.right_inspector.is_some(), stress, "{case}");
                 assert_eq!(slots.meso_dock.is_some(), stress, "{case}");
-                let banner = ctx
-                    .memory(|m| m.area_rect(egui::Id::new("active_storm_threats")))
-                    .expect("active sounding hazard should show the banner");
-                assert!(
-                    banner.is_positive() && screen.contains_rect(banner),
-                    "{case}"
-                );
+                assert_eq!(app.state.comparing(), compare, "{case}");
+                assert_eq!(slots.verify_strip.is_some(), compare, "{case}");
+                use egui::Order::{Foreground, Middle};
+                let area = |order, id| {
+                    ctx.memory(|m| visible_area(m, egui::LayerId::new(order, id)))
+                        .unwrap_or_else(|| panic!("{case}: missing area {id:?}"))
+                };
+                let banner = area(Foreground, egui::Id::new("active_storm_threats"));
                 for slot in [
                     Some(slots.top_left_command),
                     slots.top_center_sim,
@@ -1737,36 +1823,75 @@ mod tests {
                         "{case}: {banner:?} overlaps {slot:?}"
                     );
                 }
-                // The floating DA card is positioned outside the slot solver.
+                // Check what egui actually placed, including any layer transforms.
+                let mut panels = vec![
+                    ("banner", banner),
+                    ("scale", slots.scale_bar_rect()),
+                    ("zoom", slots.zoom_pill_rect()),
+                ];
+                for name in [
+                    "hud_top_left",
+                    "hud_top_right",
+                    "hud_product_rail",
+                    "hud_transport",
+                    "onboarding_hint_ribbon",
+                ] {
+                    panels.push((name, area(Middle, egui::Id::new(name))));
+                }
                 if da_open {
-                    let area = |name: &str| {
-                        let rect = ctx
-                            .memory(|m| m.area_rect(egui::Id::new(name)))
-                            .unwrap_or_else(|| panic!("{case}: missing {name}"));
-                        assert!(
-                            rect.is_positive() && screen.contains_rect(rect),
-                            "{case}: {name} {rect:?}"
-                        );
-                        rect
-                    };
-                    let card = area("flash_da_telemetry_card");
-                    assert!(
-                        !banner.intersects(card),
-                        "{case}: {banner:?} overlaps {card:?}"
-                    );
-                    if stress {
-                        assert!(!banner.intersects(area("meso_analysis_dock")), "{case}");
-                    }
+                    let card = area(Foreground, egui::Id::new("flash_da_telemetry_card"));
                     for slot in [
-                        stress.then(|| area("meso_analysis_dock")),
-                        stress.then(|| area("hud_inspector")),
-                        Some(slots.top_right_dock),
-                        Some(slots.bottom_timeline),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
+                        slots.top_right_dock,
+                        slots.bottom_timeline,
+                        slots.toast_region(),
+                    ] {
                         assert!(!card.intersects(slot), "{case}: {card:?} overlaps {slot:?}");
+                    }
+                    panels.push(("DA", card));
+                }
+                if stress {
+                    panels.push((
+                        "meso",
+                        area(Foreground, egui::Id::new("meso_analysis_dock")),
+                    ));
+                    panels.push(("inspector", area(Middle, egui::Id::new("hud_inspector"))));
+                }
+                if compare {
+                    panels.push((
+                        "simulation",
+                        area(Foreground, egui::Id::new("sim_progress_island")),
+                    ));
+                    panels.push(("verification", slots.verify_strip.unwrap()));
+                    assert_eq!(app.toasts.len(), 4, "{case}");
+                    let painted = |label: &str| {
+                        output.shapes.iter().any(|s| {
+                            matches!(&s.shape,
+                            egui::Shape::Text(text) if text.galley.text().contains(label))
+                        })
+                    };
+                    assert!(painted("CSI35") && painted("TOR ENV"), "{case}");
+                    let mut stack = Rect::NOTHING;
+                    for index in 0..app.toasts.len() {
+                        assert!(painted(&format!("Storm update {index}")), "{case}");
+                        let rect = area(Foreground, egui::Id::new(("system_toast", index)));
+                        // During entrance, each card slides in from the right.
+                        let resting =
+                            rect.translate(vec2(slots.toast_anchor.x - rect.right(), 0.0));
+                        stack = stack.union(resting);
+                        panels.push(("toast", rect.union(resting)));
+                    }
+                    assert_eq!(stack, slots.toast_region(), "{case}");
+                }
+                for (i, &(name, rect)) in panels.iter().enumerate() {
+                    assert!(
+                        rect.is_positive() && screen.contains_rect(rect),
+                        "{case}: {name} {rect:?}"
+                    );
+                    for &(other_name, other) in &panels[..i] {
+                        assert!(
+                            !rect.intersects(other),
+                            "{case}: {name} {rect:?} overlaps {other_name} {other:?}"
+                        );
                     }
                 }
             }

@@ -624,10 +624,17 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool, query: &str, recent
         PaletteSelection::ApplyMesoPreset(_) => Color32::from_rgb(255, 202, 129),
         PaletteSelection::FetchRaobStation(_) => Color32::from_rgb(255, 162, 188),
     };
-    let pill = Rect::from_center_size(pos2(rect.left() + 43.0, y), vec2(58.0, 21.0));
-    badge(ui, pill, row.category(), color);
+    // Keep the command readable when the two badges would crowd out its title.
+    let mut left = rect.left() + 12.0;
+    if rect.width() >= 190.0 {
+        let pill = Rect::from_center_size(pos2(rect.left() + 43.0, y), vec2(58.0, 21.0));
+        badge(ui, pill, row.category(), color);
+        left = pill.right() + 12.0;
+    }
     let mut right = rect.right() - 12.0;
-    if let Some(key) = row.shortcut {
+    if let Some(key) = row.shortcut
+        && right - left >= 150.0
+    {
         let width = (key.len() as f32 * 7.0 + 10.0).max(22.0);
         badge(
             ui,
@@ -647,7 +654,6 @@ fn draw_row(ui: &mut Ui, row: &PaletteEntry, selected: bool, query: &str, recent
         );
         right -= 54.0;
     }
-    let left = pill.right() + 12.0;
     let mut job = LayoutJob {
         wrap: TextWrapping::truncate_at_width((right - left).max(1.0)),
         ..Default::default()
@@ -795,6 +801,7 @@ fn draw_results(
     let salt = Id::new("matches");
     let mut scroll = ScrollArea::vertical()
         .id_salt(salt)
+        .min_scrolled_height(ROW)
         .max_height(height)
         .auto_shrink([false, false]);
     if reveal {
@@ -819,6 +826,116 @@ fn draw_results(
             clicked
         })
         .inner
+}
+
+const NAV_HINTS: [(&str, &str); 4] = [
+    ("Up/Down", "Navigate"),
+    ("Tab", "Category"),
+    ("Enter", "Run"),
+    ("Esc", "Close"),
+];
+
+fn results_with_footer(
+    ui: &mut Ui,
+    results: &Results,
+    selected: usize,
+    reveal: bool,
+    available_height: f32,
+) -> Option<PaletteSelection> {
+    const GAP: f32 = 18.0;
+    const CAP_HEIGHT: f32 = 21.0;
+    let width = ui.available_width();
+    let measure = |text: &str, font| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font, TEXT)
+            .size()
+            .x
+            .ceil()
+    };
+    // Reserve the widest possible index so moving through the list never
+    // changes the number of lines or shifts the selected row.
+    let max = catalog().len();
+    let count_width = measure(&format!("{max} / {max}"), FontId::monospace(11.0)) + 18.0;
+    let mut x = 0.0;
+    let mut y = 9.0;
+    let hints = NAV_HINTS.map(|(key, label)| {
+        let cap_width = measure(key, FontId::monospace(11.0)) + 12.0;
+        let group_width = cap_width + 6.0 + measure(label, FontId::proportional(11.5));
+        // Keep Close beside the counter when both fit on a fresh line.
+        let with_count = group_width + GAP + count_width;
+        let required = if key == "Esc" && with_count <= width {
+            with_count
+        } else {
+            group_width
+        };
+        if x > 0.0 && x + required > width {
+            x = 0.0;
+            y += CAP_HEIGHT + 5.0;
+        }
+        let cap = Rect::from_min_size(pos2(x, y), vec2(cap_width, CAP_HEIGHT));
+        x += group_width + GAP;
+        (cap, key, label)
+    });
+    if x + count_width > width {
+        y += CAP_HEIGHT + 5.0;
+    }
+    let footer_height = y + CAP_HEIGHT;
+    let height = (available_height - footer_height - 8.0).clamp(ROW, ROW * 9.0);
+    let clicked = draw_results(ui, results, selected, reveal, height);
+    ui.add_space(8.0);
+    let (footer, _) = ui.allocate_exact_size(vec2(width, footer_height), Sense::hover());
+    let mut base = footer.expand(10.0);
+    base.min.y = footer.top();
+    let painter = ui.painter();
+    painter.rect_filled(
+        base,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 13,
+            se: 13,
+        },
+        Color32::from_rgba_unmultiplied(5, 9, 17, 196),
+    );
+    painter.hline(
+        base.x_range(),
+        base.top(),
+        Stroke::new(1.0, Color32::from_white_alpha(24)),
+    );
+    for (cap, key, label) in hints {
+        let cap = cap.translate(footer.min.to_vec2());
+        if cap.left() > footer.left() {
+            painter.circle_filled(cap.left_center() - vec2(GAP * 0.5, 0.0), 1.25, MUTED);
+        }
+        badge(ui, cap, key, TEXT);
+        painter.text(
+            cap.right_center() + vec2(6.0, 0.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.5),
+            MUTED,
+        );
+    }
+    let count = Rect::from_min_size(
+        footer.right_top() + vec2(-count_width, y),
+        vec2(count_width, CAP_HEIGHT),
+    );
+    painter.rect(
+        count,
+        11,
+        SKY.gamma_multiply(0.12),
+        Stroke::new(1.0, SKY.gamma_multiply(0.32)),
+        egui::StrokeKind::Inside,
+    );
+    let total = results.rows.len();
+    painter.text(
+        count.center(),
+        Align2::CENTER_CENTER,
+        format!("{} / {total}", (selected + 1).min(total)),
+        FontId::monospace(11.0),
+        SKY,
+    );
+    clicked
 }
 
 fn palette_content(
@@ -883,6 +1000,11 @@ fn palette_content(
         pos2(cmd.right() + 12.0, header.top()),
         header.right_bottom() - vec2(6.0, 0.0),
     );
+    let hint = match input_rect.width() {
+        w if w >= 420.0 => HINT,
+        w if w >= 150.0 => "Search commands...",
+        _ => "Search",
+    };
     let changed = ui
         .place(
             input_rect,
@@ -892,7 +1014,7 @@ fn palette_content(
                 .interactive(state.open)
                 .font(FontId::proportional(16.0))
                 .text_color(TEXT)
-                .hint_text(RichText::new(HINT).size(14.0).color(MUTED))
+                .hint_text(RichText::new(hint).size(14.0).color(MUTED))
                 .vertical_align(Align::Center)
                 .desired_width(input_rect.width()),
         )
@@ -913,57 +1035,14 @@ fn palette_content(
         state.selected_idx =
             (state.selected_idx + down + rows.len() - up % rows.len()) % rows.len();
     }
-    let height = (bounds.height() - 152.0 - pills_height).clamp(ROW, ROW * 9.0);
-    let clicked = draw_results(
+    // Leave room for the frame, outer clearance, search header and filter gaps.
+    let clicked = results_with_footer(
         ui,
         &results,
         state.selected_idx,
         changed || focus || navigating,
-        height,
+        bounds.height() - 46.0 - header.height() - 16.0 - pills_height,
     );
-
-    ui.add_space(8.0);
-    let (footer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().hline(footer.x_range(), footer.top(), line);
-    if footer.width() > 475.0 {
-        ui.painter().text(
-            footer.left_center() + vec2(8.0, 3.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "{} / {}",
-                (state.selected_idx + 1).min(rows.len()),
-                rows.len()
-            ),
-            FontId::monospace(11.0),
-            MUTED,
-        );
-    }
-    let mut right = footer.right_center() + vec2(-8.0, 3.0);
-    for (key, label, width) in [
-        ("Esc", "Close", 31.0),
-        ("Enter", "Select", 45.0),
-        ("Up / Down", "Navigate", 72.0),
-        ("Tab", "Category", 31.0),
-    ] {
-        if right.x - footer.left() < width + 60.0 {
-            break;
-        }
-        let text = ui.painter().text(
-            right,
-            Align2::RIGHT_CENTER,
-            label,
-            FontId::proportional(11.5),
-            MUTED,
-        );
-        right.x = text.left() - 6.0 - width * 0.5;
-        badge(
-            ui,
-            Rect::from_center_size(right, vec2(width, 19.0)),
-            key,
-            MUTED,
-        );
-        right.x -= width * 0.5 + 16.0;
-    }
 
     if enter {
         rows.get(state.selected_idx)
@@ -1385,6 +1464,73 @@ mod tests {
     }
 
     #[test]
+    fn footer_keeps_every_hint_and_the_count_visible_at_narrow_widths() {
+        let ctx = Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let mut state = CommandPaletteState {
+            open: true,
+            selected_idx: 13,
+            ..Default::default()
+        };
+        let count = format!("14 / {}", catalog().len());
+        for width in [166.0, 260.0, 320.0, 480.0, 604.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 560.0));
+            let mut frame = || {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        draw_command_palette(ui.ctx(), &mut state);
+                    },
+                )
+            };
+            frame();
+            frame();
+            let output = frame();
+            let palette = ctx
+                .memory(|m| m.area_rect(Id::new("command_palette")))
+                .unwrap();
+            assert!(screen.contains_rect(palette), "{width}: {palette:?}");
+            let mut bounds = Vec::new();
+            for label in NAV_HINTS
+                .into_iter()
+                .flat_map(|(k, a)| [k, a])
+                .chain([count.as_str()])
+            {
+                let rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| {
+                        if let Shape::Text(t) = &s.shape
+                            && t.galley.text() == label
+                        {
+                            let rect = t.visual_bounding_rect();
+                            assert!(s.clip_rect.contains_rect(rect), "{width}: {label}");
+                            return Some(rect);
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| panic!("{width}: missing {label}"));
+                assert!(palette.contains_rect(rect), "{width}: {label} {rect:?}");
+                assert!(
+                    bounds.iter().all(|&other| !rect.intersects(other)),
+                    "{width}: {label}"
+                );
+                bounds.push(rect);
+            }
+            if width >= 604.0 {
+                assert!(
+                    bounds
+                        .iter()
+                        .all(|rect| (rect.center().y - bounds[0].center().y).abs() < 4.0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tab_cycles_with_wraparound_and_keeps_search_focused() {
         let mut app = Harness::open();
         app.frame(vec![key(Key::ArrowUp)]);
@@ -1430,6 +1576,7 @@ mod tests {
         assert!(app.ctx.text_edit_focused());
         app.frame(vec![Event::Text("ktlx".into())]);
         app.frame(vec![]);
+        assert!(app.labels.iter().any(|(s, _)| s == "1 / 1"));
         let pos = app
             .labels
             .iter()
@@ -1493,6 +1640,8 @@ mod tests {
         let mut app = Harness::open();
         assert_eq!(app.frame(vec![key(Key::ArrowDown)]), None);
         assert_eq!(app.state.selected_idx, 1);
+        let count = format!("2 / {}", catalog().len());
+        assert!(app.labels.iter().any(|(s, _)| s == &count));
         assert_eq!(
             app.frame(vec![key(Key::Enter)]),
             Some(Action(OpenArwenStudio))
@@ -1562,6 +1711,7 @@ mod tests {
         ]);
         assert_eq!(app.state.selected_idx, 0);
         assert!(app.labels.iter().any(|(s, _)| s == "No matches found"));
+        assert!(app.labels.iter().any(|(s, _)| s == "0 / 0"));
         assert_eq!(app.frame(vec![key(Key::Enter)]), None);
         assert!(app.state.open);
         assert_eq!(app.frame(vec![key(Key::Escape)]), None);

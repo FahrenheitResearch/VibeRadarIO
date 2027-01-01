@@ -43,12 +43,21 @@ const BODY: f32 = 90.0;
 const SCALE: f32 = 154.0;
 const ZOOM: f32 = 96.0;
 const MIN_TIMELINE: f32 = 280.0;
+const MAX_TIMELINE: f32 = 740.0;
 const CENTER_GAP: f32 = 380.0;
 
-// Matches the four entries in toasts.rs, including optional detail lines.
+// Mirror toasts::draw_at in logical points. The 1.5-point countdown and its
+// 5-point glow are centered 2.5 points above the bottom, inside the card.
+const TOAST_CAPACITY: usize = 4;
+const TOAST_WIDTH: f32 = 312.0;
+const TOAST_HEIGHT: f32 = 40.0;
+const TOAST_DETAIL_HEIGHT: f32 = 18.0;
+const TOAST_GAP: f32 = 8.0;
+
+// The solver receives only a count, so allow a detail line on every card.
 fn toast_height(count: usize) -> f32 {
-    let n = count.min(4);
-    n as f32 * 58.0 + n.saturating_sub(1) as f32 * 8.0
+    let n = count.min(TOAST_CAPACITY);
+    n as f32 * (TOAST_HEIGHT + TOAST_DETAIL_HEIGHT) + n.saturating_sub(1) as f32 * TOAST_GAP
 }
 
 /// Shared dimensions let the renderer and the invariant checker recover the
@@ -64,7 +73,9 @@ impl Metrics {
     fn new(area: Rect) -> Self {
         // Preserve the gutters until even the gutters would starve the rows.
         let gap = GAP.min(area.height() / 10.0).min(area.width() / 10.0);
-        let side = 316.0_f32.min((area.width() - gap - MIN_TIMELINE).max(area.width() * 0.35));
+        // The toast renderer doesn't shrink to preserve the timeline's preferred
+        // width. Keep its full lane down to a 480-point logical viewport.
+        let side = 316.0_f32.min(area.width() * 0.8 - 2.0 * gap);
         Self {
             gap,
             side,
@@ -103,9 +114,9 @@ impl HudSlotRects {
     pub fn toast_region(&self) -> Rect {
         let m = Metrics::new(self.bounds());
         let above = self.right_inspector.unwrap_or(self.top_right_dock);
-        let top = (above.bottom() + m.gap).max(self.toast_anchor.y - toast_height(4));
+        let top = (above.bottom() + m.gap).max(self.toast_anchor.y - toast_height(TOAST_CAPACITY));
         Rect::from_min_max(
-            pos2(self.toast_anchor.x - m.side.min(312.0), top),
+            pos2(self.toast_anchor.x - m.side.min(TOAST_WIDTH), top),
             self.toast_anchor,
         )
     }
@@ -154,7 +165,7 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
     let body_left = area.left() + rail_width + gap;
     let body_right = area.right() - m.side - gap;
     let meso_end = (body_left + 430.0).min(body_right);
-    let above_toasts = HEADER + gap + stack_height + stack_gap + gap + toast_height(4);
+    let above_toasts = HEADER + gap + stack_height + stack_gap + gap + toast_height(TOAST_CAPACITY);
     let (mut left, right) = if inline {
         (command_end + gap, tools_start - gap)
     } else if !input.right_inspector_open && area.height() >= above_toasts {
@@ -170,17 +181,22 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
     let x = (area.center().x - width * 0.5).max(left).min(right - width);
     let meso_below = input.meso_dock_open && has_stack && x < meso_end + gap;
 
-    // Keep gaps fixed and compress preferred heights proportionally only if
-    // the longest vertical path cannot fit. The first inline row shares the
-    // header's height. A non-intersecting meso dock can use the whole body.
-    let raised = body_right - area.left() < SCALE + gap + ZOOM + gap + MIN_TIMELINE;
+    // Chrome centers a transport up to 740 points wide when no toast is
+    // visible. Clear that footprint as well as the narrower active lane.
+    let nav_width = SCALE + ZOOM + 2.0 * gap;
+    let raised = body_right - area.left() < nav_width + MIN_TIMELINE
+        || area.center().x - MAX_TIMELINE * 0.5 < area.left() + nav_width;
     let timeline_left = if raised {
         area.left()
     } else {
-        area.left() + SCALE + ZOOM + 2.0 * gap
+        area.left() + nav_width
     };
-    let timeline_width = (body_right - timeline_left).min(740.0);
+    let timeline_width = (body_right - timeline_left).min(MAX_TIMELINE);
     let timeline_height = if timeline_width < 460.0 { 94.0 } else { 68.0 };
+
+    // Keep gaps fixed and compress preferred heights proportionally only if
+    // the longest vertical path cannot fit. The first inline row shares the
+    // header's height. A non-intersecting meso dock can use the whole body.
     let nav_row = if raised { m.nav_height + gap } else { 0.0 };
     let available = area.height() - nav_row - 2.0 * gap;
     let body_scale = available / (HEADER + BODY + timeline_height);
@@ -191,7 +207,17 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
         / (header_above + stack_height + stack_body + timeline_height);
     let scale = body_scale.min(stack_scale).min(1.0);
 
-    let header_bottom = area.top() + HEADER * scale;
+    // On short high-DPI screens, compress the header and inspector before
+    // letting either intrude into the stack. Keep the timeline independent of
+    // the notification count, even when an RHI leaves only a sliver of HUD.
+    let toast_limit = area.bottom() - toast_height(input.toasts_count) - gap;
+    let inspector_space = if input.right_inspector_open {
+        2.0 * gap
+    } else {
+        0.0
+    };
+    let header_height = (HEADER * scale).min((toast_limit - area.top() - inspector_space).max(gap));
+    let header_bottom = area.top() + header_height;
     let top_left_command = Rect::from_min_max(area.min, pos2(command_end, header_bottom));
     let top_right_dock = Rect::from_min_max(
         pos2(tools_start, area.top()),
@@ -234,9 +260,8 @@ pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
         )
     });
     let right_inspector = input.right_inspector_open.then(|| {
-        let toast_limit = area.bottom() - toast_height(input.toasts_count) - gap;
         let bottom = toast_limit
-            .max(body_top + BODY * scale)
+            .max(body_top + gap.min(BODY * scale))
             .min(timeline_top - gap);
         Rect::from_min_max(
             pos2(area.right() - m.side, body_top),
@@ -330,7 +355,7 @@ mod tests {
         }
     }
 
-    fn check(input: HudLayoutInput) {
+    fn check(input: HudLayoutInput) -> HudSlotRects {
         let slots = solve_hud_layout(input);
         assert_zero_hud_overlaps(&slots).unwrap_or_else(|e| panic!("{e} for {input:?}"));
         assert_eq!(slots.compact_mode, input.screen.width() < 1200.0);
@@ -356,12 +381,14 @@ mod tests {
                 assert!((strip.top() - sim.bottom() - gap).abs() < 0.001);
             }
         }
+        slots
     }
 
     #[test]
     fn all_panel_combinations_across_resolutions_and_dpi() {
         for (width, height) in [
             (960.0, 620.0),
+            (960.0, 640.0),
             (1280.0, 720.0),
             (1600.0, 960.0),
             (1920.0, 1080.0),
@@ -373,9 +400,17 @@ mod tests {
                     let mut case = input(width / dpi, height / dpi, flags);
                     for rhi in [0.0_f32, 160.0, 250.0, 460.0] {
                         case.rhi_dock_height = rhi.min(case.screen.height() - 60.0);
-                        for count in 0..=4 {
+                        case.toasts_count = 0;
+                        let idle = check(case);
+                        for count in 1..=TOAST_CAPACITY {
                             case.toasts_count = count;
-                            check(case);
+                            let slots = check(case);
+                            assert_eq!(slots.bottom_timeline, idle.bottom_timeline);
+                            let region = slots.toast_region();
+                            assert!((region.width() - 312.0).abs() < 0.001);
+                            if case.screen.height() - case.rhi_dock_height >= 320.0 {
+                                assert!(region.height() + 0.001 >= toast_height(count), "{case:?}");
+                            }
                         }
                     }
                 }
@@ -409,6 +444,10 @@ mod tests {
 
     #[test]
     fn toast_stack_reserves_detail_lines_and_preserves_timeline() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, usize::MAX].map(toast_height),
+            [0.0, 58.0, 124.0, 190.0, 256.0, 256.0]
+        );
         let mut case = input(1920.0, 1080.0, 15);
         let idle = solve_hud_layout(case);
         case.toasts_count = 4;
