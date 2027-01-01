@@ -2313,12 +2313,13 @@ impl RadarEngine {
 
     fn refresh_science_overlays(&mut self, state: &mut UiState) {
         // A closed dock keeps its baseline but stops requesting texture updates.
-        if let Some((id, _, line, _)) = self.rhi_cache_key
-            && (!state.rhi_open
-                || state.rhi_line != Some(line)
+        if !state.rhi_open {
+            self.clear_rhi();
+        } else if let Some((id, _, line, _)) = self.rhi_cache_key
+            && (state.rhi_line != Some(line)
                 || self.focused_frame(state).is_none_or(|frame| frame.id != id))
         {
-            self.clear_rhi();
+            self.invalidate_rhi();
         }
         let frame = state
             .show_dualpol_badges
@@ -2979,11 +2980,17 @@ impl RadarEngine {
         self.vol3d_texture.as_ref().map(egui::TextureHandle::id)
     }
 
-    fn clear_rhi(&mut self) {
+    // Reuse the pixel allocation while scrubbing, but release it when the dock closes.
+    fn invalidate_rhi(&mut self) {
         self.rhi_cache_key = None;
         self.rhi_texture = None;
         self.last_rhi_rgba.clear();
         self.last_rhi_dims = (0, 0);
+    }
+
+    fn clear_rhi(&mut self) {
+        self.invalidate_rhi();
+        self.last_rhi_rgba = Vec::new();
     }
 
     pub fn ensure_rhi_texture(&mut self, ctx: &egui::Context, state: &UiState, size: (u32, u32)) {
@@ -4607,17 +4614,26 @@ mod tests {
             wrfout_fixture::fixture(false, true, &["REFL_10CM", "T2", "U10", "V10"]),
         )
         .unwrap();
-        let wrf = rs_arwen::read_wrfout_full_state(&path, None).unwrap();
+        let wrf = rs_arwen::read_wrfout_full_state(&path, None);
         std::fs::remove_file(path).unwrap();
-        Arc::new(wrf)
+        Arc::new(wrf.unwrap())
     }
 
-    #[test]
-    fn tactical_raster_uploads_native_grid_and_tracks_layer_selection() {
+    const TACTICAL_LAYERS: [TacticalRasterLayer; 8] = {
         use TacticalRasterLayer::*;
-        let ctx = egui::Context::default();
-        let mut state = UiState::default();
-        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        [
+            FlashDaDeltaDbz,
+            FlashDaDeltaUpdraft,
+            FlashDaSpreadDbz,
+            ProbRefl45,
+            ProbUh75,
+            VortTilting,
+            VortStretching,
+            TornadogenesisIndex,
+        ]
+    };
+
+    fn install_tactical_fixture(engine: &mut RadarEngine, state: &mut UiState) {
         engine.current_wrf_state = Some(test_wrf());
         state.last_da_increments = Some(rs_arwen::FlashDaIncrements2D {
             nx: 3,
@@ -4627,16 +4643,15 @@ mod tests {
             spread_dbz: vec![4.0; 6],
             ..Default::default()
         });
-        for layer in [
-            FlashDaDeltaDbz,
-            FlashDaDeltaUpdraft,
-            FlashDaSpreadDbz,
-            ProbRefl45,
-            ProbUh75,
-            VortTilting,
-            VortStretching,
-            TornadogenesisIndex,
-        ] {
+    }
+
+    #[test]
+    fn tactical_raster_uploads_native_grid_and_tracks_layer_selection() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        install_tactical_fixture(&mut engine, &mut state);
+        for layer in TACTICAL_LAYERS {
             state.active_tactical_layer = Some(layer);
             engine.ensure_tactical_raster(&ctx, &state);
             let (id, bounds) = engine.tactical_raster_overlay().unwrap();
@@ -4668,10 +4683,20 @@ mod tests {
         state.target_tilt_deg = 0.6;
         engine.ensure_pane_textures(&ctx, &state, &[(0, (240, 96))]);
         let mut snapshot = PaneExport::capture(&engine, &state, false).unwrap();
-        let (frame, sweep) = &mut snapshot.frames[0];
+        let (frame, _) = &mut snapshot.frames[0];
         let frame = Arc::make_mut(frame);
         frame.site_id = "KOUN".into();
         frame.timestamp_utc = "2013-05-20T20:10:00Z".parse().unwrap();
+        assert_branded_snapshot(
+            &snapshot,
+            "VIBERADARIO | KOUN | REF 0.5 DEG | 2013-05-20 20:10Z",
+        );
+    }
+
+    fn assert_branded_snapshot(snapshot: &PaneExport, caption: &str) {
+        use std::fs;
+
+        let (frame, sweep) = &snapshot.frames[0];
         let mut expected = Vec::new();
         render_pane_cpu(
             frame,
@@ -4681,20 +4706,199 @@ mod tests {
             &mut expected,
         );
 
-        let (path, _) = snapshot.save(&std::env::temp_dir()).unwrap();
-        let png = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "radar-snapshot-{}-{}",
+            std::process::id(),
+            rs_core::frame::next_frame_id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let (path, size) = snapshot.save(&dir).unwrap();
+        let png = fs::read(&path);
+        fs::remove_file(&path).unwrap();
+        // Nonrecursive removal fails if the exporter left any other files behind.
+        fs::remove_dir(&dir).unwrap();
+        assert!(!dir.try_exists().unwrap());
+        let png = png.unwrap();
+        assert_eq!(png.len(), size);
         let image = eframe::icon_data::from_png_bytes(&png).unwrap();
         let footer = ((image.height - 15) * image.width * 4) as usize;
         assert!(image.rgba[..footer] == expected[..footer]);
         assert!(image.rgba[footer..] != expected[footer..]);
-        loop_export::stamp_export_badge(
-            &mut expected,
-            image.width,
-            image.height,
-            "VIBERADARIO | KOUN | REF 0.5 DEG | 2013-05-20 20:10Z",
-        );
+        loop_export::stamp_export_badge(&mut expected, image.width, image.height, caption);
         assert!(image.rgba == expected, "unexpected snapshot caption");
+    }
+
+    #[test]
+    fn multi_cycle_interactive_stress_has_zero_leaks_and_bounded_caches() {
+        use crate::crash_guard::RECOVERED_PANICS;
+        use crate::state::CompareMode::{Off, SideBySide, Swipe};
+
+        let ctx = egui::Context::default();
+        let textures = ctx.tex_manager();
+        let baseline = textures.read().num_allocated();
+        let panics = RECOVERED_PANICS.get();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        state.renderer_user_selected = true;
+        state.overlays.show_rotation_tracks = false;
+        state.overlays.show_detections = false;
+        let modes = [Off, Swipe, SideBySide, Off];
+        let frame_count = modes.len() * (TACTICAL_LAYERS.len() + 1);
+        let sizes = [(0, (240, 64)), (1, (96, 64))];
+        let start: DateTime<Utc> = "2013-05-20T20:10:00Z".parse().unwrap();
+
+        for code in ["KFDR", "KTLX", "KFDR"] {
+            let site = rs_ingest::find_site(code).unwrap();
+            let mut seed = flash_observation(start);
+            seed.site_id = code.into();
+            seed.site_lat = site.lat;
+            seed.site_lon = site.lon;
+            for (product, value) in [
+                (Product::DifferentialReflectivity, 2.0),
+                (Product::CorrelationCoefficient, 0.98),
+            ] {
+                seed.sweeps.push(rs_core::CompactSweep::from_f32_grid(
+                    product,
+                    0.5,
+                    0.0,
+                    0.0,
+                    1000.0,
+                    &[0.0, 90.0, 180.0, 270.0],
+                    &[value; 4 * 120],
+                    None,
+                ));
+            }
+            let scans = |source: &str| {
+                (0..frame_count)
+                    .map(|i| {
+                        Arc::new(CompactFrame {
+                            id: rs_core::frame::next_frame_id(),
+                            timestamp_utc: start + chrono::Duration::minutes(i as i64),
+                            source_label: source.into(),
+                            ..seed.clone()
+                        })
+                    })
+                    .collect()
+            };
+            // Drive site focus through the normal ingest path without a live download.
+            engine.sim_ring.replace_all(scans("ArWen"));
+            engine
+                .tx_events
+                .send(EngineEvent::ReplaceFrames {
+                    frames: scans("NEXRAD"),
+                    status: String::new(),
+                    focus_site: true,
+                    jump_to_last: false,
+                })
+                .unwrap();
+            engine.poll_events(&mut state);
+            assert_eq!(state.current_site_id, code);
+            let volumes: Vec<_> = engine
+                .obs_ring
+                .frames()
+                .iter()
+                .chain(engine.sim_ring.frames())
+                .map(Arc::downgrade)
+                .collect();
+            install_tactical_fixture(&mut engine, &mut state);
+            let wrf = engine.current_wrf_state.as_ref().unwrap();
+            let grid = rs_arwen::compute_meso_grid(&wrf.as_thermo_view());
+            state.rhi_line = Some(CrossSectionLine {
+                start_lat: site.lat,
+                start_lon: site.lon - 0.02,
+                end_lat: site.lat,
+                end_lon: site.lon + 0.02,
+            });
+            state.show_dualpol_badges = true;
+            let mut index = 0;
+            for mode in modes {
+                if mode == Off && state.comparing() {
+                    state.toggle_compare_mode();
+                } else {
+                    state.compare_mode = mode;
+                }
+                assert_eq!(state.compare_mode, mode);
+                state.active_pane = usize::from(mode == SideBySide);
+                state.rhi_open = true;
+                for layer in TACTICAL_LAYERS.into_iter().map(Some).chain([None]) {
+                    state.current_frame_idx = index;
+                    let frame = engine.current_frame(&state).unwrap();
+                    engine.remember_grid(
+                        frame.id,
+                        Arc::new(MesoGrid2D {
+                            id: frame.id,
+                            timestamp_utc: frame.timestamp_utc,
+                            ..grid.clone()
+                        }),
+                    );
+                    engine.refresh_science_overlays(&mut state);
+                    let obs = engine.obs_ring.get(index).unwrap().id;
+                    let sim = engine.sim_ring.get(index).unwrap().id;
+                    let focused = if state.active_pane == 0 { obs } else { sim };
+                    assert_eq!(engine.dualpol.active, Some((focused, 38)));
+                    assert_eq!(state.dualpol_report.freezing_level_km_agl, 3.8);
+                    // Visit 36 distinct keys per site to force eviction in each cache.
+                    for len in [
+                        engine.dualpol.recent.len(),
+                        engine.storms.recent.len(),
+                        engine.boundaries.recent.len(),
+                    ] {
+                        assert_eq!(len, index.min(32));
+                    }
+                    state.active_tactical_layer = layer;
+                    engine.ensure_tactical_raster(&ctx, &state);
+                    assert_eq!(engine.tactical_key.map(|key| key.0), layer);
+                    assert_eq!(engine.tactical_raster_overlay().is_some(), layer.is_some());
+                    engine.ensure_pane_textures(&ctx, &state, &sizes[..state.pane_count()]);
+                    assert_eq!(engine.pane_slot(0).unwrap().cache_key.frame_id, obs);
+                    if state.comparing() {
+                        assert_eq!(engine.pane_slot(1).unwrap().cache_key.frame_id, sim);
+                    }
+                    engine.ensure_rhi_texture(&ctx, &state, (96, 48));
+                    assert_eq!(engine.rhi_cache_key.unwrap().0, focused);
+                    let (pixels, w, h) = engine.rhi_pixel_buffer().unwrap();
+                    assert_eq!((w, h, pixels.len()), (96, 48, 96 * 48 * 4));
+                    assert!(engine.rhi_texture_id().is_some());
+                    // At most two panes, one slice and one tactical raster are resident.
+                    assert!(
+                        textures.read().num_allocated()
+                            <= baseline + 3 + usize::from(layer.is_some())
+                    );
+                    // Consume pending uploads just as a painter would at the end of a frame.
+                    drop(textures.write().take_delta());
+                    index += 1;
+                }
+                state.close_rhi();
+                engine.poll_events(&mut state);
+                assert!(engine.rhi_cache_key.is_none());
+                assert!(engine.rhi_texture_id().is_none());
+                assert!(engine.rhi_pixel_buffer().is_none());
+                assert_eq!(engine.last_rhi_dims, (0, 0));
+                assert_eq!(engine.last_rhi_rgba.capacity(), 0);
+                assert!(
+                    engine.tactical_bounds.is_none() && engine.tactical_raster_texture.is_none()
+                );
+            }
+            state.show_dualpol_badges = false;
+            engine.poll_events(&mut state);
+            assert!(engine.dualpol.active.is_none() && engine.dualpol.recent.is_empty());
+            assert_eq!(state.dualpol_report.freezing_level_km_agl, 0.0);
+            assert_branded_snapshot(
+                &PaneExport::capture(&engine, &state, false).unwrap(),
+                &format!("VIBERADARIO | {code} | REF 0.5 DEG | 2013-05-20 20:45Z"),
+            );
+
+            engine.switch_feed(&mut state);
+            engine.ring.clear();
+            engine.obs_ring.clear();
+            engine.sim_ring.clear();
+            engine.sim_grids.clear();
+            engine.ensure_pane_textures(&ctx, &state, &sizes);
+            assert!(engine.storms.recent.is_empty() && engine.boundaries.recent.is_empty());
+            assert!(volumes.iter().all(|frame| frame.upgrade().is_none()));
+            assert_eq!(textures.read().num_allocated(), baseline);
+            assert_eq!(RECOVERED_PANICS.get(), panics);
+        }
     }
 
     #[test]

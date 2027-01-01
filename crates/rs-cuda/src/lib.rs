@@ -28,14 +28,14 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+#[cfg(test)]
+use rs_core::lut_for_product;
 use rs_core::{
     BackendTelemetry, Camera3D, CompactFrame, CompactSweep, CrossSectionLine, CrossSectionParams,
     DetectionKind, DetectionMarker, MercatorCamera, MesoField, MesoGrid2D, Product, RenderParams,
     Volume3DParams, destination_lat_lon, frame::nms_markers, lut_for_product_with_palette,
     merc_norm_to_lat_lon,
 };
-#[cfg(test)]
-use rs_core::lut_for_product;
 
 pub use driver::CudaError;
 pub use flash_da::{FlashDaGpu, FlashDaGpuIncrements, GpuSuperOb};
@@ -256,7 +256,12 @@ impl CudaEngineInner {
             self.d_row_cos_lat = self.driver.mem_alloc(alloc)?;
             self.row_cap = alloc;
         }
-        Self::ensure_buf(&self.driver, &mut self.d_col_lon_rad, &mut self.col_cap, col_bytes)?;
+        Self::ensure_buf(
+            &self.driver,
+            &mut self.d_col_lon_rad,
+            &mut self.col_cap,
+            col_bytes,
+        )?;
 
         // Precompute exact f64 Web Mercator row latitudes and column longitudes on CPU (< 5 µs).
         let b = camera.viewport_bounds(width as f64, height as f64);
@@ -331,7 +336,11 @@ impl CudaEngineInner {
             gate_bytes,
         )?;
 
-        let inv_scale = if scale.abs() > 1e-12 { 1.0 / scale } else { 1.0 };
+        let inv_scale = if scale.abs() > 1e-12 {
+            1.0 / scale
+        } else {
+            1.0
+        };
         let block = (128u32, 1u32, 1u32);
         let grid = (num_radials.div_ceil(block.0).max(1), 1u32, 1u32);
 
@@ -405,9 +414,11 @@ impl CudaEngineInner {
         dealias: bool,
     ) -> Result<ResidentSweepView, CudaError> {
         if !dealias || sweep.nyquist_mps <= 1.0 || sweep.scale.abs() <= 1e-12 {
-            return self
-                .vram_ring
-                .get_or_upload(&self.driver, SweepKey::raw(frame_id, sweep_index), sweep);
+            return self.vram_ring.get_or_upload(
+                &self.driver,
+                SweepKey::raw(frame_id, sweep_index),
+                sweep,
+            );
         }
 
         let dealias_key = SweepKey::dealiased(frame_id, sweep_index);
@@ -415,9 +426,11 @@ impl CudaEngineInner {
             return Ok(view);
         }
 
-        let raw_view =
-            self.vram_ring
-                .get_or_upload(&self.driver, SweepKey::raw(frame_id, sweep_index), sweep)?;
+        let raw_view = self.vram_ring.get_or_upload(
+            &self.driver,
+            SweepKey::raw(frame_id, sweep_index),
+            sweep,
+        )?;
 
         let (_, gates_offset, _, total_bytes) =
             VramRing::packed_layout(sweep.num_radials, sweep.num_gates);
@@ -427,10 +440,10 @@ impl CudaEngineInner {
         let d_azimuths = d_base;
         let d_gates = d_base + (gates_offset as u64);
 
-        if let Err(e) = self
-            .driver
-            .memcpy_htod(d_azimuths, &sweep.azimuths_deg[..sweep.num_radials as usize])
-        {
+        if let Err(e) = self.driver.memcpy_htod(
+            d_azimuths,
+            &sweep.azimuths_deg[..sweep.num_radials as usize],
+        ) {
             let _ = self.driver.mem_free(d_base);
             return Err(e);
         }
@@ -526,9 +539,7 @@ impl CudaEngine {
         // keeping at least 256 MB headroom for scratch output framebuffers & WDDM compositor.
         let seventy_five_pct = ((vram_free_bytes as f64) * 0.75) as usize;
         let max_safe = vram_free_bytes.saturating_sub(256 * 1024 * 1024);
-        let budget_bytes = seventy_five_pct
-            .min(max_safe)
-            .max(128 * 1024 * 1024);
+        let budget_bytes = seventy_five_pct.min(max_safe).max(128 * 1024 * 1024);
 
         let d_lut = match driver.mem_alloc(256 * std::mem::size_of::<u32>()) {
             Ok(p) => p,
@@ -642,9 +653,10 @@ impl CudaEngine {
         let mut inner = self.inner.lock();
         inner.bind_ctx()?;
         let inner_ref = &mut *inner;
-        let res = inner_ref
-            .vram_ring
-            .preload_sweep(&inner_ref.driver, frame_id, sweep_index, sweep);
+        let res =
+            inner_ref
+                .vram_ring
+                .preload_sweep(&inner_ref.driver, frame_id, sweep_index, sweep);
         if let Err(ref e) = res {
             inner_ref.last_error = Some(e.to_string());
         }
@@ -657,9 +669,7 @@ impl CudaEngine {
         let mut inner = self.inner.lock();
         inner.bind_ctx()?;
         let inner_ref = &mut *inner;
-        let res = inner_ref
-            .vram_ring
-            .preload_frame(&inner_ref.driver, frame);
+        let res = inner_ref.vram_ring.preload_frame(&inner_ref.driver, frame);
         if let Err(ref e) = res {
             inner_ref.last_error = Some(e.to_string());
         }
@@ -730,9 +740,12 @@ impl CudaEngine {
             _ => (0u32, sweep.scale, sweep.offset),
         };
 
-        if let Err(e) =
-            inner.ensure_lut(params.product, lut_scale, lut_offset, frame.is_arwen_model())
-        {
+        if let Err(e) = inner.ensure_lut(
+            params.product,
+            lut_scale,
+            lut_offset,
+            frame.is_arwen_model(),
+        ) {
             inner.last_error = Some(e.to_string());
             return Err(e);
         }
@@ -840,9 +853,11 @@ impl CudaEngine {
         );
 
         let t0 = Instant::now();
-        if let Err(e) =
-            unsafe { inner.driver.launch_kernel(inner.fn_render, grid, block, 0, &mut args) }
-        {
+        if let Err(e) = unsafe {
+            inner
+                .driver
+                .launch_kernel(inner.fn_render, grid, block, 0, &mut args)
+        } {
             inner.last_error = Some(e.to_string());
             return Err(e);
         }
@@ -936,10 +951,7 @@ impl CudaEngine {
         let vel_view = if let Some(idx) = vel_idx {
             let s = &frame.sweeps[idx];
             if s.num_radials > 0 && s.num_gates > 0 {
-                Some((
-                    inner.get_sweep_view(frame.id, idx, s, true)?,
-                    s,
-                ))
+                Some((inner.get_sweep_view(frame.id, idx, s, true)?, s))
             } else {
                 None
             }
@@ -950,10 +962,7 @@ impl CudaEngine {
         let ref_view = if let Some(idx) = ref_idx {
             let s = &frame.sweeps[idx];
             if s.num_radials > 0 && s.num_gates > 0 {
-                Some((
-                    inner.get_sweep_view(frame.id, idx, s, false)?,
-                    s,
-                ))
+                Some((inner.get_sweep_view(frame.id, idx, s, false)?, s))
             } else {
                 None
             }
@@ -964,10 +973,7 @@ impl CudaEngine {
         let cc_view = if let Some(idx) = cc_idx {
             let s = &frame.sweeps[idx];
             if s.num_radials > 0 && s.num_gates > 0 {
-                Some((
-                    inner.get_sweep_view(frame.id, idx, s, false)?,
-                    s,
-                ))
+                Some((inner.get_sweep_view(frame.id, idx, s, false)?, s))
             } else {
                 None
             }
@@ -1005,37 +1011,53 @@ impl CudaEngine {
         let mut p_vel_scale: f32 = vel_view.map(|(_, s)| s.scale).unwrap_or(1.0);
         let mut p_vel_offset: f32 = vel_view.map(|(_, s)| s.offset).unwrap_or(0.0);
 
-        let (mut p_ref_az, mut p_ref_gates, mut p_ref_nr, mut p_ref_ng, mut p_ref_first, mut p_ref_inv_sp, mut p_ref_scale, mut p_ref_offset) =
-            if let Some((rv, rs)) = ref_view {
-                (
-                    rv.d_azimuths,
-                    rv.d_gates,
-                    rv.num_radials,
-                    rv.num_gates,
-                    rs.first_gate_m,
-                    1.0f32 / rs.gate_spacing_m.max(1.0),
-                    rs.scale,
-                    rs.offset,
-                )
-            } else {
-                (0, 0, 0, 0, 0.0, 1.0, 1.0, 0.0)
-            };
+        let (
+            mut p_ref_az,
+            mut p_ref_gates,
+            mut p_ref_nr,
+            mut p_ref_ng,
+            mut p_ref_first,
+            mut p_ref_inv_sp,
+            mut p_ref_scale,
+            mut p_ref_offset,
+        ) = if let Some((rv, rs)) = ref_view {
+            (
+                rv.d_azimuths,
+                rv.d_gates,
+                rv.num_radials,
+                rv.num_gates,
+                rs.first_gate_m,
+                1.0f32 / rs.gate_spacing_m.max(1.0),
+                rs.scale,
+                rs.offset,
+            )
+        } else {
+            (0, 0, 0, 0, 0.0, 1.0, 1.0, 0.0)
+        };
 
-        let (mut p_cc_az, mut p_cc_gates, mut p_cc_nr, mut p_cc_ng, mut p_cc_first, mut p_cc_inv_sp, mut p_cc_scale, mut p_cc_offset) =
-            if let Some((cv, cs)) = cc_view {
-                (
-                    cv.d_azimuths,
-                    cv.d_gates,
-                    cv.num_radials,
-                    cv.num_gates,
-                    cs.first_gate_m,
-                    1.0f32 / cs.gate_spacing_m.max(1.0),
-                    cs.scale,
-                    cs.offset,
-                )
-            } else {
-                (0, 0, 0, 0, 0.0, 1.0, 1.0, 0.0)
-            };
+        let (
+            mut p_cc_az,
+            mut p_cc_gates,
+            mut p_cc_nr,
+            mut p_cc_ng,
+            mut p_cc_first,
+            mut p_cc_inv_sp,
+            mut p_cc_scale,
+            mut p_cc_offset,
+        ) = if let Some((cv, cs)) = cc_view {
+            (
+                cv.d_azimuths,
+                cv.d_gates,
+                cv.num_radials,
+                cv.num_gates,
+                cs.first_gate_m,
+                1.0f32 / cs.gate_spacing_m.max(1.0),
+                cs.scale,
+                cs.offset,
+            )
+        } else {
+            (0, 0, 0, 0, 0.0, 1.0, 1.0, 0.0)
+        };
 
         let mut p_out_count = inner.d_detect_count;
         let mut p_out_cands = d_candidates;
@@ -1078,9 +1100,11 @@ impl CudaEngine {
             1u32,
         );
 
-        if let Err(e) =
-            unsafe { inner.driver.launch_kernel(inner.fn_detect, grid, block, 0, &mut args) }
-        {
+        if let Err(e) = unsafe {
+            inner
+                .driver
+                .launch_kernel(inner.fn_detect, grid, block, 0, &mut args)
+        } {
             inner.last_error = Some(e.to_string());
             return Err(e);
         }
@@ -1093,9 +1117,7 @@ impl CudaEngine {
 
         let mut candidates = vec![GpuCandidate::default(); count];
         if count > 0 {
-            inner
-                .driver
-                .memcpy_dtoh(&mut candidates, d_candidates)?;
+            inner.driver.memcpy_dtoh(&mut candidates, d_candidates)?;
         }
 
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1133,7 +1155,8 @@ fn cluster_candidates(
         let slant_m = primary_sweep.first_gate_m as f64
             + (c.gate as f64 + 0.5) * primary_sweep.gate_spacing_m as f64;
         let ground_km = (slant_m * elev_cos) * 0.001;
-        let (lat, lon) = destination_lat_lon(frame.site_lat, frame.site_lon, ground_km, az_deg as f64);
+        let (lat, lon) =
+            destination_lat_lon(frame.site_lat, frame.site_lon, ground_km, az_deg as f64);
         group.push(DetectionMarker {
             kind,
             lat,
@@ -1286,8 +1309,9 @@ impl CudaEngine {
             ..
         } = &mut *inner;
         let m = meso.get_or_init(|| meso::MesoGpu::new(driver))?;
-        match m.render_meso_mercator(driver, grid, field, camera, width, height, opacity, out_rgba)
-        {
+        match m.render_meso_mercator(
+            driver, grid, field, camera, width, height, opacity, out_rgba,
+        ) {
             Ok((us, launches)) => {
                 *ptx_kernel_launches += launches;
                 *last_error = None;
@@ -1495,7 +1519,16 @@ impl CudaEngine {
         let launches = u64::from(jacobi_iters) + u64::from(jacobi_iters != 0);
         self.with_flash_da(launches, |gpu, driver| {
             gpu.damp_divergence_3d(
-                driver, nx, ny, nz, dx_m, dz_m, u_inc, v_inc, w_inc, jacobi_iters,
+                driver,
+                nx,
+                ny,
+                nz,
+                dx_m,
+                dz_m,
+                u_inc,
+                v_inc,
+                w_inc,
+                jacobi_iters,
             )
         })
     }
@@ -1705,7 +1738,15 @@ mod tests {
         let mut w = [0.0; 2];
         let mut damp = |iters| {
             engine.damp_flash_da_divergence_3d(
-                2, 1, 1, 1.0, 1.0, &mut out.u_inc, &mut out.v_inc, &mut w, iters,
+                2,
+                1,
+                1,
+                1.0,
+                1.0,
+                &mut out.u_inc,
+                &mut out.v_inc,
+                &mut w,
+                iters,
             )
         };
         assert_eq!(damp(0)?, 0.0);
@@ -1792,12 +1833,32 @@ mod tests {
         let expected_sw = ref_lut[ref_sweep.encode_value(25.0) as usize];
         let expected_nw = ref_lut[ref_sweep.encode_value(10.0) as usize];
 
-        assert_eq!(sample_rgba(&rgba_nearest, 45.0, 45.0), expected_ne, "NE quadrant mismatch");
-        assert_eq!(sample_rgba(&rgba_nearest, 135.0, 45.0), expected_se, "SE quadrant mismatch");
-        assert_eq!(sample_rgba(&rgba_nearest, 225.0, 45.0), expected_sw, "SW quadrant mismatch");
-        assert_eq!(sample_rgba(&rgba_nearest, 315.0, 45.0), expected_nw, "NW quadrant mismatch");
+        assert_eq!(
+            sample_rgba(&rgba_nearest, 45.0, 45.0),
+            expected_ne,
+            "NE quadrant mismatch"
+        );
+        assert_eq!(
+            sample_rgba(&rgba_nearest, 135.0, 45.0),
+            expected_se,
+            "SE quadrant mismatch"
+        );
+        assert_eq!(
+            sample_rgba(&rgba_nearest, 225.0, 45.0),
+            expected_sw,
+            "SW quadrant mismatch"
+        );
+        assert_eq!(
+            sample_rgba(&rgba_nearest, 315.0, 45.0),
+            expected_nw,
+            "NW quadrant mismatch"
+        );
         // Inside cone of silence (< 10 km) must be transparent
-        assert_eq!(sample_rgba(&rgba_nearest, 45.0, 3.0), [0, 0, 0, 0], "inner nodata must be transparent");
+        assert_eq!(
+            sample_rgba(&rgba_nearest, 45.0, 3.0),
+            [0, 0, 0, 0],
+            "inner nodata must be transparent"
+        );
 
         // 2. Reflectivity Bilinear
         let mut rgba_bilinear = Vec::new();
@@ -1810,8 +1871,16 @@ mod tests {
             .render_sweep(&frame, 0, &camera, &params_bilinear, &mut rgba_bilinear)
             .expect("render REF bilinear");
         let px_bi = sample_rgba(&rgba_bilinear, 45.0, 45.0);
-        assert_eq!(&px_bi[..3], &expected_ne[..3], "bilinear interior RGB mismatch");
-        assert!((px_bi[3] as i32 - 128).abs() <= 2, "opacity 0.5 alpha mismatch: got {}", px_bi[3]);
+        assert_eq!(
+            &px_bi[..3],
+            &expected_ne[..3],
+            "bilinear interior RGB mismatch"
+        );
+        assert!(
+            (px_bi[3] as i32 - 128).abs() <= 2,
+            "opacity 0.5 alpha mismatch: got {}",
+            px_bi[3]
+        );
 
         // 3. Base Velocity (+20 m/s everywhere)
         let vel_lut = lut_for_product(Product::Velocity, vel_sweep.scale, vel_sweep.offset);
@@ -1832,8 +1901,16 @@ mod tests {
             .render_sweep(&frame, 1, &camera, &params_vel, &mut rgba_vel)
             .expect("render VEL");
         let expected_vel_20 = vel_lut[vel_sweep.encode_value(20.0) as usize];
-        assert_eq!(sample_rgba(&rgba_vel, 90.0, 45.0), expected_vel_20, "VEL due east mismatch");
-        assert_eq!(sample_rgba(&rgba_vel, 270.0, 45.0), expected_vel_20, "VEL due west mismatch");
+        assert_eq!(
+            sample_rgba(&rgba_vel, 90.0, 45.0),
+            expected_vel_20,
+            "VEL due east mismatch"
+        );
+        assert_eq!(
+            sample_rgba(&rgba_vel, 270.0, 45.0),
+            expected_vel_20,
+            "VEL due west mismatch"
+        );
 
         // 4. Storm-Relative Velocity (storm moving 20 m/s due East -> radial = +20 E, -20 W)
         //    Due East:  SRV = 20 - (+20) = 0 m/s
@@ -1930,8 +2007,14 @@ mod tests {
             rs_core::GateSample::Value(v) => v,
             _ => panic!("expected valid gate"),
         };
-        assert!(before_out < 0.0, "outbound peak should be aliased negative before dealiasing: {before_out}");
-        assert!(before_in > 0.0, "inbound peak should be aliased positive before dealiasing: {before_in}");
+        assert!(
+            before_out < 0.0,
+            "outbound peak should be aliased negative before dealiasing: {before_out}"
+        );
+        assert!(
+            before_in > 0.0,
+            "inbound peak should be aliased positive before dealiasing: {before_in}"
+        );
 
         let t0 = Instant::now();
         let dealiased = engine.dealias_sweep(&aliased_sweep).expect("GPU dealias");
@@ -1989,12 +2072,15 @@ mod tests {
 
         let markers = cluster_candidates(&frame, &frame.sweeps[0], &raw);
         let scores: Vec<_> = markers.iter().map(|m| (m.kind, m.strength)).collect();
-        assert_eq!(scores, [
-            (DetectionKind::Tds, 30.0),
-            (DetectionKind::Mesocyclone, 55.0),
-            (DetectionKind::Mesocyclone, 45.0),
-            (DetectionKind::HailCore, 62.0),
-        ]);
+        assert_eq!(
+            scores,
+            [
+                (DetectionKind::Tds, 30.0),
+                (DetectionKind::Mesocyclone, 55.0),
+                (DetectionKind::Mesocyclone, 45.0),
+                (DetectionKind::HailCore, 62.0),
+            ]
+        );
     }
 
     #[test]
@@ -2008,21 +2094,25 @@ mod tests {
         //   1. TDS at az=45°, range=45 km (gate ~171): strong couplet (-30 to +30 m/s), REF=55 dBZ, CC=0.55
         //   2. Mesocyclone at az=160°, range=50 km (gate ~191): strong couplet (-24 to +24 m/s), REF=48 dBZ, CC=0.96
         //   3. Hail core at az=280°, range=40 km (gate ~151): calm velocity, REF=68 dBZ, CC=0.92
-        let vel_sweep = make_uniform_sweep(Product::Velocity, num_radials, num_gates, |az, range_m| {
-            let r_km = range_m * 0.001;
-            // TDS couplet centered at (45°, 45 km)
-            if (r_km - 45.0).abs() < 2.0 && (az - 45.0).abs() < 2.0 {
-                return if az >= 45.0 { 30.0 } else { -30.0 };
-            }
-            // Mesocyclone couplet centered at (160°, 50 km)
-            if (r_km - 50.0).abs() < 2.5 && (az - 160.0).abs() < 2.0 {
-                return if az >= 160.0 { 24.0 } else { -24.0 };
-            }
-            2.0
-        });
+        let vel_sweep =
+            make_uniform_sweep(Product::Velocity, num_radials, num_gates, |az, range_m| {
+                let r_km = range_m * 0.001;
+                // TDS couplet centered at (45°, 45 km)
+                if (r_km - 45.0).abs() < 2.0 && (az - 45.0).abs() < 2.0 {
+                    return if az >= 45.0 { 30.0 } else { -30.0 };
+                }
+                // Mesocyclone couplet centered at (160°, 50 km)
+                if (r_km - 50.0).abs() < 2.5 && (az - 160.0).abs() < 2.0 {
+                    return if az >= 160.0 { 24.0 } else { -24.0 };
+                }
+                2.0
+            });
 
-        let ref_sweep =
-            make_uniform_sweep(Product::Reflectivity, num_radials, num_gates, |az, range_m| {
+        let ref_sweep = make_uniform_sweep(
+            Product::Reflectivity,
+            num_radials,
+            num_gates,
+            |az, range_m| {
                 let r_km = range_m * 0.001;
                 if (r_km - 45.0).abs() < 3.0 && (az - 45.0).abs() < 3.0 {
                     return 55.0;
@@ -2034,7 +2124,8 @@ mod tests {
                     return 68.0;
                 }
                 10.0
-            });
+            },
+        );
 
         let cc_sweep = make_uniform_sweep(
             Product::CorrelationCoefficient,
@@ -2090,9 +2181,18 @@ mod tests {
             tds.cc, tds.shear_1e3, meso.shear_1e3, hail.ref_dbz
         );
 
-        assert!(tds_err_km < 3.0, "TDS position error too large: {tds_err_km} km");
-        assert!(meso_err_km < 3.5, "Mesocyclone position error too large: {meso_err_km} km");
-        assert!(hail_err_km < 4.5, "HailCore position error too large: {hail_err_km} km");
+        assert!(
+            tds_err_km < 3.0,
+            "TDS position error too large: {tds_err_km} km"
+        );
+        assert!(
+            meso_err_km < 3.5,
+            "Mesocyclone position error too large: {meso_err_km} km"
+        );
+        assert!(
+            hail_err_km < 4.5,
+            "HailCore position error too large: {hail_err_km} km"
+        );
     }
 
     #[test]
@@ -2106,7 +2206,9 @@ mod tests {
             if !(5.0..=280.0).contains(&r_km) {
                 f32::NAN
             } else {
-                20.0 + 35.0 * (az.to_radians() * 3.0).sin().abs() * (-(r_km - 100.0).powi(2) / 5000.0).exp()
+                20.0 + 35.0
+                    * (az.to_radians() * 3.0).sin().abs()
+                    * (-(r_km - 100.0).powi(2) / 5000.0).exp()
             }
         });
 
@@ -2179,7 +2281,10 @@ mod tests {
         let fps = 1_000_000.0 / median_us;
 
         let non_zero_px = out_rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
-        assert!(non_zero_px > 100_000, "1280x720 frame should contain radar data");
+        assert!(
+            non_zero_px > 100_000,
+            "1280x720 frame should contain radar data"
+        );
 
         println!(
             "[1280x720 SCRUB BENCH] 100 consecutive frames from 2,000-sweep VRAM ring: median={:.1} µs ({:.3} ms, {:.0} FPS) | min={:.1} µs | p95={:.1} µs | max={:.1} µs",
@@ -2239,7 +2344,10 @@ mod tests {
                 .expect("cross-thread AZS + dealias render");
             assert_eq!(rgba.len(), 320 * 240 * 4);
             let lit = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
-            assert!(lit > 10, "expected visible AzimuthalShear couplet across 0/360 seam, got {lit} pixels");
+            assert!(
+                lit > 10,
+                "expected visible AzimuthalShear couplet across 0/360 seam, got {lit} pixels"
+            );
 
             // Edge cases: zero viewport & out-of-range sweep index must never panic
             let params_zero = RenderParams {
@@ -2247,9 +2355,17 @@ mod tests {
                 height: 0,
                 ..params_azs
             };
-            assert!(eng_worker.render_sweep(&frame_worker, 0, &camera, &params_zero, &mut rgba).is_ok());
+            assert!(
+                eng_worker
+                    .render_sweep(&frame_worker, 0, &camera, &params_zero, &mut rgba)
+                    .is_ok()
+            );
             assert!(rgba.is_empty());
-            assert!(eng_worker.render_sweep(&frame_worker, 99, &camera, &params_azs, &mut rgba).is_err());
+            assert!(
+                eng_worker
+                    .render_sweep(&frame_worker, 99, &camera, &params_azs, &mut rgba)
+                    .is_err()
+            );
 
             us
         });

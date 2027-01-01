@@ -54,6 +54,11 @@ impl Cell {
                 let dv = c - a + cross * u;
                 (a + du * u + (c - a) * v, du, dv)
             };
+            if indices.iter().any(|&p| {
+                !(-90.0..=90.0).contains(&g.lats[p]) || !(-180.0..=360.0).contains(&g.lons[p])
+            }) {
+                return None;
+            }
             let deltas = indices.map(|p| {
                 let delta = f64::from(g.lons[p]) - lon;
                 delta - 360.0 * (delta / 360.0).round()
@@ -180,10 +185,12 @@ impl Scale {
                 high: min_span,
             };
         }
-        let pad = ((min_span - (hi - lo)) * 0.5).max(0.0);
+        // Opposite finite f32 extremes can overflow when subtracted.
+        let (lo, hi, quantum) = (f64::from(lo), f64::from(hi), f64::from(quantum));
+        let pad = ((f64::from(min_span) - (hi - lo)) * 0.5).max(0.0);
         Self {
-            low: ((lo - pad) / quantum).floor() * quantum,
-            high: ((hi + pad) / quantum).ceil() * quantum,
+            low: (((lo - pad) / quantum).floor() * quantum) as f32,
+            high: (((hi + pad) / quantum).ceil() * quantum) as f32,
         }
     }
 
@@ -191,7 +198,11 @@ impl Scale {
         if !value.is_finite() {
             return f32::NAN;
         }
-        let f = ((value - self.low) / (self.high - self.low)).clamp(0.0, 1.0);
+        if self.high == self.low {
+            return rect.center().y;
+        }
+        let low = f64::from(self.low);
+        let f = ((f64::from(value) - low) / (f64::from(self.high) - low)).clamp(0.0, 1.0) as f32;
         rect.bottom() - rect.height() * f
     }
 }
@@ -217,46 +228,55 @@ impl Timeline {
 
 // Limit the Hermite tangents at extrema to avoid creating spurious peaks.
 // Keep the same subdivisions in both curves so the fill follows them exactly.
-fn curve(axis: &Timeline, values: &[f32]) -> Vec<egui::Pos2> {
+fn curve(axis: &Timeline, values: impl ExactSizeIterator<Item = f32>) -> Vec<Pos2> {
+    let mut values = values.peekable();
+    let Some(mut a) = values.next() else {
+        return Vec::new();
+    };
     let steps = ((axis.width() / 3.0).ceil() as usize).clamp(2, 24);
-    let mut path = Vec::with_capacity((values.len() - 1) * steps + 1);
-    let tangent = |i: usize| {
-        if i == 0 || i + 1 == values.len() {
-            return 0.0;
-        }
-        let a = values[i] - values[i - 1];
-        let b = values[i + 1] - values[i];
+    let mut path = Vec::with_capacity(values.len() * steps + 1);
+    let tangent = |a: f32, b: f32| {
         if a * b > 0.0 {
             2.0 * a * b / (a + b)
         } else {
             0.0
         }
     };
-    for (i, &a) in values.iter().enumerate() {
-        path.push(pos2(axis.x(i), a));
-        let Some(&b) = values.get(i + 1) else { break };
-        let (m, n) = (tangent(i), tangent(i + 1));
+    let mut m = 0.0;
+    path.push(pos2(axis.x(0), a));
+    let mut i = 0;
+    while let Some(b) = values.next() {
+        let n = values.peek().map_or(0.0, |&c| tangent(b - a, c - b));
         for j in 1..steps {
             let t = j as f32 / steps as f32;
             let y = a + (b - a) * t * t * (3.0 - 2.0 * t) + t * (1.0 - t) * ((1.0 - t) * m - t * n);
             path.push(pos2(axis.x(i) + t * axis.width(), y));
         }
+        i += 1;
+        path.push(pos2(axis.x(i), b));
+        (a, m) = (b, n);
     }
     path
 }
 
 fn fill_band(p: &Painter, top: &[egui::Pos2], bottom: impl Fn(usize) -> f32, color: Color32) {
     let mut mesh = egui::Mesh::default();
+    let upper = color.gamma_multiply(0.27);
+    let lower = color.gamma_multiply(0.04);
     let mut connected = false;
     for (i, &pos) in top.iter().enumerate() {
         let y = bottom(i);
-        if !pos.y.is_finite() || !y.is_finite() {
+        if !pos.is_finite() || !y.is_finite() {
             connected = false;
             continue;
         }
         let k = mesh.vertices.len() as u32;
-        mesh.colored_vertex(pos, color.gamma_multiply(0.27));
-        mesh.colored_vertex(pos2(pos.x, y), color.gamma_multiply(0.04));
+        if k == 0 {
+            mesh.vertices.reserve(2 * (top.len() - i));
+            mesh.indices.reserve(6 * (top.len() - i - 1));
+        }
+        mesh.colored_vertex(pos, upper);
+        mesh.colored_vertex(pos2(pos.x, y), lower);
         if connected {
             mesh.add_triangle(k - 2, k - 1, k);
             mesh.add_triangle(k - 1, k, k + 1);
@@ -279,23 +299,33 @@ fn marker(p: &Painter, pt: Pos2, color: Color32, focused: bool) {
     p.circle_filled(pt, r * 0.46, Color32::WHITE);
 }
 
-fn trace(p: &Painter, path: &[egui::Pos2], color: Color32, focus: Option<usize>) {
+fn trace(p: &Painter, path: Vec<Pos2>, color: Color32, focus: Option<usize>) {
     let focused = focus.and_then(|i| path.get(i)).copied();
-    for run in path.split(|v| !v.y.is_finite()) {
+    let paint = |run: Vec<Pos2>| {
         let Some((&first, tail)) = run.split_first() else {
-            continue;
+            return;
         };
         if let Some(&last) = tail.last() {
             if color == CRIMSON {
-                p.line(run.to_vec(), (5.5, color.gamma_multiply(0.19)));
+                p.line(run.clone(), (5.5, color.gamma_multiply(0.19)));
             }
-            p.line(run.to_vec(), (1.8, color));
+            p.line(run, (1.8, color));
             if Some(last) != focused {
                 marker(p, last, color, false);
             }
         }
         if Some(first) != focused {
             marker(p, first, color, false);
+        }
+    };
+    if path.iter().all(|pt| pt.is_finite()) {
+        paint(path);
+    } else {
+        for run in path
+            .split(|pt| !pt.is_finite())
+            .filter(|run| !run.is_empty())
+        {
+            paint(run.to_vec());
         }
     }
     if let Some(pt) = focused {
@@ -323,12 +353,16 @@ fn time_label(point: &MeteogramPoint) -> String {
     }
 }
 
-fn number(value: f32, precision: usize) -> String {
-    if value.is_finite() {
-        format!("{value:.precision$}")
-    } else {
-        "—".into()
-    }
+fn number(value: f32, precision: usize, unit: &str) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if !value.is_finite() {
+            f.write_str("—")
+        } else if value.abs() >= 1e6 {
+            write!(f, "{value:.1e}{unit}")
+        } else {
+            write!(f, "{value:.precision$}{unit}")
+        }
+    })
 }
 
 fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
@@ -433,11 +467,7 @@ fn readout(p: &Painter, rect: Rect, point: &MeteogramPoint, preview: bool) {
             FontId::proportional(10.5),
             color,
         );
-        let text = if value.is_finite() {
-            format!("{value:.digits$}{unit}")
-        } else {
-            "—".into()
-        };
+        let text = number(value, digits, unit);
         cell.with_clip_rect(cell.clip_rect().with_min_x(name.right() + 3.0))
             .text(
                 pos2(x + width - 6.0, y),
@@ -495,7 +525,7 @@ fn track(
             p.text(
                 pos2(rect.left() - 6.0, y),
                 Align2::RIGHT_CENTER,
-                number(v, 0),
+                number(v, 0, ""),
                 FontId::monospace(10.0),
                 MUTED,
             );
@@ -598,7 +628,10 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         &[
             ("T2", CORAL),
             ("Td2", MINT),
-            (&format!("10 m wind  0–{:.0} kt", wind.high), CYAN),
+            (
+                &format!("10 m wind  0–{}", number(wind.high, 0, " kt")),
+                CYAN,
+            ),
         ],
         thermal,
     );
@@ -609,9 +642,13 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         "J/kg",
         &[
             ("ECAPE", AMBER),
-            (&format!("STP-Eff  0–{:.0}", stp.high), CRIMSON),
+            (&format!("STP-Eff  0–{}", number(stp.high, 0, "")), CRIMSON),
             (
-                &format!("VPPGF  {:.0}–{:.0} cm/s²", pressure.low, pressure.high),
+                &format!(
+                    "VPPGF  {}–{}",
+                    number(pressure.low, 0, ""),
+                    number(pressure.high, 0, " cm/s²")
+                ),
                 VIOLET,
             ),
         ],
@@ -683,14 +720,11 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
     }
 
     let series = |rect, scale: Scale, field: fn(&MeteogramPoint) -> f32| {
-        points
-            .iter()
-            .map(|pt| scale.y(rect, field(pt)))
-            .collect::<Vec<_>>()
+        points.iter().map(move |pt| scale.y(rect, field(pt)))
     };
-    let temp = curve(&axis, &series(air, thermal, |pt| pt.t2_f));
-    let dew = curve(&axis, &series(air, thermal, |pt| pt.td2_f));
-    let cape = curve(&axis, &series(severe, energy, |pt| pt.ecape));
+    let temp = curve(&axis, series(air, thermal, |pt| pt.t2_f));
+    let dew = curve(&axis, series(air, thermal, |pt| pt.td2_f));
+    let cape = curve(&axis, series(severe, energy, |pt| pt.ecape));
     fill_band(&p, &temp, |i| dew[i].y, CORAL);
     fill_band(&p, &cape, |_| severe.bottom(), AMBER);
 
@@ -702,19 +736,18 @@ fn chart(ui: &mut egui::Ui, points: &[MeteogramPoint], active: Option<usize>) ->
         }
     }
     let focus = hover.map(|i| i * ((temp.len() - 1) / last.max(1)));
-    trace(&p, &temp, CORAL, focus);
-    trace(&p, &dew, MINT, focus);
-    trace(&p, &cape, AMBER, focus);
+    trace(&p, temp, CORAL, focus);
+    trace(&p, dew, MINT, focus);
+    trace(&p, cape, AMBER, focus);
     for (ys, color) in [
         (series(severe, pressure, |pt| pt.vppgf), VIOLET),
         (series(severe, stp, |pt| pt.stp_eff), CRIMSON),
     ] {
         let path = ys
-            .iter()
             .enumerate()
-            .map(|(i, &y)| pos2(axis.x(i), y))
+            .map(|(i, y)| pos2(axis.x(i), y))
             .collect::<Vec<_>>();
-        trace(&p, &path, color, hover);
+        trace(&p, path, color, hover);
     }
 
     for i in (0..=last).step_by(last.max(1)) {
@@ -809,11 +842,7 @@ fn peak_badges(p: &Painter, strip: Rect, points: &[MeteogramPoint]) {
             FontId::proportional(11.5),
             INK,
         );
-        let reading = if value.is_finite() {
-            format!("{value:.digits$}{unit}")
-        } else {
-            "—".into()
-        };
+        let reading = number(value, digits, unit);
         p.with_clip_rect(badge.with_min_x(name.right() + 4.)).text(
             inner.right_center(),
             Align2::RIGHT_CENTER,
@@ -1276,6 +1305,40 @@ mod tests {
                 assert_eq!(frame(&ctx, &m, vec![]).1, None);
             }
         }
+    }
+
+    #[test]
+    fn extreme_scales_and_empty_curves_stay_bounded() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(420., 100.));
+        let axis = Timeline { rect, count: 0 };
+        assert!(curve(&axis, std::iter::empty()).is_empty());
+        let extremes = [f32::MIN, f32::MAX];
+        let scale = Scale::fit(extremes.into_iter(), 500., 10.);
+        assert_eq!(scale.y(rect, f32::MIN), rect.bottom());
+        assert_eq!(scale.y(rect, 0.), rect.center().y);
+        assert_eq!(scale.y(rect, f32::MAX), rect.top());
+        let constant = Scale::fit([f32::MAX].into_iter(), 2., 10.);
+        assert_eq!(constant.y(rect, f32::MAX), rect.center().y);
+        assert!(constant.y(rect, f32::NAN).is_nan());
+        let mut m = forecast(2);
+        for (pt, extreme) in m.points.iter_mut().zip(extremes) {
+            pt.t2_f = extreme;
+            pt.td2_f = extreme;
+            pt.ecape = extreme;
+            pt.vppgf = extreme;
+            pt.wind10_kt = extreme;
+        }
+        render(&Context::default(), &m);
+    }
+
+    #[test]
+    fn malformed_cell_coordinates_cannot_alias_a_real_site() {
+        let mut g = grid();
+        g.lons[0] = f32::MAX;
+        assert!(Cell::locate(&g, 35., 0.).is_none());
+        g.lons[0] = -98.;
+        g.lats[1] = f32::INFINITY;
+        assert!(Cell::locate(&g, 35., -98.).is_none());
     }
 
     #[test]

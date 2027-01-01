@@ -525,6 +525,39 @@ mod tests {
     }
 
     #[test]
+    fn minimized_hud_keeps_geometry_finite_and_preserves_palette_input() {
+        use crate::command_palette::{CommandPaletteState, draw_command_palette};
+        use crate::onboarding::{OnboardingState, draw_hint_ribbon};
+
+        let ctx = Context::default();
+        theme::apply_radarscope_theme(&ctx);
+        let mut hints = OnboardingState::default();
+        for query in [String::new(), "İ".repeat(4096)] {
+            let mut palette = CommandPaletteState {
+                open: true,
+                query: query.clone(),
+                selected_idx: usize::MAX,
+                ..Default::default()
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::ZERO),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                theme::draw_bevel_rect(ui.painter(), Rect::ZERO, BG_CANVAS, false);
+                ui_kit::paint_glass_panel(ui.painter(), Rect::ZERO, theme::RADIUS_CARD, true);
+                assert_eq!(draw_hint_ribbon(ui.ctx(), &mut hints), None);
+                assert_eq!(draw_command_palette(ui.ctx(), &mut palette), None);
+            });
+            let report = audit_egui_output(&output, Rect::ZERO);
+            assert_eq!(report.non_finite_geometry_count, 0, "{report:?}");
+            assert_eq!(palette.selected_idx, 0);
+            assert_eq!(palette.query, query);
+            assert!(palette.open);
+        }
+    }
+
+    #[test]
     fn obsidian_glass_hud_passes_the_audit() {
         let output = frame(|ui| {
             ui.painter().rect_filled(SCREEN, 0, BG_CANVAS);

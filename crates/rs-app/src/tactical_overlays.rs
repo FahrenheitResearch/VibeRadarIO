@@ -5,9 +5,10 @@ use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, RectShape};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
+use rs_arwen::ForecastConeRing;
 use rs_core::{MercatorCamera, destination_lat_lon};
 
-// Workstation colors from theme.rs, kept local so this file also builds by itself.
+// Workstation colors matching theme.rs.
 const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const SKY: Color32 = Color32::from_rgb(56, 189, 248);
 const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
@@ -44,14 +45,6 @@ pub enum StormTrendArrow {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct StormConeRing {
-    pub lead_minutes: u32,
-    pub lat: f64,
-    pub lon: f64,
-    pub radius_km: f32,
-}
-
-#[derive(Clone, Debug)]
 pub struct StormConeOverlayItem<'a> {
     pub id: &'a str,
     pub lat: f64,
@@ -66,7 +59,7 @@ pub struct StormConeOverlayItem<'a> {
     /// Convex cone envelope, with or without a repeated closing vertex.
     pub cone_polygon_lat_lon: &'a [(f64, f64)],
     /// Increasing lead time, normally 15, 30, 45 and 60 minutes.
-    pub forecast_rings: Vec<StormConeRing>,
+    pub forecast_rings: &'a [ForecastConeRing],
 }
 
 impl StormConeOverlayItem<'_> {
@@ -88,6 +81,9 @@ fn project(rect: Rect, camera: &MercatorCamera, (lat, lon): (f64, f64)) -> Optio
 // millions of points long even though neither endpoint is visible.
 fn clip_segment(clip: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
     let d = b - a;
+    if !d.is_finite() {
+        return None;
+    }
     let (mut first, mut last) = (0.0_f32, 1.0_f32);
     for axis in 0..2 {
         if d[axis] == 0.0 {
@@ -101,7 +97,7 @@ fn clip_segment(clip: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
             last = last.min(lo.max(hi));
         }
     }
-    if first >= last || !d.is_finite() {
+    if first >= last {
         return None;
     }
     let start = if first == 0.0 {
@@ -114,32 +110,37 @@ fn clip_segment(clip: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
     } else {
         clip.clamp(a + d * last)
     };
-    (start != end).then_some((start, end))
+    let length_sq = start.distance_sq(end);
+    (length_sq > 0.0 && length_sq.is_finite()).then_some((start, end))
 }
 
 /// Preserve dash and symbol spacing across samples, breaking at gaps and re-entry.
-fn visible_runs(clip: Rect, points: impl IntoIterator<Item = Option<Pos2>>) -> Vec<Vec<Pos2>> {
-    let mut runs = Vec::new();
-    let mut path = Vec::new();
+fn visible_runs(
+    clip: Rect,
+    points: impl IntoIterator<Item = Option<Pos2>>,
+) -> impl Iterator<Item = Vec<Pos2>> {
+    // The trailing gap flushes the last run without buffering all paths.
+    let mut points = points.into_iter().chain([None]);
     let mut prev = None;
-    for p in points {
-        if let (Some(a), Some(b)) = (prev, p)
-            && let Some((from, to)) = clip_segment(clip, a, b)
-        {
-            if path.is_empty() {
-                path.push(from);
+    std::iter::from_fn(move || {
+        let mut path = Vec::new();
+        for p in points.by_ref() {
+            let start = prev;
+            prev = p;
+            if let (Some(a), Some(b)) = (start, p)
+                && let Some((from, to)) = clip_segment(clip, a, b)
+            {
+                if path.is_empty() {
+                    path.push(from);
+                }
+                path.push(to);
             }
-            path.push(to);
+            if !path.is_empty() && !p.is_some_and(|p| clip.contains(p)) {
+                return Some(path);
+            }
         }
-        if !path.is_empty() && !p.is_some_and(|p| clip.contains(p)) {
-            runs.push(std::mem::take(&mut path));
-        }
-        prev = p;
-    }
-    if !path.is_empty() {
-        runs.push(path);
-    }
-    runs
+        None
+    })
 }
 
 fn decorate_front(path: &[Pos2], style: BoundaryStyle, stroke: Stroke, shapes: &mut Vec<Shape>) {
@@ -160,10 +161,16 @@ fn decorate_front(path: &[Pos2], style: BoundaryStyle, stroke: Stroke, shapes: &
             let p = pair[0] + along * next;
             shapes.push(match style {
                 BoundaryStyle::Dryline => {
-                    let arc = (0..=12).map(|i| {
-                        let (sin, cos) = (i as f32 * std::f32::consts::PI / 12.0).sin_cos();
-                        p + (right * sin - along * cos) * 6.0
-                    });
+                    // All three strokes use the same semicircle in the front's local axes.
+                    static ARC: std::sync::LazyLock<[(f32, f32); 13]> =
+                        std::sync::LazyLock::new(|| {
+                            std::array::from_fn(|i| {
+                                (i as f32 * std::f32::consts::PI / 12.0).sin_cos()
+                            })
+                        });
+                    let arc = ARC
+                        .iter()
+                        .map(|&(sin, cos)| p + (right * sin - along * cos) * 6.0);
                     Shape::line(arc.collect(), stroke)
                 }
                 BoundaryStyle::ColdFront => Shape::convex_polygon(
@@ -213,6 +220,9 @@ pub fn draw_mesoscale_boundaries(
     camera: &MercatorCamera,
     boundaries: &[BoundaryOverlayItem<'_>],
 ) {
+    if !crate::viewport::valid_pane(rect) {
+        return;
+    }
     let painter = painter.with_clip_rect(rect);
     let clip = painter.clip_rect();
     if !clip.is_positive() || !clip.is_finite() {
@@ -221,6 +231,7 @@ pub fn draw_mesoscale_boundaries(
     let scale = painter.pixels_per_point();
     let px = scale.recip();
     let mut badges = Vec::new();
+    let mut shapes = Vec::new();
     for boundary in boundaries {
         let (label, color, width, dashed) = match boundary.style {
             BoundaryStyle::Dryline => ("DL", AMBER, 2.0, false),
@@ -232,32 +243,42 @@ pub fn draw_mesoscale_boundaries(
             .points_lat_lon
             .iter()
             .map(|&ll| project(rect, camera, ll));
-        let paths = visible_runs(clip, points);
         let mut longest = 0.0;
-        let mut label_path = None;
-        for path in &paths {
+        let mut candidates = [None; 5];
+        for mut path in visible_runs(clip, points) {
             let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
             if length > longest {
                 longest = length;
-                label_path = Some(path);
+                candidates = [0.5, 0.3, 0.7, 0.15, 0.85].map(|f| point_on_path(&path, length * f));
             }
             // Match the glow, dark keyline and ink at joins and along each symbol.
-            let mut shapes = Vec::new();
-            for stroke in [
+            let strokes = [
                 Stroke::new(width + 6.0, color.gamma_multiply_u8(48)),
                 Stroke::new(width + 2.0 * px, HALO),
                 Stroke::new(width, color),
-            ] {
+            ];
+            for (i, stroke) in strokes.into_iter().enumerate() {
+                let index = shapes.len();
                 if dashed {
-                    Shape::dashed_line_many(path, stroke, 10.0, 6.0, &mut shapes);
+                    Shape::dashed_line_many(&path, stroke, 10.0, 6.0, &mut shapes);
                 } else {
-                    shapes.push(Shape::line(path.clone(), stroke));
+                    // Reserve the stroke below its symbols so the last layer
+                    // can take ownership of the path after decoration.
+                    shapes.push(Shape::Noop);
                 }
-                decorate_front(path, boundary.style, stroke, &mut shapes);
+                decorate_front(&path, boundary.style, stroke, &mut shapes);
+                if !dashed {
+                    let line = if i == strokes.len() - 1 {
+                        std::mem::take(&mut path)
+                    } else {
+                        path.clone()
+                    };
+                    shapes[index] = Shape::line(line, stroke);
+                }
             }
-            painter.extend(shapes);
+            painter.extend(shapes.drain(..));
         }
-        if let Some(path) = label_path {
+        if longest > 0.0 {
             let text = painter.layout_no_wrap(
                 label.into(),
                 FontId::monospace(11.0),
@@ -270,10 +291,7 @@ pub fn draw_mesoscale_boundaries(
             }
             // Crossing boundaries often share a midpoint. Move along the
             // front before dropping a badge, keeping its association clear.
-            for fraction in [0.5, 0.3, 0.7, 0.15, 0.85] {
-                let Some(p) = point_on_path(path, longest * fraction) else {
-                    continue;
-                };
+            for p in candidates.into_iter().flatten() {
                 let badge = Rect::from_center_size(safe.clamp(p), size).round_to_pixels(scale);
                 if !badges
                     .iter()
@@ -316,13 +334,13 @@ fn draw_cone(
         return;
     }
     let px = painter.pixels_per_point().recip();
-    let perimeter = polygon.iter().chain(polygon.first()).copied().map(Some);
-    let edges = visible_runs(clip, perimeter);
     // A single triangle fan interpolates opacity down the convex envelope
     // without stacking translucent seams between forecast intervals.
     let mut fill = Mesh::default();
+    fill.reserve_vertices(polygon.len());
+    fill.reserve_triangles(polygon.len() - 2);
     let length_sq = motion.length_sq();
-    for (i, p) in polygon.into_iter().enumerate() {
+    for (i, &p) in polygon.iter().enumerate() {
         let progress = if length_sq > 1.0 {
             ((p - center).dot(motion) / length_sq).clamp(0.0, 1.0)
         } else {
@@ -336,15 +354,16 @@ fn draw_cone(
         }
     }
     painter.add(Shape::mesh(fill));
-    for edge in edges {
-        let mut dashes = Vec::new();
+    let perimeter = polygon.iter().chain(polygon.first()).copied().map(Some);
+    let mut dashes = Vec::new();
+    for edge in visible_runs(clip, perimeter) {
         for stroke in [
             Stroke::new(4.0 * px, color.gamma_multiply_u8(58)),
             Stroke::new(px, color),
         ] {
             Shape::dashed_line_many(&edge, stroke, 6.0, 4.0, &mut dashes);
         }
-        painter.extend(dashes);
+        painter.extend(dashes.drain(..));
     }
 }
 
@@ -355,9 +374,8 @@ struct LeadBadge {
     color: Color32,
 }
 
-fn motion_chevron(painter: &Painter, path: &[Pos2], color: Color32) -> Option<Rect> {
-    let start = *path.first()?;
-    let delta = point_on_path(path, 28.0).unwrap_or(*path.last()?) - start;
+fn motion_chevron(painter: &Painter, start: Pos2, end: Pos2, color: Color32) -> Option<Rect> {
+    let delta = end - start;
     if delta == Vec2::ZERO {
         return None;
     }
@@ -390,29 +408,47 @@ fn draw_track(
     let px = painter.pixels_per_point().recip();
     let color = intensity(cell.max_dbz);
     let tail = if cell.max_dbz >= 50.0 { AMBER } else { EMERALD };
+    let fix_clip = clip.expand(3.0);
     let fixes = cell
         .history_lat_lon
         .iter()
-        .map(|&ll| project(rect, camera, ll));
-    for fix in fixes.clone().flatten() {
-        if clip.expand(3.0).contains(fix) && fix.distance(center) > 3.0 {
-            painter.circle(fix, 2.25, tail, Stroke::new(px, HALO));
-        }
-    }
+        .map(|&ll| project(rect, camera, ll))
+        .inspect(|point| {
+            if let Some(fix) = *point
+                && fix_clip.contains(fix)
+                && fix.distance_sq(center) > 9.0
+            {
+                painter.circle(fix, 2.25, tail, Stroke::new(px, HALO));
+            }
+        });
     for path in visible_runs(clip, fixes.chain([Some(center)])) {
         painter.extend(Shape::dotted_line(&path, tail, 5.0, 1.0));
     }
 
+    // Keep the usual 15/30/45/60 minute fixes inline, retaining longer forecasts.
+    let mut inline = [None; 4];
+    let mut extra;
+    let n = cell.forecast_rings.len();
+    let forecast = if n <= inline.len() {
+        &mut inline[..n]
+    } else {
+        extra = vec![None; n];
+        extra.as_mut_slice()
+    };
+    for (point, ring) in forecast.iter_mut().zip(cell.forecast_rings) {
+        *point = project(rect, camera, (ring.lat, ring.lon));
+    }
     // Stroke each continuous run as a unit so adjacent segments share a join
     // without stacking alpha at the forecast fixes.
-    let forecast: Vec<_> = cell
-        .forecast_rings
-        .iter()
-        .map(|ring| project(rect, camera, (ring.lat, ring.lon)))
-        .collect();
     let spine = std::iter::once(Some(center)).chain(forecast.iter().copied());
-    let paths = visible_runs(clip, spine);
-    for path in &paths {
+    let mut chevron = None;
+    for (i, path) in visible_runs(clip, spine).enumerate() {
+        if i == 0
+            && cell.is_severe()
+            && let (Some(&start), Some(&end)) = (path.first(), path.last())
+        {
+            chevron = Some((start, point_on_path(&path, 28.0).unwrap_or(end)));
+        }
         painter.add(Shape::line(
             path.clone(),
             Stroke::new(8.0, color.gamma_multiply_u8(32)),
@@ -422,11 +458,11 @@ fn draw_track(
             Stroke::new(4.0, color.gamma_multiply_u8(76)),
         ));
         painter.add(Shape::line(
-            path.clone(),
+            path,
             Stroke::new(1.5, color.lerp_to_gamma(TEXT, 0.35)),
         ));
     }
-    for (ring, point) in cell.forecast_rings.iter().zip(forecast) {
+    for (ring, &point) in cell.forecast_rings.iter().zip(forecast.iter()) {
         let Some(p) = point else { continue };
         if !ring.radius_km.is_finite() || ring.radius_km < 0.0 {
             continue;
@@ -476,9 +512,8 @@ fn draw_track(
             }
         }
     }
-    if cell.is_severe()
-        && let Some(path) = paths.first()
-        && let Some(bounds) = motion_chevron(painter, path, color)
+    if let Some((start, end)) = chevron
+        && let Some(bounds) = motion_chevron(painter, start, end, color)
     {
         occupied.push(bounds);
     }
@@ -602,6 +637,9 @@ pub fn draw_storm_forecast_cones(
     camera: &MercatorCamera,
     cells: &[StormConeOverlayItem<'_>],
 ) {
+    if !crate::viewport::valid_pane(rect) {
+        return;
+    }
     let painter = painter.with_clip_rect(rect);
     let clip = painter.clip_rect();
     if !clip.is_positive() || !clip.is_finite() {
@@ -609,7 +647,7 @@ pub fn draw_storm_forecast_cones(
     }
     let scale = painter.pixels_per_point();
     let px = scale.recip();
-    let mut tracks = Vec::new();
+    let mut tracks = Vec::with_capacity(cells.len());
     for cell in cells {
         let Some(center) = project(rect, camera, (cell.lat, cell.lon)) else {
             continue;
@@ -654,7 +692,7 @@ pub fn draw_storm_forecast_cones(
     // every tag, then give the remaining space to secondary time annotations.
     tracks.retain(|&(_, center)| clip.contains(center));
     tracks.sort_by(|a, b| b.0.max_dbz.total_cmp(&a.0.max_dbz).then(a.0.id.cmp(b.0.id)));
-    let mut tags = Vec::new();
+    let mut tags = Vec::with_capacity(tracks.len());
     for &(cell, center) in &tracks {
         let text = painter.layout_job(storm_tag(cell));
         // Leave 13 points before the readout for the severity bar and 7 after.
@@ -758,6 +796,20 @@ mod tests {
     }
 
     fn cell(id: &str) -> StormConeOverlayItem<'_> {
+        static RINGS: std::sync::LazyLock<[ForecastConeRing; 4]> = std::sync::LazyLock::new(|| {
+            [15, 30, 45, 60].map(|lead_minutes| {
+                let (lat, lon) = ll(
+                    400.0 + 4.0 * lead_minutes as f64,
+                    250.0 - 3.0 * lead_minutes as f64,
+                );
+                ForecastConeRing {
+                    lead_minutes,
+                    lat,
+                    lon,
+                    radius_km: lead_minutes as f32 * 0.5,
+                }
+            })
+        });
         let (lat, lon) = ll(400.0, 250.0);
         StormConeOverlayItem {
             id,
@@ -769,20 +821,7 @@ mod tests {
             trend: StormTrendArrow::Intensifying,
             history_lat_lon: &[],
             cone_polygon_lat_lon: &[],
-            forecast_rings: [15, 30, 45, 60]
-                .map(|lead_minutes| {
-                    let (lat, lon) = ll(
-                        400.0 + 4.0 * lead_minutes as f64,
-                        250.0 - 3.0 * lead_minutes as f64,
-                    );
-                    StormConeRing {
-                        lead_minutes,
-                        lat,
-                        lon,
-                        radius_km: lead_minutes as f32 * 0.5,
-                    }
-                })
-                .into(),
+            forecast_rings: RINGS.as_slice(),
         }
     }
 
@@ -961,6 +1000,45 @@ mod tests {
     }
 
     #[test]
+    fn visible_runs_split_at_gaps_and_flush_the_last_segment() {
+        let clip = Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0));
+        let a = Pos2::new(1.0, 2.0);
+        let b = Pos2::new(4.0, 2.0);
+        let outside = Pos2::new(12.0, 2.0);
+        let edge = Pos2::new(10.0, 2.0);
+        let mut runs = visible_runs(
+            clip,
+            [Some(a), Some(b), None, Some(a), Some(outside), Some(b)],
+        );
+        assert_eq!(runs.next().unwrap(), [a, b]);
+        assert_eq!(runs.next().unwrap(), [a, edge]);
+        assert_eq!(runs.next().unwrap(), [edge, b]);
+        assert!(runs.next().is_none());
+    }
+
+    #[test]
+    fn invalid_panes_are_rejected_before_clip_intersection() {
+        let cam = MercatorCamera::default();
+        let shapes = render(pane(), 1.0, |p| {
+            for view in [
+                Rect::NAN,
+                Rect::EVERYTHING,
+                Rect::NOTHING,
+                Rect::from_min_max(pos2(-f32::MAX, 0.0), pos2(f32::MAX, 600.0)),
+                Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(800.0, 600.0)),
+            ] {
+                let front = BoundaryOverlayItem {
+                    style: BoundaryStyle::ColdFront,
+                    points_lat_lon: &[ll(20.0, 30.0), ll(600.0, 250.0)],
+                };
+                draw_mesoscale_boundaries(p, view, &cam, &[front]);
+                draw_storm_forecast_cones(p, view, &cam, &[cell("A1")]);
+            }
+        });
+        assert!(shapes.is_empty());
+    }
+
+    #[test]
     fn clipping_limits_work_but_keeps_crossings_with_both_endpoints_outside() {
         let cam = MercatorCamera {
             zoom: MercatorCamera::MAX_ZOOM,
@@ -974,7 +1052,7 @@ mod tests {
         };
         let mut storm = cell("B2");
         storm.lon = east.1;
-        storm.forecast_rings.clear();
+        storm.forecast_rings = &[];
         let polygon = [west, (cam.center_lat + 0.01, east.1), east, west];
         storm.history_lat_lon = front.points_lat_lon;
         storm.cone_polygon_lat_lon = &polygon;
@@ -1055,7 +1133,7 @@ mod tests {
             assert!(spine.windows(2).all(|pair| pair[0].points == pair[1].points
                 && pair[0].stroke.width > pair[1].stroke.width));
             assert_eq!(spine[0].points[0], pane().center());
-            for (p, ring) in spine[0].points[1..].iter().zip(&storm.forecast_rings) {
+            for (p, ring) in spine[0].points[1..].iter().zip(storm.forecast_rings) {
                 assert_eq!(Some(*p), project(pane(), &cam, (ring.lat, ring.lon)));
             }
             assert!(shapes.iter().filter(|s| matches!(s, Shape::LineSegment { points, stroke }
@@ -1162,12 +1240,14 @@ mod tests {
         let clip = pane().shrink(17.25);
         for (x, y) in [(18., 18.), (782., 18.), (18., 482.), (782., 482.)] {
             let mut cells = [cell("A1"), cell("B2")];
+            let mut rings = cells[0].forecast_rings.to_vec();
+            for ring in &mut rings {
+                let dx = 4.0 * f64::from(ring.lead_minutes);
+                (ring.lat, ring.lon) = ll(if x < 400.0 { x + dx } else { x - dx }, y);
+            }
             for storm in &mut cells {
                 (storm.lat, storm.lon) = ll(x, y);
-                for ring in &mut storm.forecast_rings {
-                    let dx = 4.0 * f64::from(ring.lead_minutes);
-                    (ring.lat, ring.lon) = ll(if x < 400.0 { x + dx } else { x - dx }, y);
-                }
+                storm.forecast_rings = &rings;
             }
             for scale in [1.0, 1.25, 2.0] {
                 let shapes = render(clip, scale, |p| {
@@ -1205,12 +1285,14 @@ mod tests {
     fn lead_badges_switch_sides_to_clear_another_storm_tag() {
         let mut northbound = cell("A1");
         northbound.motion_dir_deg = 0.0;
-        for ring in &mut northbound.forecast_rings {
+        let mut rings = northbound.forecast_rings.to_vec();
+        for ring in &mut rings {
             (ring.lat, ring.lon) = ll(400.0, 250.0 - 3.0 * ring.lead_minutes as f64);
         }
+        northbound.forecast_rings = &rings;
         let mut neighbor = cell("B2");
         (neighbor.lat, neighbor.lon) = ll(390.0, 205.0);
-        neighbor.forecast_rings.clear();
+        neighbor.forecast_rings = &[];
         let storms = [northbound, neighbor];
         for scale in [1.0, 1.25, 2.0] {
             let shapes = render(pane(), scale, |p| {
@@ -1250,7 +1332,7 @@ mod tests {
         for (i, storm) in cells.iter_mut().enumerate() {
             (storm.lat, storm.lon) = ll(90.0 + i as f64 * 15.0, 250.0);
             storm.max_dbz = 45.0 + i as f32 * 20.0;
-            storm.forecast_rings.clear();
+            storm.forecast_rings = &[];
         }
         for _ in 0..2 {
             let shapes = render(clip, 1.0, |p| {

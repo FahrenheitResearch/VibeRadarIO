@@ -1,5 +1,8 @@
 //! SPC map symbols and the linked point sounding inspector.
 
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
+
 use egui::emath::GuiRounding;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 use rs_core::{MercatorCamera, MesoField, SoundingLevel, SoundingProfile};
@@ -63,6 +66,15 @@ fn contour_label(field: MesoField, level: f32) -> String {
     }
 }
 
+// Classify each vertex once. Shared outside bits reject a segment, and two
+// zero codes accept it without dividing by the segment's x and y spans.
+fn outcode(rect: Rect, p: Pos2) -> u8 {
+    u8::from(p.x < rect.min.x)
+        | (u8::from(p.x > rect.max.x) << 1)
+        | (u8::from(p.y < rect.min.y) << 2)
+        | (u8::from(p.y > rect.max.y) << 3)
+}
+
 // Clip before measuring arc length, including when both endpoints are off screen.
 fn clip_segment(rect: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
     let d = b - a;
@@ -79,7 +91,7 @@ fn clip_segment(rect: Rect, a: Pos2, b: Pos2) -> Option<(Pos2, Pos2)> {
             end = end.min(lo.max(hi));
         }
     }
-    (start < end).then(|| (a + d * start, a + d * end))
+    (start < end).then(|| (a + d * start, if end == 1.0 { b } else { a + d * end }))
 }
 
 /// Paint haloed isolines, then place badges on top of all strokes in this layer.
@@ -92,7 +104,7 @@ pub fn draw_meso_contours(
 ) {
     let painter = painter.with_clip_rect(rect);
     let clip = painter.clip_rect();
-    if !clip.is_positive() {
+    if contours.is_empty() || !clip.is_positive() {
         return;
     }
     let bounds = rect_bounds(rect, camera);
@@ -101,21 +113,33 @@ pub fn draw_meso_contours(
     let pixel = scale.recip();
     let badge_clip = clip.intersect(rect.shrink(4.0));
     let mut labels = Vec::new();
+    // Isolines arrive grouped by level. Reuse layout across disjoint runs,
+    // but never hold font atlas coordinates beyond this paint pass.
+    let mut last_label = None;
     for line in contours.iter().map(ContourLineRef::from) {
-        if !line.level.is_finite() {
+        if !line.level.is_finite() || line.points.len() < 2 {
             continue;
         }
         let mut path = Vec::new();
         let mut prev = None;
-        let mut finish = |path: &mut Vec<Pos2>| {
+        let mut length = 0.0;
+        let mut finish = |path: &mut Vec<Pos2>, length: f32| {
             if path.is_empty() {
                 return;
             }
             let path = std::mem::take(path);
-            let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
             if length >= 105.0 && badge_clip.is_positive() {
-                let text = contour_label(field, line.level);
-                let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
+                let key = line.level.to_bits();
+                if matches!(last_label, Some((level, _)) if level != key) {
+                    last_label = None;
+                }
+                let (_, galley) = last_label.get_or_insert_with(|| {
+                    let text = contour_label(field, line.level);
+                    (
+                        key,
+                        painter.layout_no_wrap(text, FontId::monospace(12.0), color),
+                    )
+                });
                 let size = galley.size() + vec2(10.0, 6.0);
                 let interval = length / (length / 280.0).round().max(1.0);
                 let mut next = interval * 0.5;
@@ -125,8 +149,9 @@ pub fn draw_meso_contours(
                         let badge = Rect::from_center_size(w[0].lerp(w[1], next / len), size)
                             .round_to_pixels(scale);
                         let halo = badge.expand(pixel);
+                        let clearance = badge.expand(8.0);
                         if badge_clip.contains_rect(halo)
-                            && !labels.iter().any(|(r, _)| badge.expand(8.0).intersects(*r))
+                            && !labels.iter().any(|(r, _)| clearance.intersects(*r))
                         {
                             labels.push((badge, galley.clone()));
                         }
@@ -135,27 +160,40 @@ pub fn draw_meso_contours(
                     next -= len;
                 }
             }
-            painter.add(Shape::line(path.clone(), Stroke::new(3.8, BG_CANVAS)));
-            painter.add(Shape::line(path, Stroke::new(1.55, color)));
+            painter.extend([
+                Shape::line(path.clone(), Stroke::new(3.8, BG_CANVAS)),
+                Shape::line(path, Stroke::new(1.55, color)),
+            ]);
         };
         for &(lat, lon) in line.points {
             let point = (lat.is_finite() && lon.is_finite())
                 .then(|| lat_lon_to_pos(rect, &bounds, lat, lon))
-                .filter(|p| p.is_finite());
-            if let (Some(a), Some(b)) = (prev, point)
-                && let Some((from, to)) = clip_segment(clip, a, b)
+                .filter(|p| p.is_finite())
+                .map(|p| (p, outcode(clip, p)));
+            if let (Some((a, ca)), Some((b, cb))) = (prev, point)
+                && ca & cb == 0
+                && let Some((from, to)) = if ca | cb == 0 {
+                    Some((a, b))
+                } else {
+                    clip_segment(clip, a, b)
+                }
             {
                 if path.is_empty() {
+                    if ca | cb == 0 {
+                        path.reserve(line.points.len().min(64));
+                    }
                     path.push(from);
                 }
+                length += from.distance(to);
                 path.push(to);
             }
-            if !point.is_some_and(|p| clip.contains(p)) {
-                finish(&mut path);
+            if !matches!(point, Some((_, 0))) && !path.is_empty() {
+                finish(&mut path, length);
+                length = 0.0;
             }
             prev = point;
         }
-        finish(&mut path);
+        finish(&mut path, length);
     }
     let painter = painter.with_clip_rect(badge_clip);
     for (badge, galley) in labels {
@@ -186,6 +224,10 @@ pub fn draw_wind_barbs(
     barbs: &[(f64, f64, f32, f32)],
 ) {
     let painter = painter.with_clip_rect(rect);
+    let clip = painter.clip_rect();
+    if barbs.is_empty() || !clip.is_positive() {
+        return;
+    }
     let bounds = rect_bounds(rect, camera);
     let ink = Stroke::new(1.6, TEXT_PRIMARY);
     // Centered strokes need one extra device pixel on each side of the ink.
@@ -193,19 +235,20 @@ pub fn draw_wind_barbs(
     let halo = Stroke::new(ink.width + 2.0 * pixel, Color32::from_black_alpha(180));
     let strokes = [halo, ink];
     for &(lat, lon, u, v) in barbs {
-        let speed = u.hypot(v);
-        let knots = speed * KT;
-        if !lat.is_finite() || !lon.is_finite() || !knots.is_finite() {
+        if !lat.is_finite() || !lon.is_finite() {
             continue;
         }
         let origin = lat_lon_to_pos(rect, &bounds, lat, lon);
-        if !painter.clip_rect().contains(origin) {
+        if !clip.contains(origin) {
+            continue;
+        }
+        let speed = u.hypot(v);
+        let knots = speed * KT;
+        if !knots.is_finite() {
             continue;
         }
         if knots < 3.0 {
-            for stroke in strokes {
-                painter.circle_stroke(origin, 4.0, stroke);
-            }
+            painter.extend(strokes.map(|stroke| Shape::circle_stroke(origin, 4.0, stroke)));
             continue;
         }
         let from = vec2(-u, v) / speed;
@@ -215,31 +258,28 @@ pub fn draw_wind_barbs(
         let flags = units / 10;
         let ticks = units % 10;
         let length = (9.0 + 7.0 * flags as f32 + 4.0 * ticks.div_ceil(2) as f32).max(28.0);
-        // Paint the whole silhouette first so outlines never cut across joins.
-        for stroke in strokes {
-            let mut tip = origin + from * length;
-            painter.line_segment([origin, tip], stroke);
-            for _ in 0..flags {
-                let base = tip - from * 5.5;
-                painter.add(Shape::convex_polygon(
-                    vec![tip, tip + side * 10.0, base],
+        let tip = origin + from * length;
+        let gap = if flags > 0 || units == 1 { 3.5 } else { 0.0 };
+        let first_tick = tip - from * (7.0 * flags as f32 + gap);
+        let tick = side * 10.0 + from * 4.0;
+        // Submit the complete halo then the ink with one paint-list lock.
+        painter.extend(strokes.into_iter().flat_map(|stroke| {
+            let staff = Shape::line_segment([origin, tip], stroke);
+            let pennants = (0..flags).map(move |i| {
+                let at = tip - from * (7.0 * i as f32);
+                Shape::convex_polygon(
+                    vec![at, at + side * 10.0, at - from * 5.5],
                     stroke.color,
                     stroke,
-                ));
-                tip -= from * 7.0;
-            }
-            if flags > 0 || units == 1 {
-                tip -= from * 3.5;
-            }
-            let tick = side * 10.0 + from * 4.0;
-            for _ in 0..ticks / 2 {
-                painter.line_segment([tip, tip + tick], stroke);
-                tip -= from * 4.0;
-            }
-            if ticks % 2 == 1 {
-                painter.line_segment([tip, tip + tick * 0.5], stroke);
-            }
-        }
+                )
+            });
+            let feathers = (0..ticks.div_ceil(2)).map(move |i| {
+                let at = first_tick - from * (4.0 * i as f32);
+                let end = at + if i < ticks / 2 { tick } else { tick * 0.5 };
+                Shape::line_segment([at, end], stroke)
+            });
+            std::iter::once(staff).chain(pennants).chain(feathers)
+        }));
     }
 }
 
@@ -286,7 +326,10 @@ fn parcel_path(surface: &SoundingLevel) -> Vec<(f32, f32)> {
 }
 
 fn skew(plot: Rect, p: f32, t: f32) -> Pos2 {
-    let height = (1000.0 / p).log10();
+    skew_at_height(plot, (1000.0 / p).log10(), t)
+}
+
+fn skew_at_height(plot: Rect, height: f32, t: f32) -> Pos2 {
     pos2(
         plot.left() + plot.width() * (t + 40.0 + 70.0 * height) / 90.0,
         plot.bottom() - plot.height() * height,
@@ -294,13 +337,21 @@ fn skew(plot: Rect, p: f32, t: f32) -> Pos2 {
 }
 
 fn skew_grid(painter: &Painter, plot: Rect) {
+    // Every dry adiabat uses the same pressure samples, independent of the
+    // sounding and viewport. Only the affine plot transform changes on resize.
+    static SAMPLES: LazyLock<[(f32, f32); 49]> = LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let ratio = 10.0_f32.powf(-(i as f32) / 48.0);
+            ((1000.0 / (1000.0 * ratio)).log10(), ratio.powf(KAPPA))
+        })
+    });
     let grid = painter.with_clip_rect(plot);
     for theta in (-40..=210).step_by(10) {
-        let path = (0..=48)
-            .map(|i| {
-                let ratio = 10.0_f32.powf(-(i as f32) / 48.0);
-                let t = (theta as f32 + FREEZING) * ratio.powf(KAPPA) - FREEZING;
-                skew(plot, 1000.0 * ratio, t)
+        let path = SAMPLES
+            .iter()
+            .map(|&(height, factor)| {
+                let t = (theta as f32 + FREEZING) * factor - FREEZING;
+                skew_at_height(plot, height, t)
             })
             .collect();
         grid.add(Shape::line(
@@ -367,6 +418,21 @@ fn shade_cape(mesh: &mut egui::Mesh, mut a: Pos2, mut b: Pos2, mut c: Pos2, mut 
     mesh.add_triangle(idx + 2, idx + 1, idx + 3);
 }
 
+// Only the three surface inputs affect ascent. Retain one immutable path
+// per context across window moves, resizes and upper-level changes.
+fn surface_parcel(ctx: &egui::Context, surface: &SoundingLevel) -> Arc<Vec<(f32, f32)>> {
+    let key = [surface.p_hpa, surface.t_c, surface.td_c].map(f32::to_bits);
+    let id = egui::Id::new("sounding_surface_parcel");
+    if let Some((old, path)) = ctx.data(|d| d.get_temp::<([u32; 3], Arc<Vec<(f32, f32)>>)>(id))
+        && old == key
+    {
+        return path;
+    }
+    let path = Arc::new(parcel_path(surface));
+    ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&path))));
+    path
+}
+
 fn draw_thermodynamics(
     painter: &Painter,
     plot: Rect,
@@ -377,7 +443,7 @@ fn draw_thermodynamics(
         return;
     };
     let painter = painter.with_clip_rect(plot);
-    let parcel = parcel_path(surface);
+    let parcel = surface_parcel(painter.ctx(), surface);
     let mut cape = egui::Mesh::default();
     if profile.sbcape > 0.0 {
         // Intersect each observed layer with the parcel samples, linearly
@@ -395,6 +461,7 @@ fn draw_thermodynamics(
                 let f = (profile.lfc_m - lo.z_agl_m) / (hi.z_agl_m - lo.z_agl_m);
                 bottom *= (hi.p_hpa / lo.p_hpa).powf(f);
             }
+            let log_span = (hi.p_hpa / lo.p_hpa).ln();
             let start = parcel
                 .partition_point(|&(p, _)| p > bottom)
                 .saturating_sub(1);
@@ -404,11 +471,12 @@ fn draw_thermodynamics(
                     break;
                 }
                 let at = |p: f32| {
-                    let f = (p / lo.p_hpa).ln() / (hi.p_hpa / lo.p_hpa).ln();
+                    let f = (p / lo.p_hpa).ln() / log_span;
                     let g = (p / p0).ln() / (p1 / p0).ln();
+                    let height = (1000.0 / p).log10();
                     (
-                        skew(plot, p, egui::lerp(lo.t_c..=hi.t_c, f)),
-                        skew(plot, p, egui::lerp(t0..=t1, g)),
+                        skew_at_height(plot, height, egui::lerp(lo.t_c..=hi.t_c, f)),
+                        skew_at_height(plot, height, egui::lerp(t0..=t1, g)),
                     )
                 };
                 let (a, b) = at(p0.min(bottom));
@@ -581,18 +649,23 @@ fn hodograph<'a>(
     }
 
     let cursor = hover?;
+    let in_plot = plot.contains(cursor);
+    if !in_plot && !area.contains(cursor) {
+        return None;
+    }
     let distance = |l: &SoundingLevel| {
-        if plot.contains(cursor) {
+        if in_plot {
             (skew(plot, l.p_hpa, 0.0).y - cursor.y).abs()
         } else {
-            wind(l).distance(cursor)
+            wind(l).distance_sq(cursor)
         }
     };
-    let selected = levels
+    let (nearest, selected) = levels
         .iter()
-        .filter(|l| distance(l).is_finite())
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-    if !plot.contains(cursor) && (!area.contains(cursor) || distance(selected) > 20.0) {
+        .map(|l| (distance(l), l))
+        .filter(|(d, _)| d.is_finite())
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    if !in_plot && nearest > 20.0 * 20.0 {
         return None;
     }
     marker(p, wind(selected), TEXT_PRIMARY);
@@ -788,6 +861,17 @@ fn severe_matrix(p: &Painter, rect: Rect, s: &SoundingProfile) {
     readout(p, right, "SCP", "", &value(s.scp, 1, ""), RED);
 }
 
+fn sounding_levels(levels: &[SoundingLevel]) -> Cow<'_, [SoundingLevel]> {
+    let valid = |l: &SoundingLevel| l.z_agl_m.is_finite() && (1.0..=1100.0).contains(&l.p_hpa);
+    let by_height = |a: &SoundingLevel, b: &SoundingLevel| a.z_agl_m.total_cmp(&b.z_agl_m);
+    if levels.iter().all(valid) && levels.is_sorted_by(|a, b| !by_height(a, b).is_gt()) {
+        return Cow::Borrowed(levels);
+    }
+    let mut sorted: Vec<_> = levels.iter().copied().filter(valid).collect();
+    sorted.sort_by(by_height);
+    Cow::Owned(sorted)
+}
+
 /// Floating live inspector. Hover a pressure or wind sample to inspect both charts.
 pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &SoundingProfile) {
     if !*open {
@@ -844,13 +928,7 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
                 &[("T", RED), ("Td", GREEN), ("Parcel", ACCENT_CYAN)],
             );
             let plot = Rect::from_min_max(left.min + vec2(40.0, 38.0), left.max - vec2(14.0, 26.0));
-            let mut levels: Vec<_> = profile
-                .levels
-                .iter()
-                .copied()
-                .filter(|l| l.z_agl_m.is_finite() && (1.0..=1100.0).contains(&l.p_hpa))
-                .collect();
-            levels.sort_by(|a, b| a.z_agl_m.total_cmp(&b.z_agl_m));
+            let levels = sounding_levels(&profile.levels);
             skew_grid(p, plot);
             draw_thermodynamics(p, plot, &levels, profile);
             severe_matrix(p, matrix, profile);
@@ -1000,6 +1078,41 @@ mod tests {
                     .all(|b| rect.shrink(4.0).contains_rect(b.expand(1.0)))
             );
         }
+    }
+
+    #[test]
+    fn contour_runs_stop_at_missing_points_and_skip_outside_segments() {
+        let camera = MercatorCamera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let at = |x| camera.screen_to_lat_lon(x, 100.0, 300.0, 200.0);
+        let points = vec![
+            at(-80.0),
+            at(-20.0),
+            at(30.0),
+            at(70.0),
+            (f64::NAN, 0.0),
+            at(220.0),
+            at(270.0),
+            at(340.0),
+            at(380.0),
+        ];
+        let contours = [(1008.0, points)];
+        let shapes = frame(&egui::Context::default(), None, |ui| {
+            draw_meso_contours(ui.painter(), rect, &camera, MesoField::Mslp, &contours);
+        });
+        let mut paths = shapes.iter().filter_map(|shape| match shape {
+            Shape::Path(path) if path.stroke.width == 1.55 => Some(&path.points),
+            _ => None,
+        });
+        for expected in [[0.0, 30.0, 70.0], [220.0, 270.0, 300.0]] {
+            let path = paths.next().unwrap();
+            assert_eq!(path.len(), expected.len());
+            for (p, x) in path.iter().zip(expected) {
+                assert!(p.distance(pos2(x, 100.0)) < 0.01);
+            }
+        }
+        assert!(paths.next().is_none());
+        assert!(texts(&shapes).is_empty());
     }
 
     #[test]
@@ -1218,6 +1331,25 @@ mod tests {
             streamwise_frac: 85.0,
             critical_angle_deg: 90.0,
         }
+    }
+
+    #[test]
+    fn sounding_borrows_ordered_levels_and_refreshes_ascent_on_surface_changes() {
+        let mut levels = sounding().levels;
+        assert!(matches!(sounding_levels(&levels), Cow::Borrowed(_)));
+        let ctx = egui::Context::default();
+        let path = surface_parcel(&ctx, &levels[0]);
+        levels[0].u_mps += 1.0;
+        assert!(Arc::ptr_eq(&path, &surface_parcel(&ctx, &levels[0])));
+        levels[0].td_c -= 5.0;
+        let updated = surface_parcel(&ctx, &levels[0]);
+        assert_ne!(path, updated);
+        assert_eq!(*updated, parcel_path(&levels[0]));
+        levels[1].p_hpa = f32::NAN;
+        levels.reverse();
+        let sorted = sounding_levels(&levels);
+        assert_eq!(sorted.len(), levels.len() - 1);
+        assert!(sorted.is_sorted_by(|a, b| a.z_agl_m <= b.z_agl_m));
     }
 
     #[test]

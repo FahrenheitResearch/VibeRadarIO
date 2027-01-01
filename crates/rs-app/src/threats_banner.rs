@@ -498,6 +498,31 @@ mod tests {
     }
 
     #[test]
+    fn hundred_threats_are_ranked_before_capping_and_render_only_three_pills() {
+        let cells: Vec<_> = (0..100).map(|i| cell(&format!("C{i:02}"), 66.0)).collect();
+        let report = DualPolNowcastReport::default();
+        let ranked = collect_active_threats(&report, &cells, None);
+        assert_eq!(ranked.len(), 5);
+        assert_eq!(ranked[0].tag, "C99 66dBZ");
+        assert_eq!(ranked[4].tag, "C95 66dBZ");
+
+        // The public renderer can also receive an uncapped slice.
+        let mut banner = Banner::new();
+        banner.items = cells
+            .iter()
+            .rev()
+            .flat_map(|cell| collect_active_threats(&report, std::slice::from_ref(cell), None))
+            .collect();
+        let out = banner.render();
+        assert!(locate(&out, "THREATS (100)").is_some());
+        for (index, item) in banner.items.iter().enumerate() {
+            assert_eq!(locate(&out, &item.tag).is_some(), index < 3);
+        }
+        banner.screen = Rect::ZERO;
+        assert_eq!(banner.frame(vec![]).1, None);
+    }
+
+    #[test]
     fn toggle_keeps_count_and_restores_only_three_pills() {
         let banner = Banner::new();
         let title = "THREATS (4)";

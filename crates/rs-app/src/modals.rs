@@ -1200,6 +1200,30 @@ mod tests {
     }
 
     #[test]
+    fn site_picker_handles_empty_and_long_queries_across_minimize() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        state.site_picker.open = true;
+        let mut commands = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        for query in [String::new(), "İ".repeat(4096)] {
+            state.site_picker.query.clone_from(&query);
+            for rect in [screen, Rect::ZERO, screen] {
+                let input = egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    draw_site_picker_modal(ui.ctx(), &mut state, &mut commands);
+                });
+                assert!(state.site_picker.open);
+                assert_eq!(state.site_picker.query, query);
+                assert!(commands.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn modals_render_edge_cases_and_shortcuts_cleanly() {
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {

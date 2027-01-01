@@ -163,9 +163,12 @@ pub fn sample_cursor_probe<'a>(
 // Most sweeps are evenly spaced. Only trust the estimate if the actual
 // bearings bracket the query. Delegate wraparound and irregular sectors.
 fn radial_index(s: &CompactSweep, az: f32) -> Option<usize> {
+    if !az.is_finite() {
+        return None;
+    }
     let n = s.azimuths_deg.len();
     let i = (az * (n as f32 / 360.0)) as usize;
-    if i + 1 < n {
+    if i < n.saturating_sub(1) {
         let lo = s.azimuths_deg[i];
         let hi = s.azimuths_deg[i + 1];
         if lo < az && az <= hi && hi - lo <= 6.0 {
@@ -460,7 +463,14 @@ pub fn draw_cursor_probe(
     cursor_pos: Pos2,
     sample: &CursorProbeSample,
 ) {
-    if !viewport_rect.is_positive() || !viewport_rect.is_finite() || !cursor_pos.is_finite() {
+    // Reject panes smaller than the minimum half-scale card before scanning
+    // the report or allocating proximity text.
+    if !crate::viewport::valid_pane(viewport_rect)
+        || viewport_rect.width() < 148.0
+        || viewport_rect.height() < 30.0
+        || !cursor_pos.is_finite()
+        || !painter.clip_rect().intersect(viewport_rect).is_positive()
+    {
         return;
     }
     let p = painter.with_clip_rect(viewport_rect);
@@ -740,6 +750,9 @@ mod tests {
     #[test]
     fn estimated_radial_matches_circular_search_including_gaps_and_ties() {
         let mut s = sweep(Product::Reflectivity, 0.5, 2);
+        for az in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(radial_index(&s, az), None);
+        }
         for offset in [0.0, 0.2] {
             s.azimuths_deg = (0..720).map(|i| i as f32 * 0.5 + offset).collect();
             for i in 0..1440 {
@@ -1177,6 +1190,25 @@ mod tests {
         paint(&sample, view, CRIMSON);
         sample.radar_value = Some(59.9);
         paint(&sample, view, CYAN);
+    }
+
+    #[test]
+    fn invalid_and_tiny_panes_skip_probe_painting() {
+        let ctx = egui::Context::default();
+        let sample = CursorProbeSample::default();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            for view in [
+                Rect::EVERYTHING,
+                Rect::NOTHING,
+                Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(800.0, 600.0)),
+                Rect::from_min_max(pos2(-f32::MAX, 0.0), pos2(f32::MAX, 500.0)),
+                Rect::from_min_size(Pos2::ZERO, vec2(147.0, 200.0)),
+                Rect::from_min_size(Pos2::ZERO, vec2(500.0, 29.0)),
+            ] {
+                draw_cursor_probe(ui.painter(), view, Pos2::ZERO, &sample);
+            }
+        });
+        assert!(out.shapes.is_empty());
     }
 
     #[test]

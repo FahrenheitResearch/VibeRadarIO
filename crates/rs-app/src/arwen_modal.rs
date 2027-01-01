@@ -1,5 +1,8 @@
 //! ArWen configuration and live telemetry. The caller owns the simulation and handles actions.
 
+use std::fmt::Write as _;
+use std::sync::{Arc, LazyLock};
+
 use egui::{
     Align, Align2, Button, Color32, ComboBox, DragValue, FontId, Frame, Id, Label, Layout, Modal,
     ProgressBar, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, vec2,
@@ -11,6 +14,7 @@ use rs_core::{
     ArwenTileWriteMode, FlashDaConfig,
 };
 
+use crate::da_hud::Measurement;
 use crate::theme::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_SMW, ACCENT_WARN_TOR, BG_CANVAS,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, mono_readout, pill_badge,
@@ -56,9 +60,34 @@ pub fn draw_arwen_studio_modal(
     if !*open {
         return None;
     }
+    let screen = ctx.content_rect();
+    if !screen.is_finite() || !screen.is_positive() {
+        return None;
+    }
+
+    // Repair invalid inputs before egui computes slider positions or launch reads them.
+    static DEFAULTS: LazyLock<ArwenRunConfig> = LazyLock::new(ArwenRunConfig::default);
+    let defaults = &*DEFAULTS;
+    for (value, fallback) in [
+        (&mut cfg.duration_hours, defaults.duration_hours),
+        (&mut cfg.scan_interval_min, defaults.scan_interval_min),
+        (&mut cfg.wall_cadence_sec, defaults.wall_cadence_sec),
+        (
+            &mut cfg.flash_da.localization_h_km,
+            defaults.flash_da.localization_h_km,
+        ),
+        (
+            &mut cfg.flash_da.target_vram_gb,
+            defaults.flash_da.target_vram_gb,
+        ),
+    ] {
+        if !value.is_finite() {
+            *value = fallback;
+        }
+    }
 
     let frame = Frame::new().corner_radius(14).inner_margin(18);
-    let size = ((ctx.content_rect().size() - vec2(20.0, 20.0)).min(vec2(1050.0, 980.0))
+    let size = ((screen.size() - vec2(20.0, 20.0)).min(vec2(1050.0, 980.0))
         - frame.total_margin().sum())
     .max(egui::Vec2::ZERO);
     let mut action = None;
@@ -148,9 +177,9 @@ fn readiness(status: &ArwenStatus, gb: f32) -> (String, Color32) {
         .zip(words.next())
         .filter(|(_, model)| model.starts_with(|c: char| c.is_ascii_digit()))
     {
-        label.push_str(&format!(" · {family} {model}"));
+        let _ = write!(label, " · {family} {model}");
     } else if gb.is_finite() && gb > 0.0 {
-        label.push_str(&format!(" · {gb:.1} GB"));
+        let _ = write!(label, " · {gb:.1} GB");
     }
     (label, ACCENT_PHOSPHOR)
 }
@@ -272,12 +301,12 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
             ui.horizontal(|ui| {
-                ui.add(
-                    ProgressBar::new(health.install_progress.clamp(0.0, 1.0))
-                        .desired_width(175.0)
-                        .show_percentage()
-                        .animate(true),
-                );
+                let bar = if health.install_progress.is_finite() {
+                    ProgressBar::new(health.install_progress).show_percentage()
+                } else {
+                    ProgressBar::new(0.0).text("--%")
+                };
+                ui.add(bar.desired_width(175.0).animate(true));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Cancel").clicked() {
                         action = Some(CancelBootstrap);
@@ -298,7 +327,9 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
 
         if !health.install_stage.is_empty() {
             ui.add(Label::new(RichText::new(&health.install_stage).small()).truncate())
-                .on_hover_text(health.install_log.join("\n"));
+                .on_hover_ui(|ui| {
+                    ui.label(health.install_log.join("\n"));
+                });
         }
         if health.ready_for_real_runs() {
             pill_badge(
@@ -327,10 +358,12 @@ fn runtime_card(ui: &mut Ui, status: &ArwenStatus) -> Option<ArwenStudioAction> 
             if (!health.ready_for_real_runs() || upgrade)
                 && ui
                     .add_enabled(!status.running, Button::new(install))
-                    .on_hover_text(format!(
-                        "Managed venv · gpuwm[all-cu{}]==3.1.5 + setup",
-                        cuda_package(health)
-                    ))
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Managed venv · gpuwm[all-cu{}]==3.1.5 + setup",
+                            cuda_package(health)
+                        ));
+                    })
                     .clicked()
             {
                 action = Some(InstallArwenGpuwm);
@@ -694,7 +727,9 @@ fn historical_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
         for (name, date, site, source) in OUTBREAKS {
             if ui
                 .button(name)
-                .on_hover_text(format!("{date} · {site} · {}", source.label()))
+                .on_hover_ui(|ui| {
+                    ui.label(format!("{date} · {site} · {}", source.label()));
+                })
                 .clicked()
             {
                 cfg.reanalysis_cycle_utc = date.into();
@@ -747,7 +782,7 @@ fn domain_controls(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
             if ui
                 .add(
                     DragValue::new(&mut extent)
-                        .range(dx..=60000.0)
+                        .range(dx..=60000.0_f64.max(dx))
                         .suffix(" km"),
                 )
                 .changed()
@@ -915,7 +950,7 @@ fn flash_da_controls(ui: &mut Ui, da: &mut FlashDaConfig) {
             "Diabatic Cloud/Hydrometeor Init",
         );
         cols[0].checkbox(&mut da.clear_air_suppression, "Clear-Air Suppression");
-        let second = cols.last_mut().unwrap();
+        let second = &mut cols[usize::from(wide)];
         second.checkbox(
             &mut da.mass_continuity_damping,
             "3D Anelastic Mass-Continuity Damper",
@@ -1168,21 +1203,26 @@ fn vram_headroom(resident: f32, gb: f32) -> (&'static str, Color32) {
 }
 
 fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig, gb: f32) {
-    // Preview each full domain before auto-tiling, independently of the running worker.
-    let mut preview = cfg.clone();
+    // The planner's pre-tiling resident estimate depends only on grid dimensions.
+    // Retain only the four estimates.
+    static RESIDENT: LazyLock<[f32; GPU_PRESETS.len()]> = LazyLock::new(|| {
+        let mut preview = ArwenRunConfig::default();
+        GPU_PRESETS.map(|preset| {
+            preset.apply(&mut preview);
+            rs_arwen::plan_arwen_tiles(&preview, f32::MAX).resident_vram_gb
+        })
+    });
     let count = if ui.available_width() < 740.0 { 2 } else { 4 };
     let width = (ui.available_width() + ui.spacing().item_spacing.x) / count as f32
         - ui.spacing().item_spacing.x;
-    for row in GPU_PRESETS.chunks(count) {
+    for (row, estimates) in GPU_PRESETS.chunks(count).zip(RESIDENT.chunks(count)) {
         ui.horizontal(|ui| {
-            for preset in row {
+            for (preset, &resident) in row.iter().zip(estimates) {
                 let (rect, response) = ui.allocate_exact_size(vec2(width, 100.0), Sense::click());
                 if response.clicked() {
                     preset.apply(cfg);
                 }
                 let selected = preset.matches(cfg);
-                preset.apply(&mut preview);
-                let resident = rs_arwen::plan_arwen_tiles(&preview, gb).resident_vram_gb;
                 let reading = if gb.is_finite() && gb > 0.0 {
                     format!("Resident {resident:.1} / {gb:.1} GB")
                 } else {
@@ -1267,7 +1307,7 @@ fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig, gb: f32) {
                     if gb.is_finite() && gb > 0.0 {
                         ui.label(format!(
                             "{:.1}% of detected VRAM. Auto tiles remain enabled.",
-                            100.0 * resident / gb
+                            100.0 * f64::from(resident) / f64::from(gb)
                         ));
                     }
                 });
@@ -1304,8 +1344,27 @@ fn preset_heading(ui: &mut Ui, gb: f32) {
     });
 }
 
+// The gauge and tile editor can run on opposite sides of a configuration edit.
+// Share one report per context while checking all planner inputs at each use.
+fn tile_preview(
+    ctx: &egui::Context,
+    cfg: &ArwenRunConfig,
+    gb: f32,
+) -> Arc<rs_arwen::TilePlanReport> {
+    let budget = if gb.is_finite() && gb > 0.0 { gb } else { 0.0 };
+    let key = (cfg.domain_nx, cfg.domain_ny, cfg.tiles, budget);
+    let build = || (key, Arc::new(rs_arwen::plan_arwen_tiles(cfg, budget)));
+    ctx.data_mut(|data| {
+        let cached = data.get_temp_mut_or_insert_with(Id::new("arwen_tile_preview"), build);
+        if cached.0 != key {
+            *cached = build();
+        }
+        Arc::clone(&cached.1)
+    })
+}
+
 fn vram_gauge(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, gb: f32) {
-    let plan = rs_arwen::plan_arwen_tiles(cfg, gb);
+    let plan = tile_preview(ui.ctx(), cfg, gb);
     let known = gb.is_finite() && gb > 0.0;
     // During a run the form can be edited for the next launch. Prefer the
     // worker's active estimate over a preview of those edits.
@@ -1360,7 +1419,7 @@ fn vram_gauge(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, gb: f32) 
         ui_kit::paint_meter_bar(
             ui.painter(),
             rect,
-            if known { peak / gb } else { 0.0 },
+            if known { peak.min(gb) / gb } else { 0.0 },
             color,
             "VRAM BUDGET",
             &reading,
@@ -1441,7 +1500,7 @@ fn tile_controls(
                 ui.selectable_value(&mut tiles.write_mode, ArwenTileWriteMode::Shadow, "Shadow");
             });
         }
-        let plan = rs_arwen::plan_arwen_tiles(cfg, gpu_vram_gb);
+        let plan = tile_preview(ui.ctx(), cfg, gpu_vram_gb);
         vram_readout(ui, cfg, status, gpu_vram_gb, &plan);
         copy
     })
@@ -1475,17 +1534,12 @@ fn vram_readout(
         ("Exceeds VRAM · Streaming off", ACCENT_WARN_SMW)
     };
     ui.horizontal_wrapped(|ui| {
-        let budget = if known {
-            format!("{available:.1} GB")
+        let reading = if known {
+            format!("Resident ~{resident:.2} GiB · GPU {available:.1} GB")
         } else {
-            "unknown".to_owned()
+            format!("Resident ~{resident:.2} GiB · GPU unknown")
         };
-        ui.label(
-            RichText::new(format!("Resident ~{resident:.2} GiB · GPU {budget}"))
-                .monospace()
-                .small()
-                .color(TEXT_MUTED),
-        );
+        ui.label(RichText::new(reading).monospace().small().color(TEXT_MUTED));
         if !live {
             ui.label(RichText::new("ArWen preview").small().color(TEXT_MUTED));
         }
@@ -1496,7 +1550,7 @@ fn vram_readout(
         ui.label(
             "Estimate for 49 levels. Actual memory use depends on the tile plan, physics and GPU.",
         );
-        if live && status.estimated_vram_gb > 0.0 {
+        if live && status.estimated_vram_gb.is_finite() && status.estimated_vram_gb > 0.0 {
             ui.label(mono_readout(
                 format!("Live ArWen estimate {:.2} GB", status.estimated_vram_gb),
                 ACCENT_PHOSPHOR,
@@ -1613,22 +1667,19 @@ fn rms_reduction(before: f32, after: f32) -> Option<f64> {
 }
 
 fn rms_meter(ui: &mut Ui, velocity: bool, before: f32, after: f32) {
-    let reading = |v: f32| {
-        if v.is_finite() && v >= 0.0 {
-            format!("{v:.2}")
-        } else {
-            "—".into()
-        }
-    };
-    let values = format!("{} -> {}", reading(before), reading(after));
+    let (before_value, after_value) = (Measurement(before), Measurement(after));
     let (name, values, accent) = if velocity {
         (
             "Radial Velocity",
-            format!("VR RMS {values} m/s"),
+            format!("VR RMS {before_value:.2} -> {after_value:.2} m/s"),
             ACCENT_CYAN,
         )
     } else {
-        ("Reflectivity", format!("dBZ RMS {values}"), ACCENT_PHOSPHOR)
+        (
+            "Reflectivity",
+            format!("dBZ RMS {before_value:.2} -> {after_value:.2}"),
+            ACCENT_PHOSPHOR,
+        )
     };
     let reduction = rms_reduction(before, after);
     let (change, color) = match reduction {
@@ -1665,18 +1716,19 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
         } else {
             &status.phase
         };
-        let eta = status
-            .eta_secs
-            .map_or_else(|| "--".into(), |s| format!("{s:.1} s"));
+        let elapsed = Measurement(status.elapsed_secs);
+        let timing = match status.eta_secs {
+            Some(s) if s.is_finite() && s >= 0.0 => {
+                format!("Elapsed {elapsed:.1} s   ETA {s:.1} s")
+            }
+            _ => format!("Elapsed {elapsed:.1} s   ETA --"),
+        };
         ui.horizontal_wrapped(|ui| {
             pill_badge(ui, "SIM", BG_CANVAS, ACCENT_AMBER);
             if status.running {
                 pill_badge(ui, "LIVE TELEMETRY", BG_CANVAS, ACCENT_PHOSPHOR);
             }
-            ui.label(mono_readout(
-                format!("Elapsed {:.1} s   ETA {eta}", status.elapsed_secs),
-                ACCENT_AMBER,
-            ));
+            ui.label(mono_readout(timing, ACCENT_AMBER));
             ui.add(Label::new(mono_readout(phase, TEXT_PRIMARY)).wrap());
         });
         if has_da {
@@ -1701,7 +1753,7 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
             ui.columns(if wide { 2 } else { 1 }, |cols| {
                 rms_meter(&mut cols[0], false, da.bg_refl_rms_dbz, da.an_refl_rms_dbz);
                 rms_meter(
-                    cols.last_mut().unwrap(),
+                    &mut cols[usize::from(wide)],
                     true,
                     da.bg_vel_rms_mps,
                     da.an_vel_rms_mps,
@@ -1724,9 +1776,12 @@ fn telemetry_card(ui: &mut Ui, status: &ArwenStatus) {
                     ));
                 }
                 for metric in [
-                    format!("Stage 1 {:.1} ms", da.stage1_ms),
-                    format!("Stage 2 4DEnVar {:.1} ms", da.stage2_4denvar_ms),
-                    format!("Peak VRAM {:.0} MB", da.peak_vram_mb),
+                    format!("Stage 1 {:.1} ms", Measurement(da.stage1_ms)),
+                    format!(
+                        "Stage 2 4DEnVar {:.1} ms",
+                        Measurement(da.stage2_4denvar_ms)
+                    ),
+                    format!("Peak VRAM {:.0} MB", Measurement(da.peak_vram_mb)),
                 ] {
                     ui.label(mono_readout(metric, TEXT_SECONDARY));
                 }
@@ -1854,14 +1909,16 @@ fn action_row(
         "" => "Idle",
         stage => stage,
     };
-    let telemetry = format!(
-        "{stage} · {:+.0} min · {} scans · Cycle {} · {} members · {} files",
-        status.sim_lead_minutes,
-        status.frames_generated,
-        status.rda_cycle,
-        status.rda_members_done,
-        status.files_exported
-    );
+    let telemetry = || {
+        format!(
+            "{stage} · {:+.0} min · {} scans · Cycle {} · {} members · {} files",
+            Measurement(status.sim_lead_minutes),
+            status.frames_generated,
+            status.rda_cycle,
+            status.rda_members_done,
+            status.files_exported
+        )
+    };
     ui.horizontal(|ui| {
         let color = if status.da.active {
             ACCENT_PHOSPHOR
@@ -1875,6 +1932,7 @@ fn action_row(
             .or_else(|| (!status.last_message.is_empty()).then_some(status.last_message.as_str()))
         {
             if ui.available_width() > 820.0 {
+                let telemetry = telemetry();
                 ui.add_sized(
                     [ui.available_width() * 0.51, 18.0],
                     Label::new(mono_readout(&telemetry, color)).truncate(),
@@ -1896,6 +1954,7 @@ fn action_row(
             )
             .on_hover_text(message);
         } else {
+            let telemetry = telemetry();
             ui.add(Label::new(mono_readout(&telemetry, color)).truncate())
                 .on_hover_text(telemetry);
         }
@@ -2503,6 +2562,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_samples_and_settings_use_placeholders_and_defaults() {
+        let mut app = Studio::new();
+        let defaults = ArwenRunConfig::default();
+        app.cfg.duration_hours = f32::NAN;
+        app.cfg.wall_cadence_sec = f32::NEG_INFINITY;
+        app.cfg.scan_interval_min = 7.0;
+        app.cfg.flash_da.localization_h_km = f32::INFINITY;
+        app.cfg.flash_da.target_vram_gb = f32::NAN;
+        app.status.elapsed_secs = f32::NAN;
+        app.status.eta_secs = Some(f32::INFINITY);
+        app.status.sim_lead_minutes = f32::NEG_INFINITY;
+        app.status.da.stage1_ms = f32::NAN;
+        app.status.da.stage2_4denvar_ms = f32::NEG_INFINITY;
+        app.status.da.peak_vram_mb = f32::INFINITY;
+        let text = app.text();
+        assert!(text.contains("Elapsed — s   ETA --"));
+        assert!(text.contains("Stage 1 — ms") && text.contains("Peak VRAM — MB"));
+        assert!(!text.contains("NaN") && !text.contains("inf"));
+        assert_eq!(app.cfg.duration_hours, defaults.duration_hours);
+        assert_eq!(app.cfg.wall_cadence_sec, defaults.wall_cadence_sec);
+        assert_eq!(app.cfg.scan_interval_min, 7.0);
+        assert_eq!(
+            app.cfg.flash_da.localization_h_km,
+            defaults.flash_da.localization_h_km
+        );
+        assert_eq!(
+            app.cfg.flash_da.target_vram_gb,
+            defaults.flash_da.target_vram_gb
+        );
+
+        app.status = ArwenStatus::default();
+        app.status.bootstrap.installing = true;
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            app.status.bootstrap.install_progress = sample;
+            assert!(app.text().contains("--%"));
+        }
+    }
+
+    #[test]
     fn telemetry_shows_innovations_timing_and_only_the_last_six_run_lines() {
         let mut app = Studio::new();
         app.status = ArwenStatus {
@@ -2598,6 +2696,26 @@ mod tests {
                 assert!(text.contains(&format!("Recommended for your GPU · {gb:.1} GB · {label}")));
             }
         }
+    }
+
+    #[test]
+    fn tile_preview_reuses_only_matching_planner_inputs() {
+        let ctx = egui::Context::default();
+        let mut cfg = ArwenRunConfig::default();
+        let initial = tile_preview(&ctx, &cfg, 8.0);
+        assert!(Arc::ptr_eq(&initial, &tile_preview(&ctx, &cfg, 8.0)));
+        cfg.domain_nx /= 2;
+        let resized = tile_preview(&ctx, &cfg, 8.0);
+        assert!(resized.resident_vram_gb < initial.resident_vram_gb);
+        cfg.tiles.mode = ArwenTileMode::On;
+        let forced = tile_preview(&ctx, &cfg, 8.0);
+        assert!(forced.will_stream && !Arc::ptr_eq(&resized, &forced));
+        let unknown = tile_preview(&ctx, &cfg, f32::NAN);
+        assert!(!Arc::ptr_eq(&forced, &unknown));
+        assert!(Arc::ptr_eq(
+            &unknown,
+            &tile_preview(&ctx, &cfg, f32::INFINITY)
+        ));
     }
 
     #[test]

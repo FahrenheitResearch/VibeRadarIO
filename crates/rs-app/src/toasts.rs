@@ -83,7 +83,9 @@ impl ToastItem {
         if hovered {
             self.paused_at.get_or_insert(now);
         } else if let Some(start) = self.paused_at.take() {
-            self.paused_for += now.saturating_duration_since(start);
+            self.paused_for = self
+                .paused_for
+                .saturating_add(now.saturating_duration_since(start));
         }
     }
 
@@ -191,7 +193,7 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
     }
 
     let bounds = ctx.content_rect().shrink(8.0);
-    if bounds.width() < 48.0 || bounds.height() < HEIGHT {
+    if !bounds.is_finite() || bounds.width() < 48.0 || bounds.height() < HEIGHT {
         // No readable pill fits. A resize will also trigger layout.
         for item in &mut manager.items {
             item.set_hovered(now, false);
@@ -200,8 +202,15 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
         return;
     }
     let width = WIDTH.min(bounds.width());
-    let right = anchor.x.clamp(bounds.left() + width, bounds.right());
-    let mut bottom = anchor.y.clamp(bounds.top() + HEIGHT, bounds.bottom());
+    // A layout pass can supply a missing anchor. Fall back to the usable corner.
+    // min/max also tolerate a one-ulp inversion on exact-fit fractional viewports.
+    let anchor = if anchor.is_finite() {
+        anchor
+    } else {
+        bounds.max
+    };
+    let right = anchor.x.max(bounds.left() + width).min(bounds.right());
+    let mut bottom = anchor.y.max(bounds.top() + HEIGHT).min(bounds.bottom());
     let mut dismissed = None;
     let mut animating = false;
     for (slot, item) in manager.items.iter_mut().rev().enumerate() {
@@ -250,6 +259,9 @@ fn draw_at(ctx: &Context, manager: &mut ToastManager, anchor: Pos2, now: Instant
                 });
                 item.set_hovered(now, hovered);
                 animating |= !hovered || entrance < 1.0;
+                if entrance == 0.0 || !ui.is_rect_visible(rect) {
+                    return;
+                }
                 let mut painter = ui.painter().clone();
                 painter.multiply_opacity(item.opacity(now));
                 let remaining = item.remaining(now).as_secs_f32() / item.ttl.as_secs_f32();
@@ -292,7 +304,9 @@ fn show_preview(response: &egui::Response, item: &ToastItem, bounds: Rect) {
                 ui.visuals().text_color(),
                 ui.available_width(),
             );
-            job.sections[0].format.line_height = Some(DETAIL_HEIGHT);
+            for section in &mut job.sections {
+                section.format.line_height = Some(DETAIL_HEIGHT);
+            }
             job.wrap.max_rows = rows;
             ui.add(egui::Label::new(job).wrap().show_tooltip_when_elided(false));
         });
@@ -368,12 +382,21 @@ fn paint_pill(
     // Leave room for side bearings and fractional-DPI pixel snapping.
     let text = painter.with_clip_rect(text_rect.expand(2.0));
     let line = |value: &str, y: f32, size: f32, color: Color32| {
-        let mut job =
-            LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
+        if value.is_empty() {
+            return false;
+        }
+        // Bound the per-frame copy and layout hash for long worker diagnostics.
+        // The hover preview still receives the original UTF-8 message.
+        let end = value.floor_char_boundary(1024);
+        let mut job = LayoutJob::simple_singleline(
+            value[..end].to_owned(),
+            FontId::proportional(size),
+            color,
+        );
         job.wrap = TextWrapping::truncate_at_width(text_rect.width());
         let galley = text.layout_job(job);
         let pos = pos2(text_rect.left(), y - galley.size().y * 0.5);
-        let elided = galley.elided;
+        let elided = end < value.len() || galley.elided;
         text.galley(pos, galley, color);
         elided
     };
@@ -767,6 +790,23 @@ mod tests {
         assert!(manager.is_empty());
         assert!(pills(&output).is_empty());
         assert!(ctx.memory(|m| m.area_rect(Id::new(("system_toast", 0usize))).is_none()));
+    }
+
+    #[test]
+    fn invalid_anchor_and_long_utf8_title_keep_a_finite_click_target() {
+        let mut h = Harness::new();
+        h.anchor = pos2(f32::NAN, f32::INFINITY);
+        let title = "界".repeat(2000);
+        h.manager.push_info(&title);
+        let output = h.settled();
+        let pill = pills(&output)[0];
+        assert_eq!(pill.max, h.screen.shrink(8.0).max);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.elided && t.galley.text().len() <= 1024
+                && title.starts_with(t.galley.text()))));
+        assert_eq!(h.manager.items[0].title, title);
+        h.click(pill.center());
+        assert!(h.manager.is_empty());
     }
 
     #[test]

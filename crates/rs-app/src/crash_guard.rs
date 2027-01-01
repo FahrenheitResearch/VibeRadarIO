@@ -173,6 +173,12 @@ pub fn install_crash_hook() -> PathBuf {
     path.to_owned()
 }
 
+// Isolate guarded failures from other tests running in parallel.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECOVERED_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Skips a failed pass and restores the enclosing UI breadcrumb.
 /// Recovery requires unwinding and does not roll back mutations made by `f`.
 pub fn guard_ui_pass<R, F: FnOnce() -> R>(label: &'static str, f: F) -> Option<R> {
@@ -183,6 +189,8 @@ pub fn guard_ui_pass<R, F: FnOnce() -> R>(label: &'static str, f: F) -> Option<R
     match result {
         Ok(value) => Some(value),
         Err(payload) => {
+            #[cfg(test)]
+            RECOVERED_PANICS.set(RECOVERED_PANICS.get() + 1);
             // The hook captures the original stack before unwinding. Record
             // the outcome separately, even if startup hasn't installed it yet.
             let message = panic_message(payload.as_ref());
@@ -210,6 +218,24 @@ mod tests {
 
     #[test]
     fn breadcrumbs_are_visible_across_threads_and_scoped_to_passes() {
+        // ACTIVE is process-wide. Parallel engine tests publish their own UI passes.
+        const CHILD: &str = "VIBERADARIO_BREADCRUMB_TEST";
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("crash_guard::tests::breadcrumbs_are_visible_across_threads_and_scoped_to_passes")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         set_ui_breadcrumb("frame");
         assert_eq!(
             thread::spawn(current_ui_breadcrumb).join().unwrap(),

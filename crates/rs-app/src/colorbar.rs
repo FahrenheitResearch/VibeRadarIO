@@ -1,5 +1,9 @@
 //! Floating glass legends for horizontal and vertical 256-step color scales.
 
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use egui::cache::{ComputerMut, FrameCache};
 use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, Shadow};
 use egui::{Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Tooltip, pos2, vec2};
@@ -75,18 +79,13 @@ fn ticks_for(product: Product, arwen_palette: bool) -> &'static [TickSpec] {
 
 fn format_product_value(product: Product, value: f32) -> String {
     let unit = product.unit();
-    let num = match product {
-        Product::CorrelationCoefficient => format!("{value:.2}"),
-        Product::DifferentialReflectivity | Product::AzimuthalShear | Product::Mesh => {
-            format!("{value:.1}")
-        }
-        _ => format!("{value:.0}"),
+    let precision = match product {
+        Product::CorrelationCoefficient => 2,
+        Product::DifferentialReflectivity | Product::AzimuthalShear | Product::Mesh => 1,
+        _ => 0,
     };
-    if unit.is_empty() {
-        num
-    } else {
-        format!("{num} {unit}")
-    }
+    let space = if unit.is_empty() { "" } else { " " };
+    format!("{value:.precision$}{space}{unit}")
 }
 
 fn meso_ticks(field: MesoField) -> &'static [TickSpec] {
@@ -173,6 +172,7 @@ fn tactical_ticks(layer: TacticalRasterLayer) -> &'static [TickSpec] {
     }
 }
 
+#[derive(Clone, Copy, Hash)]
 enum Strip {
     Radar(Product, bool),
     Meso(MesoField),
@@ -191,20 +191,59 @@ fn paint_glass(painter: &Painter, rect: Rect) {
     );
 }
 
-fn paint_unit(painter: &Painter, center: egui::Pos2, unit: std::sync::Arc<egui::Galley>) {
+fn paint_unit(painter: &Painter, center: egui::Pos2, unit: Arc<egui::Galley>) {
     let pill = Rect::from_center_size(center, unit.size() + vec2(10.0, 2.0));
     painter.rect_filled(pill, pill.height() * 0.5, Color32::from_white_alpha(20));
     painter.galley(center - unit.size() * 0.5, unit, TEXT_PRIMARY);
 }
 
-fn paint_ramp(painter: &Painter, bar: Rect, ramp: &[[u8; 4]; 256], vertical: bool) {
+#[derive(Clone, Copy)]
+struct RampKey {
+    strip: Strip,
+    bar: Rect,
+    vertical: bool,
+}
+
+impl Hash for RampKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.strip.hash(state);
+        self.vertical.hash(state);
+        let bar = self.bar;
+        [bar.min.x, bar.min.y, bar.max.x, bar.max.y]
+            .map(f32::to_bits)
+            .hash(state);
+    }
+}
+
+#[derive(Default)]
+struct RampBuilder;
+
+impl ComputerMut<RampKey, Arc<Mesh>> for RampBuilder {
+    fn compute(&mut self, key: RampKey) -> Arc<Mesh> {
+        let ramp = match key.strip {
+            Strip::Radar(product, arwen) => display_ramp_256_with_palette(product, arwen),
+            Strip::Meso(field) => meso_ramp(field),
+            Strip::Tactical(layer) => {
+                let (lo, hi) = layer.range();
+                std::array::from_fn(|i| {
+                    let value = lo + (hi - lo) * (i as f32 / 255.0);
+                    rs_arwen::sample_tactical_layer_rgba(layer, value, 1.0)
+                })
+            }
+        };
+        Arc::new(build_ramp(key.bar, &ramp, key.vertical))
+    }
+}
+
+const RADIUS: f32 = 3.0;
+
+fn build_ramp(bar: Rect, ramp: &[[u8; 4]; 256], vertical: bool) -> Mesh {
     // Each sample owns one shared edge. Interpolation stays continuous even
     // when the legend is narrower than 256 physical pixels.
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(2 * ramp.len());
     mesh.reserve_triangles(2 * (ramp.len() - 1));
     let length = if vertical { bar.height() } else { bar.width() };
-    const RADIUS: f32 = 3.0;
     for (i, &[r, g, b, a]) in ramp.iter().enumerate() {
         let d = length * (i as f32 / 255.0);
         // Clip both edges to the quarter circles of the inner frame.
@@ -226,6 +265,20 @@ fn paint_ramp(painter: &Painter, bar: Rect, ramp: &[[u8; 4]; 256], vertical: boo
             mesh.add_triangle(n, n - 1, n + 1);
         }
     }
+    mesh
+}
+
+fn paint_ramp(painter: &Painter, bar: Rect, strip: Strip, vertical: bool) {
+    // Retain only recently drawn meshes. The snapped bounds include any DPI changes.
+    type RampCache = FrameCache<Arc<Mesh>, RampBuilder>;
+    let key = RampKey {
+        strip,
+        bar,
+        vertical,
+    };
+    let mesh = painter
+        .ctx()
+        .memory_mut(|mem| Arc::clone(mem.caches.cache::<RampCache>().get(key)));
     painter.add(mesh);
     painter.rect_stroke(
         bar,
@@ -376,15 +429,7 @@ fn paint_strip(ui: &egui::Ui, strip: Strip, rect: Rect, response: egui::Response
     .round_to_pixels(painter.pixels_per_point());
     let px = 1.0 / painter.pixels_per_point();
 
-    let ramp = match strip {
-        Strip::Radar(product, arwen) => display_ramp_256_with_palette(product, arwen),
-        Strip::Meso(field) => meso_ramp(field),
-        Strip::Tactical(layer) => std::array::from_fn(|i| {
-            let value = lo + (hi - lo) * (i as f32 / 255.0);
-            rs_arwen::sample_tactical_layer_rgba(layer, value, 1.0)
-        }),
-    };
-    paint_ramp(painter, bar_rect, &ramp, false);
+    paint_ramp(painter, bar_rect, strip, false);
 
     let span = (hi - lo).max(1e-6);
     if let Some(last) = ticks.last() {
@@ -394,13 +439,18 @@ fn paint_strip(ui: &egui::Ui, strip: Strip, rect: Rect, response: egui::Response
         let label = |tick: &TickSpec| {
             painter.layout_no_wrap(tick.label.into(), tick_font.clone(), TEXT_SECONDARY)
         };
-        let last_left = bar_rect.right() - label(last).size().x;
+        let last_label = label(last);
+        let last_left = bar_rect.right() - last_label.size().x;
         let mut next_left = bar_rect.left();
         for (i, tick) in ticks.iter().enumerate() {
             let t = ((tick.value - lo) / span).clamp(0.0, 1.0);
             let x = painter.round_to_pixel_center(bar_rect.left() + t * bar_rect.width());
             painter.vline(x, bar_rect.bottom()..=bar_rect.bottom() + 3.0, tick_stroke);
-            let galley = label(tick);
+            let galley = if i + 1 == ticks.len() {
+                Arc::clone(&last_label)
+            } else {
+                label(tick)
+            };
             let width = galley.size().x;
             let mut left = (x - width * 0.5)
                 .min(bar_rect.right() - width)
@@ -493,8 +543,7 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
     .round_to_pixels(painter.pixels_per_point());
 
     let px = 1.0 / painter.pixels_per_point();
-    let ramp = display_ramp_256_with_palette(product, false);
-    paint_ramp(painter, bar_rect, &ramp, true);
+    paint_ramp(painter, bar_rect, Strip::Radar(product, false), true);
 
     // Reserve space for the bottom label when adjacent ticks are less than a line apart.
     let (lo, hi) = colorbar_range_with_palette(product, false);
@@ -570,6 +619,33 @@ mod tests {
                 _ => None,
             })
             .expect("continuous ramp")
+    }
+
+    #[test]
+    fn ramp_reuses_only_matching_palette_geometry_and_direction() {
+        let ctx = egui::Context::default();
+        let bar = Rect::from_min_size(pos2(12.0, 18.0), vec2(256.0, 10.0));
+        let frame = |bar, arwen, vertical| {
+            ctx.run_ui(Default::default(), |ui| {
+                paint_ramp(
+                    ui.painter(),
+                    bar,
+                    Strip::Radar(Product::Reflectivity, arwen),
+                    vertical,
+                );
+            })
+        };
+        let first = frame(bar, false, false);
+        let repeated = frame(bar, false, false);
+        assert!(std::ptr::eq(ramp_mesh(&first), ramp_mesh(&repeated)));
+
+        let changed = frame(bar, true, false);
+        assert_ne!(ramp_mesh(&first).vertices, ramp_mesh(&changed).vertices);
+        let moved = bar.translate(vec2(17.0, 2.0));
+        let shifted = frame(moved, true, false);
+        assert_eq!(ramp_mesh(&shifted).calc_bounds(), moved);
+        let vertical = frame(moved, true, true);
+        assert_ne!(ramp_mesh(&shifted).vertices, ramp_mesh(&vertical).vertices);
     }
 
     #[test]

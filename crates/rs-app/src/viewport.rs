@@ -15,7 +15,8 @@ use rs_core::{
     RotationTrackPoint, ViewportBounds,
 };
 use rs_map::{
-    BasemapStyle, TileKey, TileManager, VectorTileManager, WeatherAlert, hit_test_alerts,
+    BasemapStyle, DecodedVectorTile, TileKey, TileManager, VectorTileKey, VectorTileManager,
+    WeatherAlert, hit_test_alerts,
 };
 
 use crate::colorbar::draw_colorbar_strip;
@@ -31,7 +32,7 @@ use crate::overlays::{
 };
 use crate::state::{CompareMode, PaneLayout, UiCommand, UiState};
 use crate::tactical_overlays::{
-    BoundaryOverlayItem, BoundaryStyle, StormConeOverlayItem, StormConeRing, StormTrendArrow,
+    BoundaryOverlayItem, BoundaryStyle, StormConeOverlayItem, StormTrendArrow,
     draw_mesoscale_boundaries, draw_storm_forecast_cones,
 };
 use crate::theme::{
@@ -106,10 +107,38 @@ impl PaneRenderInput<'_> {
     }
 }
 
+/// Tile coverage depends on the view, while tile availability can change every frame.
+/// Keep only the keys and geographic extents across frames so downloads appear promptly.
+#[derive(Default)]
+struct TileCoverage {
+    view: Option<(ViewportBounds, f64, BasemapStyle)>,
+    raster: Vec<(TileKey, f64, f64, f64, f64)>,
+    vector: Vec<VectorTileKey>,
+}
+
+impl TileCoverage {
+    fn update(&mut self, bounds: ViewportBounds, zoom: f64, style: BasemapStyle) {
+        let view = (bounds, zoom, style);
+        if self.view == Some(view) {
+            return;
+        }
+        self.raster.clear();
+        self.vector.clear();
+        if style.is_raster_mode() {
+            self.raster = TileManager::visible_tiles(&bounds, zoom, style);
+        } else if style.is_vector_tile_mode() {
+            self.vector = VectorTileManager::visible_vector_tiles(&bounds, zoom);
+        }
+        self.view = Some(view);
+    }
+}
+
 /// GPU-side LRU cache of uploaded `egui::TextureHandle` slippy-map basemap tiles (capped at 320).
 pub struct TileTextureCache {
     textures: HashMap<TileKey, (TextureHandle, u64)>,
     tick: u64,
+    coverage: TileCoverage,
+    vector_scratch: Vec<std::sync::Arc<DecodedVectorTile>>,
 }
 
 impl Default for TileTextureCache {
@@ -124,6 +153,8 @@ impl TileTextureCache {
         Self {
             textures: HashMap::with_capacity(MAX_GPU_TILE_TEXTURES),
             tick: 0,
+            coverage: TileCoverage::default(),
+            vector_scratch: Vec::new(),
         }
     }
 
@@ -143,6 +174,8 @@ impl TileTextureCache {
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.textures.clear();
+        self.coverage = TileCoverage::default();
+        self.vector_scratch.clear();
     }
 
     /// Paint visible slippy-map basemap tiles clipped to `rect`, uploading newly decoded tiles
@@ -156,15 +189,17 @@ impl TileTextureCache {
         style: BasemapStyle,
         tile_manager: &TileManager,
     ) {
-        if !style.is_raster_mode() || rect.width() < 2.0 || rect.height() < 2.0 {
+        if !style.is_raster_mode() || !valid_pane(rect) || rect.width() < 2.0 || rect.height() < 2.0
+        {
             return;
         }
 
         let painter = painter.with_clip_rect(rect);
         let bounds = rect_bounds(rect, camera);
-        let visible = TileManager::visible_tiles(&bounds, camera.zoom, style);
+        self.coverage.update(bounds, camera.zoom, style);
 
-        for (key, mx0, my0, mx1, my1) in visible {
+        for i in 0..self.coverage.raster.len() {
+            let (key, mx0, my0, mx1, my1) = self.coverage.raster[i];
             let p0 = merc_to_screen(rect, &bounds, mx0, my0);
             let p1 = merc_to_screen(rect, &bounds, mx1, my1);
             // Tiny +0.4 px overlap eliminates HiDPI subpixel tile seams while staying smooth during pan
@@ -248,30 +283,60 @@ impl TileTextureCache {
     }
 }
 
+/// Keep pane coordinates in the range where f32 resolves individual points.
+/// This also rules out overflow in rect sizes, midpoints and pixel snapping.
+pub(crate) fn valid_pane(rect: Rect) -> bool {
+    const LIMIT: f32 = (1 << f32::MANTISSA_DIGITS) as f32;
+    rect.is_positive()
+        && rect.min.x >= -LIMIT
+        && rect.min.y >= -LIMIT
+        && rect.max.x <= LIMIT
+        && rect.max.y <= LIMIT
+}
+
+const MAX_PANES: usize = PaneLayout::Quad.pane_count();
+
+/// Both layout and paint run every frame. Keep their short lists inline.
+#[derive(Default)]
+pub struct PaneList<T> {
+    items: [T; MAX_PANES],
+    len: usize,
+}
+
+impl<T> std::ops::Deref for PaneList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
 /// Compute non-overlapping screen rects for `Single`, `Dual`, or `Quad` pane layouts
 /// separated by crisp `PANE_DIVIDER_PX` obsidian dividers.
-pub fn compute_pane_rects(total_rect: Rect, layout: PaneLayout) -> Vec<Rect> {
+pub fn compute_pane_rects(total_rect: Rect, layout: PaneLayout) -> PaneList<Rect> {
     let w = total_rect.width();
     let h = total_rect.height();
     let split_min = PANE_DIVIDER_PX + 2.0;
-    if !total_rect.is_finite()
-        || !total_rect.size().is_finite()
+    if !valid_pane(total_rect)
         || w < 1.0
         || h < 1.0
         || (layout != PaneLayout::Single && w < split_min)
         || (layout == PaneLayout::Quad && h < split_min)
     {
-        return Vec::new();
+        return PaneList {
+            items: [Rect::ZERO; MAX_PANES],
+            len: 0,
+        };
     }
 
-    match layout {
-        PaneLayout::Single => vec![total_rect],
+    let items = match layout {
+        PaneLayout::Single => [total_rect; MAX_PANES],
         PaneLayout::Dual => {
             let half_w = ((w - PANE_DIVIDER_PX) * 0.5).max(1.0);
             let left = Rect::from_min_size(total_rect.min, vec2(half_w, h));
             let right_x = total_rect.left() + half_w + PANE_DIVIDER_PX;
             let right = Rect::from_min_max(pos2(right_x, total_rect.top()), total_rect.max);
-            vec![left, right]
+            [left, right, Rect::ZERO, Rect::ZERO]
         }
         PaneLayout::Quad => {
             let half_w = ((w - PANE_DIVIDER_PX) * 0.5).max(1.0);
@@ -289,12 +354,16 @@ pub fn compute_pane_rects(total_rect: Rect, layout: PaneLayout) -> Vec<Rect> {
                 pos2(total_rect.left() + half_w, total_rect.bottom()),
             );
             let br = Rect::from_min_max(pos2(x1, y1), total_rect.max);
-            vec![tl, tr, bl, br]
+            [tl, tr, bl, br]
         }
+    };
+    PaneList {
+        items,
+        len: layout.pane_count(),
     }
 }
 
-fn map_rects(rect: Rect, state: &UiState) -> Vec<Rect> {
+fn map_rects(rect: Rect, state: &UiState) -> PaneList<Rect> {
     let layout = match state.compare_mode {
         CompareMode::Off => state.layout,
         CompareMode::SideBySide => PaneLayout::Dual,
@@ -303,30 +372,31 @@ fn map_rects(rect: Rect, state: &UiState) -> Vec<Rect> {
     compute_pane_rects(rect, layout)
 }
 
-pub fn pane_sizes(rect: Rect, state: &UiState) -> Vec<(usize, (u32, u32))> {
+pub fn pane_sizes(rect: Rect, state: &UiState) -> PaneList<(usize, (u32, u32))> {
     let maps = map_rects(rect, state);
     texture_sizes(&maps, state)
 }
 
-fn texture_sizes(maps: &[Rect], state: &UiState) -> Vec<(usize, (u32, u32))> {
+fn texture_sizes(maps: &[Rect], state: &UiState) -> PaneList<(usize, (u32, u32))> {
     // The engine needs a slot for each source even while minimized. Swipe renders
     // both textures against the same full map, independent of curtain position.
-    (0..state.pane_count())
-        .map(|idx| {
-            let map_idx = if state.compare_mode == CompareMode::Swipe {
-                0
-            } else {
-                idx
-            };
-            let size = maps.get(map_idx).map_or((1, 1), |r| {
-                (
-                    r.width().round().max(1.0) as u32,
-                    r.height().round().max(1.0) as u32,
-                )
-            });
-            (idx, size)
-        })
-        .collect()
+    let len = state.pane_count();
+    let mut items = [(0, (1, 1)); MAX_PANES];
+    for (idx, slot) in items[..len].iter_mut().enumerate() {
+        let map_idx = if state.compare_mode == CompareMode::Swipe {
+            0
+        } else {
+            idx
+        };
+        let size = maps.get(map_idx).map_or((1, 1), |r| {
+            (
+                r.width().round().max(1.0) as u32,
+                r.height().round().max(1.0) as u32,
+            )
+        });
+        *slot = (idx, size);
+    }
+    PaneList { items, len }
 }
 
 fn boundary_item(boundary: &rs_arwen::MesoscaleBoundary) -> BoundaryOverlayItem<'_> {
@@ -358,16 +428,7 @@ fn storm_item(cell: &rs_arwen::TrackedStormCell) -> StormConeOverlayItem<'_> {
         },
         history_lat_lon: &cell.history_lat_lon,
         cone_polygon_lat_lon: &cell.cone_polygon_lat_lon,
-        forecast_rings: cell
-            .forecast_rings
-            .iter()
-            .map(|ring| StormConeRing {
-                lead_minutes: ring.lead_minutes,
-                lat: ring.lat,
-                lon: ring.lon,
-                radius_km: ring.radius_km,
-            })
-            .collect(),
+        forecast_rings: &cell.forecast_rings,
     }
 }
 
@@ -443,7 +504,7 @@ fn step_camera_fly_to(ctx: &egui::Context, camera: &mut MercatorCamera) {
 
 /// Render the synchronized 1 / 2 / 4-pane RadarScope Pro slippy-map viewport.
 ///
-/// Returns `Vec<(pane_index, (width_px, height_px))>` so the CUDA/CPU renderer can size each
+/// Returns `(pane_index, (width_px, height_px))` entries so the CUDA/CPU renderer can size each
 /// visible pane texture cleanly, and pushes user-triggered actions into `commands`.
 pub fn draw_multi_pane_viewport(
     ui: &mut egui::Ui,
@@ -451,7 +512,7 @@ pub fn draw_multi_pane_viewport(
     tile_cache: &mut TileTextureCache,
     input: &PaneRenderInput<'_>,
     commands: &mut Vec<UiCommand>,
-) -> Vec<(usize, (u32, u32))> {
+) -> PaneList<(usize, (u32, u32))> {
     let total_rect = ui.available_rect_before_wrap();
     let pane_rects = map_rects(total_rect, state);
     let sizes = texture_sizes(&pane_rects, state);
@@ -481,7 +542,7 @@ pub fn draw_multi_pane_viewport(
 
     // Pass 1: Process canvas pointer interactions across panes so shared camera & hover_lat_lon
     // are 100% synchronized across ALL panes on this exact frame!
-    let mut pane_responses = Vec::with_capacity(visible_count);
+    let mut pane_responses = [const { None }; MAX_PANES];
     let mut hover = None;
     let mut manual_navigation = false;
     let probe_enabled = state.cursor_probe_enabled
@@ -491,7 +552,11 @@ pub fn draw_multi_pane_viewport(
 
     for (pane_idx, &pane_rect) in pane_rects.iter().enumerate() {
         let pane_id = ui.id().with(("rs_viewport_pane", pane_idx));
-        let resp = ui.interact(pane_rect, pane_id, Sense::click_and_drag());
+        let resp = pane_responses[pane_idx].insert(ui.interact(
+            pane_rect,
+            pane_id,
+            Sense::click_and_drag(),
+        ));
         manual_navigation |= resp.dragged() || resp.drag_stopped();
         // Register after the canvas so the divider wins hit-testing and captures
         // the whole drag, including motion outside its initial 28-point strip.
@@ -510,17 +575,15 @@ pub fn draw_multi_pane_viewport(
                 || handle.drag_stopped_by(PointerButton::Primary)
             {
                 manual_navigation = true;
-                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos().filter(|p| p.is_finite()) {
                     state.compare_swipe_pos =
                         ((pos.x - pane_rect.left()) / pane_rect.width()).clamp(0.05, 0.95);
                     split_x = pane_rect.left() + pane_rect.width() * state.compare_swipe_pos;
                 }
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-                pane_responses.push(resp);
                 continue;
             }
             if handle.hovered() {
-                pane_responses.push(resp);
                 continue;
             }
         }
@@ -589,7 +652,6 @@ pub fn draw_multi_pane_viewport(
                     state.rhi_drawing = false;
                 }
             }
-            pane_responses.push(resp);
             continue;
         }
 
@@ -647,8 +709,6 @@ pub fn draw_multi_pane_viewport(
         if resp.clicked_by(PointerButton::Secondary) && state.ruler.active {
             state.ruler.clear();
         }
-
-        pane_responses.push(resp);
     }
 
     if manual_navigation {
@@ -684,7 +744,7 @@ pub fn draw_multi_pane_viewport(
     };
 
     // Pass 2: Paint every pane in exact RadarScope layering order + handle site/warning click targets
-    let ctx = ui.ctx().clone();
+    let ctx = ui.ctx();
     let mut left = total_rect;
     left.max.x = split_x;
     let mut right = total_rect;
@@ -715,7 +775,15 @@ pub fn draw_multi_pane_viewport(
     } else {
         Vec::new()
     };
-    for (pane_idx, (&pane_rect, resp)) in pane_rects.iter().zip(&pane_responses).enumerate() {
+    // Synchronized panes of equal size share one set of decoded tiles for this pass.
+    let use_vector_tiles = state.overlays.show_basemap && input.basemap_style.is_vector_tile_mode();
+    let mut vector_size = None;
+    let mut vector_tiles = std::mem::take(&mut tile_cache.vector_scratch);
+    for (pane_idx, (&pane_rect, resp)) in pane_rects
+        .iter()
+        .zip(pane_responses.iter().flatten())
+        .enumerate()
+    {
         let pane_data = input.pane(pane_idx, state);
         let model_side = !state.comparing() || swipe || pane_idx == 1;
         let show_meso = state.meso.enabled && model_side;
@@ -737,40 +805,35 @@ pub fn draw_multi_pane_viewport(
         let pane_painter = ui.painter().with_clip_rect(pane_rect);
         pane_painter.rect_filled(pane_rect, 0.0, BG_CANVAS);
 
-        let bounds = rect_bounds(pane_rect, &state.camera);
-        let use_vector_tiles =
-            state.overlays.show_basemap && input.basemap_style.is_vector_tile_mode();
-        let vector_tiles = if use_vector_tiles {
-            VectorTileManager::visible_vector_tiles(&bounds, state.camera.zoom)
-                .into_iter()
-                .filter_map(|k| input.vector_tile_manager.get_or_request(k))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let has_vector_tiles = use_vector_tiles && !vector_tiles.is_empty();
+        if use_vector_tiles && vector_size != Some(pane_rect.size()) {
+            vector_size = Some(pane_rect.size());
+            let bounds = rect_bounds(pane_rect, &state.camera);
+            tile_cache
+                .coverage
+                .update(bounds, state.camera.zoom, input.basemap_style);
+            vector_tiles.clear();
+            vector_tiles.extend(
+                tile_cache
+                    .coverage
+                    .vector
+                    .iter()
+                    .filter_map(|&k| input.vector_tile_manager.get_or_request(k)),
+            );
+        }
+        let has_vector_tiles = !vector_tiles.is_empty();
 
         // 1. Basemap underlay (under radar sweep)
-        if state.overlays.show_basemap {
-            if input.basemap_style.is_vector_tile_mode() {
-                if !vector_tiles.is_empty() {
-                    draw_vector_basemap_underlay(
-                        &pane_painter,
-                        pane_rect,
-                        &state.camera,
-                        &vector_tiles,
-                    );
-                }
-            } else if input.basemap_style.is_raster_mode() {
-                tile_cache.draw_basemap_tiles(
-                    &ctx,
-                    &pane_painter,
-                    pane_rect,
-                    &state.camera,
-                    input.basemap_style,
-                    input.tile_manager,
-                );
-            }
+        if has_vector_tiles {
+            draw_vector_basemap_underlay(&pane_painter, pane_rect, &state.camera, &vector_tiles);
+        } else if state.overlays.show_basemap && input.basemap_style.is_raster_mode() {
+            tile_cache.draw_basemap_tiles(
+                ctx,
+                &pane_painter,
+                pane_rect,
+                &state.camera,
+                input.basemap_style,
+                input.tile_manager,
+            );
         }
 
         if show_meso && let Some((texture, bounds)) = input.meso_fill {
@@ -1011,6 +1074,10 @@ pub fn draw_multi_pane_viewport(
         }
     }
 
+    // Reuse the buffer without pinning decoded tiles outside the manager's LRU.
+    vector_tiles.clear();
+    tile_cache.vector_scratch = vector_tiles;
+
     // Paint after click handling so the focus accent moves on the same frame.
     if visible_count > 1 {
         draw_pane_dividers(ui.painter(), total_rect, &pane_rects, state.active_pane);
@@ -1126,7 +1193,7 @@ pub fn draw_multi_pane_viewport(
     let empty_sim = state.comparing() && input.sim_count == 0 && input.sim_frame.is_none();
     let needs_space = state.active_tactical_layer.is_some() || empty_sim;
     let mut occupied = Vec::new();
-    for &(idx, _) in &sizes {
+    for &(idx, _) in sizes.iter() {
         let map_idx = if swipe { 0 } else { idx };
         let Some(&pane_rect) = pane_rects.get(map_idx) else {
             continue;
@@ -1225,7 +1292,7 @@ pub fn draw_multi_pane_viewport(
 
     if probe_enabled
         && let Some((idx, pos)) = hover
-        && let Some(resp) = pane_responses.get(idx)
+        && let Some(resp) = &pane_responses[idx]
         && resp.hovered()
         && !resp.dragged()
         && !resp.drag_stopped()
@@ -2208,6 +2275,9 @@ pub(crate) fn radar_destination_rect(
     camera: &MercatorCamera,
     rendered_bounds: Option<ViewportBounds>,
 ) -> Rect {
+    if !valid_pane(pane_rect) {
+        return Rect::ZERO;
+    }
     let Some(rb) = rendered_bounds else {
         return pane_rect;
     };
@@ -2224,7 +2294,12 @@ pub(crate) fn radar_destination_rect(
     let cur = rect_bounds(pane_rect, camera);
     let p0 = merc_to_screen(pane_rect, &cur, rb.mx_min, rb.my_min);
     let p1 = merc_to_screen(pane_rect, &cur, rb.mx_max, rb.my_max);
-    Rect::from_min_max(p0, p1)
+    let dest = Rect::from_min_max(p0, p1);
+    if dest.is_finite() && dest.size().is_finite() && dest.center().is_finite() {
+        dest
+    } else {
+        pane_rect
+    }
 }
 
 /// Floating product selector with tilt or volume metadata.
@@ -2689,7 +2764,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut sizes = Vec::new();
+            let mut sizes = PaneList::default();
             let out = ctx.run_ui(raw, |ui| {
                 let input = PaneRenderInput {
                     panes: &panes,
@@ -2758,7 +2833,7 @@ mod tests {
         let (sizes, clips, labels) = tick(&mut state, vec![]);
         let strip_count = |labels: &[String]| labels.iter().filter(|s| s.contains("CSI35")).count();
         assert_eq!(strip_count(&labels), 1);
-        assert_eq!(sizes, [(0, (479, 540)), (1, (479, 540))]);
+        assert_eq!(*sizes, [(0, (479, 540)), (1, (479, 540))]);
         assert!(labels.iter().any(|s| s == "OBS · KTLX · 18:00Z"));
         assert!(labels.iter().any(|s| s == "SIM · ArWen · 18:02Z · Δ+2m"));
         let [obs, sim, meso] = clips;
@@ -2783,7 +2858,7 @@ mod tests {
         state.compare_mode = CompareMode::Swipe;
         let (sizes, clips, labels) = tick(&mut state, vec![]);
         assert_eq!(strip_count(&labels), 1);
-        assert_eq!(sizes, [(0, (960, 540)), (1, (960, 540))]);
+        assert_eq!(*sizes, [(0, (960, 540)), (1, (960, 540))]);
         let [obs, sim, meso] = clips;
         assert_eq!(obs.first().unwrap().right(), 480.);
         assert_eq!(sim.first().unwrap().left(), 480.);
@@ -3712,6 +3787,35 @@ mod tests {
     }
 
     #[test]
+    fn tile_coverage_reuses_stationary_keys_and_tracks_view_changes() {
+        let mut coverage = TileCoverage::default();
+        let mut camera = MercatorCamera::default();
+        let bounds = camera.viewport_bounds(800.0, 600.0);
+        let style = BasemapStyle::OpenFreeMapVector;
+        coverage.update(bounds, camera.zoom, style);
+        assert!(!coverage.vector.is_empty());
+        let keys = coverage.vector.as_ptr();
+        coverage.update(bounds, camera.zoom, style);
+        assert_eq!(coverage.vector.as_ptr(), keys);
+
+        camera.pan_by_pixels(600.0, 0.0);
+        let moved = camera.viewport_bounds(800.0, 600.0);
+        coverage.update(moved, camera.zoom, style);
+        assert_eq!(
+            coverage.vector,
+            VectorTileManager::visible_vector_tiles(&moved, camera.zoom)
+        );
+        for style in [BasemapStyle::EsriImagery, BasemapStyle::EsriDarkGray] {
+            coverage.update(moved, camera.zoom, style);
+            assert!(coverage.vector.is_empty());
+            assert_eq!(
+                coverage.raster,
+                TileManager::visible_tiles(&moved, camera.zoom, style)
+            );
+        }
+    }
+
+    #[test]
     fn minimized_maps_preserve_all_renderer_slots_including_swipe() {
         for compare_mode in [
             CompareMode::Off,
@@ -3728,6 +3832,9 @@ mod tests {
                     Rect::ZERO,
                     Rect::NOTHING,
                     Rect::EVERYTHING,
+                    Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(800.0, 600.0)),
+                    Rect::from_min_max(pos2(-f32::MAX, 0.0), pos2(f32::MAX, 600.0)),
+                    Rect::from_min_max(pos2(0.0, f32::MAX * 0.75), pos2(800.0, f32::MAX)),
                     Rect::from_min_size(Pos2::ZERO, vec2(0.0, 400.0)),
                     Rect::from_min_size(Pos2::ZERO, vec2(400.0, 0.0)),
                 ] {
@@ -3736,7 +3843,8 @@ mod tests {
                     assert_eq!(sizes.len(), state.pane_count());
                     assert!(
                         sizes
-                            .into_iter()
+                            .iter()
+                            .copied()
                             .enumerate()
                             .all(|(i, slot)| slot == (i, (1, 1)))
                     );
@@ -3750,10 +3858,10 @@ mod tests {
         let total = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
 
         let single = compute_pane_rects(total, PaneLayout::Single);
-        assert_eq!(single, [total]);
+        assert_eq!(*single, [total]);
 
         let dual = compute_pane_rects(total, PaneLayout::Dual);
-        let [left, right]: [Rect; 2] = dual.try_into().unwrap();
+        let [left, right]: [Rect; 2] = dual[..].try_into().unwrap();
         assert!(!left.intersects(right));
         assert!((left.width() - right.width()).abs() < 1.0);
         assert!((right.left() - left.right() - PANE_DIVIDER_PX).abs() < 1e-3);
@@ -3764,6 +3872,20 @@ mod tests {
             for (j, &b) in quad.iter().enumerate().skip(i + 1) {
                 assert!(!a.intersects(b), "quad panes {i} and {j} overlap");
             }
+        }
+    }
+
+    #[test]
+    fn radar_destination_rejects_invalid_panes_and_overflowing_projections() {
+        let cam = MercatorCamera::default();
+        let pane = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut bounds = rect_bounds(pane, &cam);
+        for rect in [Rect::ZERO, Rect::NOTHING, Rect::EVERYTHING, Rect::NAN] {
+            assert_eq!(radar_destination_rect(rect, &cam, Some(bounds)), Rect::ZERO);
+        }
+        for max in [f64::MAX, f64::INFINITY, f64::NAN] {
+            bounds.mx_max = max;
+            assert_eq!(radar_destination_rect(pane, &cam, Some(bounds)), pane);
         }
     }
 

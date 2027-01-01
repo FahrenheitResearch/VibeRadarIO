@@ -13,6 +13,7 @@ use rs_core::{
     SharpHazardType, SharpHodographMetrics, SharpLevel, SharpParcelKind, SharpParcelTrace,
     SharpSoundingAnalysis,
 };
+use std::sync::LazyLock;
 
 const PLOT_BG: Color32 = Color32::from_rgb(5, 8, 15);
 const PLOT_RADIUS: f32 = 8.;
@@ -64,6 +65,56 @@ fn dashed(p: &Painter, pts: &[Pos2], stroke: Stroke, dash: f32) {
 #[derive(Clone, Copy)]
 struct Skew(Rect);
 
+// The thermodynamic grid is independent of station, probe, and window size.
+// Integrate once in unit coordinates and project into the current plot on resize.
+struct SkewGrid {
+    dry: Vec<Vec<Pos2>>,
+    moist: Vec<Vec<Pos2>>,
+    mixing: Vec<Vec<Pos2>>,
+}
+
+static SKEW_GRID: LazyLock<SkewGrid> = LazyLock::new(|| {
+    let skew = Skew(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.)));
+    let pressures: [f32; 81] = std::array::from_fn(|i| 1050.0 * 10.5_f32.powf(-(i as f32) / 80.0));
+    let dry = (230..=460)
+        .step_by(10)
+        .map(|theta| {
+            pressures
+                .iter()
+                .map(|&h| skew.point(h, theta as f32 * (h / 1000.).powf(0.2857) - 273.15))
+                .collect()
+        })
+        .collect();
+    let moist = (-10..=40)
+        .step_by(5)
+        .map(|base| {
+            let mut t = base as f32 + 273.15;
+            let mut line = Vec::with_capacity(pressures.len());
+            line.push(skew.point(pressures[0], base as f32));
+            for pair in pressures.windows(2) {
+                let dl = (pair[1] / pair[0]).ln();
+                let mid = t + 0.5 * dl * moist_slope(pair[0], t);
+                t += dl * moist_slope((pair[0] * pair[1]).sqrt(), mid);
+                line.push(skew.point(pair[1], t - 273.15));
+            }
+            line
+        })
+        .collect();
+    let mixing = MIXING_RATIOS
+        .into_iter()
+        .map(|w| {
+            pressures
+                .iter()
+                .copied()
+                .take_while(|&h| h > 600.)
+                .chain([600.])
+                .map(|h| skew.mixing_point(h, w))
+                .collect()
+        })
+        .collect();
+    SkewGrid { dry, moist, mixing }
+});
+
 impl Skew {
     fn y(self, pressure: f32) -> f32 {
         self.0.top() + self.0.height() * (pressure / 100.0).ln() / 10.5_f32.ln()
@@ -94,42 +145,34 @@ impl Skew {
             ACCENT_VIOLET.gamma_multiply(0.085),
             Stroke::NONE,
         ));
-        // Sample in log pressure so curves stay smooth near the tropopause.
-        let pressures: [f32; 81] =
-            std::array::from_fn(|i| 1050.0 * 10.5_f32.powf(-(i as f32) / 80.0));
-        for theta in (230..=460).step_by(10) {
-            let line = pressures
-                .iter()
-                .map(|&h| self.point(h, theta as f32 * (h / 1000.).powf(0.2857) - 273.15))
-                .collect();
-            grid.add(Shape::line(line, (0.8, ACCENT_AMBER.gamma_multiply(0.13))));
-        }
-        for base in (-10..=40).step_by(5) {
-            let mut t = base as f32 + 273.15;
-            let mut line = vec![self.point(pressures[0], base as f32)];
-            for pair in pressures.windows(2) {
-                let dl = (pair[1] / pair[0]).ln();
-                let mid = t + 0.5 * dl * moist_slope(pair[0], t);
-                t += dl * moist_slope((pair[0] * pair[1]).sqrt(), mid);
-                line.push(self.point(pair[1], t - 273.15));
-            }
-            dashed(
-                &grid,
-                &line,
-                Stroke::new(0.85, ACCENT_CYAN.gamma_multiply(0.21)),
-                4.,
+        let project = |pt: &Pos2| r.min + pt.to_vec2() * r.size();
+        for curve in &SKEW_GRID.dry {
+            grid.line(
+                curve.iter().map(project).collect(),
+                (0.8, ACCENT_AMBER.gamma_multiply(0.13)),
             );
         }
-        for w in MIXING_RATIOS {
-            let mut line: Vec<_> = pressures
-                .iter()
-                .copied()
-                .take_while(|&h| h > 600.)
-                .map(|h| self.mixing_point(h, w))
-                .collect();
-            line.push(self.mixing_point(600., w));
-            dashed(&grid, &line, Stroke::new(1., DEW.gamma_multiply(0.45)), 2.5);
+        let mut line = Vec::new();
+        let mut dashes = Vec::new();
+        for (curves, stroke, dash) in [
+            (
+                &SKEW_GRID.moist,
+                Stroke::new(0.85, ACCENT_CYAN.gamma_multiply(0.21)),
+                4.,
+            ),
+            (
+                &SKEW_GRID.mixing,
+                Stroke::new(1., DEW.gamma_multiply(0.45)),
+                2.5,
+            ),
+        ] {
+            for curve in curves {
+                line.clear();
+                line.extend(curve.iter().map(project));
+                Shape::dashed_line_many(&line, stroke, dash, dash * 0.65, &mut dashes);
+            }
         }
+        grid.extend(dashes);
         for h in [100, 200, 300, 400, 500, 600, 700, 800, 850, 900, 1000] {
             let y = self.y(h as f32);
             let major = matches!(h, 200 | 300 | 500 | 700 | 850 | 1000);
@@ -193,6 +236,9 @@ fn moist_slope(h: f32, k: f32) -> f32 {
 
 // Wind points downwind in screen coordinates. Staff extends toward its source.
 fn barb(p: &Painter, origin: Pos2, wind: Vec2, southern: bool) {
+    if !origin.is_finite() || wind.abs().max_elem() > 1000. || !wind.is_finite() {
+        return;
+    }
     let units = (wind.length() / 5.).round() as u32;
     let stroke = Stroke::new(1.15, TEXT_PRIMARY);
     if units == 0 {
@@ -422,14 +468,18 @@ fn controls(
         }
     }
     let meta = bar.available_rect_before_wrap().shrink2(vec2(4., 0.));
-    let coords = format!(
-        "{:.2}{} {:.2}{} | {}",
-        a.lat.abs(),
-        if a.lat < 0. { "S" } else { "N" },
-        a.lon.abs(),
-        if a.lon < 0. { "W" } else { "E" },
-        a.valid_utc
-    );
+    let coords = if (-90.0..=90.0).contains(&a.lat) && (-180.0..=180.0).contains(&a.lon) {
+        format!(
+            "| {:.2}{} {:.2}{} | {}",
+            a.lat.abs(),
+            if a.lat < 0. { "S" } else { "N" },
+            a.lon.abs(),
+            if a.lon < 0. { "W" } else { "E" },
+            a.valid_utc
+        )
+    } else {
+        format!("| {}", a.valid_utc)
+    };
     let source = format!("SHARPPYRS // {} {}", a.station_label, a.source_label);
     let p = ui.painter_at(meta);
     let name = text(
@@ -444,13 +494,15 @@ fn controls(
         &p,
         meta.left_center() + vec2(0., 8.),
         Align2::LEFT_CENTER,
-        format!("| {coords}"),
+        &coords,
         11.,
         ACCENT_CYAN,
     );
     if name.width().max(info.width()) > meta.width() {
         ui.interact(meta, ui.id().with("metadata"), Sense::hover())
-            .on_hover_text(format!("{source} | {coords}"));
+            .on_hover_ui(|ui| {
+                ui.label(format!("{source} {coords}"));
+            });
     }
     let event = if close {
         SharpUiAction::Close
@@ -530,26 +582,49 @@ fn at_height(levels: &[SharpLevel], z: f32) -> Option<SharpLevel> {
         return Some(*b);
     }
     let a = levels.get(i.checked_sub(1)?)?;
-    let f = (z - a.z_agl_m) / (b.z_agl_m - a.z_agl_m);
+    let dz = b.z_agl_m - a.z_agl_m;
+    if !dz.is_finite() || dz <= 0. || !(a.z_agl_m..=b.z_agl_m).contains(&z) {
+        return None;
+    }
+    let f = (z - a.z_agl_m) / dz;
+    // Missing pressure must not erase an otherwise valid wind, or vice versa.
+    let pressure = if a.p_hpa.is_finite() && b.p_hpa.is_finite() && a.p_hpa > 0. && b.p_hpa > 0. {
+        a.p_hpa * (b.p_hpa / a.p_hpa).powf(f)
+    } else {
+        f32::NAN
+    };
+    let wind = match (level_wind(a), level_wind(b)) {
+        (Some(u), Some(v)) => u + (v - u) * f,
+        _ => Vec2::splat(f32::NAN),
+    };
     Some(SharpLevel {
         z_agl_m: z,
-        p_hpa: a.p_hpa * (b.p_hpa / a.p_hpa).powf(f),
-        u_kt: egui::lerp(a.u_kt..=b.u_kt, f),
-        v_kt: egui::lerp(a.v_kt..=b.v_kt, f),
+        p_hpa: pressure,
+        u_kt: wind.x,
+        v_kt: -wind.y,
         ..Default::default()
     })
 }
 
 fn env_temp(levels: &[SharpLevel], h: f32, virtual_t: bool) -> Option<f32> {
-    let temp = |l: &SharpLevel| if virtual_t { l.tv_c } else { l.t_c };
+    if !visible_pressure(h) {
+        return None;
+    }
+    let temp = |l: &SharpLevel| {
+        let t = if virtual_t { l.tv_c } else { l.t_c };
+        (t.abs() <= 200.).then_some(t)
+    };
     let i = levels.partition_point(|l| l.p_hpa > h);
     let b = levels.get(i)?;
     if b.p_hpa == h {
-        return Some(temp(b));
+        return temp(b);
     }
     let a = levels.get(i.checked_sub(1)?)?;
+    if !a.p_hpa.is_finite() || b.p_hpa <= 0. || !(b.p_hpa..a.p_hpa).contains(&h) {
+        return None;
+    }
     let f = (h / a.p_hpa).ln() / (b.p_hpa / a.p_hpa).ln();
-    Some(egui::lerp(temp(a)..=temp(b), f))
+    Some(egui::lerp(temp(a)?..=temp(b)?, f))
 }
 
 // Two translucent shoulders leave a narrow, saturated core at any zoom.
@@ -1207,7 +1282,7 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             critical_arc(p, sfc, half, rm);
         }
     }
-    let mut occupied = Vec::new();
+    let mut occupied = Vec::with_capacity(levels.len() + BANDS.len() + motions.len() + 5);
     for pair in levels.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
         let (Some(va), Some(vb)) = (level_wind(a), level_wind(b)) else {
@@ -1253,7 +1328,8 @@ fn hodograph(p: &Painter, r: Rect, a: &SharpSoundingAnalysis, probe: Option<&Sha
             .map(|pt| Rect::from_center_size(pt, Vec2::splat(6.))),
     );
     let badge = map.badge_rect(plot, &occupied);
-    let mut reserved = vec![badge.expand(2.)];
+    let mut reserved = Vec::with_capacity(1 + 8 + motions.len() + heights.len());
+    reserved.push(badge.expand(2.));
     map.axis_labels(p, plot, &mut reserved);
     for (name, v, color) in motions {
         let Some(v) = v else {
@@ -1353,10 +1429,12 @@ fn efficiency_badge(ui: &egui::Ui, slot: Rect, ecape: f32, sbcape: f32) {
         ui.id().with("entrainment_efficiency"),
         Sense::hover(),
     )
-    .on_hover_text(format!(
-        "Entrainment Efficiency\nECAPE / SBCAPE  {}",
-        pct.map_or_else(|| "unavailable".into(), |v| format!("{v:.1}%"))
-    ));
+    .on_hover_ui(|ui| {
+        ui.label(format!(
+            "Entrainment Efficiency\nECAPE / SBCAPE  {}",
+            pct.map_or_else(|| "unavailable".into(), |v| format!("{v:.1}%"))
+        ));
+    });
 }
 
 fn matrix(ui: &egui::Ui, r: Rect, a: &SharpSoundingAnalysis, selected: SharpParcelKind) {
@@ -2114,6 +2192,40 @@ mod tests {
             a.sb_parcel.cape_jkg = invalid;
             locate(&screen.frame(&a, vec![]), "--");
         }
+    }
+
+    #[test]
+    fn invalid_coordinates_are_omitted_without_hiding_valid_time() {
+        let mut a = supercell();
+        a.lat = f64::NAN;
+        a.lon = f64::INFINITY;
+        let out = Screen::new().render(&a);
+        locate(&out, &format!("| {}", a.valid_utc));
+        for shape in out.shapes {
+            if let Shape::Text(text) = shape.shape {
+                assert!(!text.galley.text().contains("NaN"));
+                assert!(!text.galley.text().contains("inf"));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_interpolation_endpoints_do_not_create_false_samples() {
+        let mut a = supercell();
+        let levels = &mut a.levels[..2];
+        levels[0].t_c = f32::MAX;
+        levels[1].t_c = f32::MIN;
+        levels[0].u_kt = f32::MAX;
+        levels[1].u_kt = f32::MIN;
+        assert!(env_temp(levels, 975., false).is_none());
+        assert!(env_temp(levels, 975., true).is_some());
+        let middle = at_height(levels, 250.).unwrap();
+        assert!(level_wind(&middle).is_none());
+        assert!(visible_pressure(middle.p_hpa));
+        levels[1].z_agl_m = f32::INFINITY;
+        assert!(at_height(levels, 250.).is_none());
+        levels[1].p_hpa = 0.;
+        assert!(env_temp(levels, 975., true).is_none());
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Dual-polarization detections anchored to a single Web Mercator map pane.
 
+use std::fmt::{Arguments, Write as _};
+
 use egui::emath::GuiRounding;
 use egui::epaint::RectShape;
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::{LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 use rs_core::MercatorCamera;
 
@@ -64,15 +66,14 @@ fn draw_column(painter: &Painter, p: Pos2) {
         Stroke::new(2.0, VIOLET),
     ));
     let scale = painter.pixels_per_point();
+    let tick_halo = Stroke::new(4.0 / scale, HALO);
+    let tick_ink = Stroke::new(2.0 / scale, VIOLET.lerp_to_gamma(TEXT, 0.45));
     for axis in [x, -x, y, -y] {
         let dir = axis.normalized();
         let tick =
             [p + axis + dir * 2.0, p + axis + dir * 7.0].map(|point| point.round_to_pixels(scale));
-        painter.line_segment(tick, Stroke::new(4.0 / scale, HALO));
-        painter.line_segment(
-            tick,
-            Stroke::new(2.0 / scale, VIOLET.lerp_to_gamma(TEXT, 0.45)),
-        );
+        painter.line_segment(tick, tick_halo);
+        painter.line_segment(tick, tick_ink);
     }
     let tip = p - vec2(0.0, 4.0);
     let ink = Stroke::new(2.0, AMBER);
@@ -83,21 +84,23 @@ fn draw_column(painter: &Painter, p: Pos2) {
     ));
 }
 
-fn draw_debris(painter: &Painter, p: Pos2, phase: f32, accent: Color32) {
+fn debris_pings(phase: f32) -> [(f32, Stroke, Stroke); 2] {
     // Each ping fades to zero with zero slope before its radius resets.
-    for t in [phase, (phase + 0.5).fract()] {
+    [phase, (phase + 0.5).fract()].map(|t| {
         let radius = 9.0 + 10.0 * t;
         let envelope = (std::f32::consts::PI * t).sin().powi(2);
-        painter.circle_stroke(
-            p,
+        (
             radius,
             Stroke::new(3.5, CRIMSON.gamma_multiply(0.14 * envelope)),
-        );
-        painter.circle_stroke(
-            p,
-            radius,
             Stroke::new(1.25, CRIMSON.gamma_multiply(0.85 * envelope)),
-        );
+        )
+    })
+}
+
+fn draw_debris(painter: &Painter, p: Pos2, pings: &[(f32, Stroke, Stroke)], accent: Color32) {
+    for &(radius, glow, ink) in pings {
+        painter.circle_stroke(p, radius, glow);
+        painter.circle_stroke(p, radius, ink);
     }
     painter.circle(p, 7.0, GLASS, Stroke::new(2.0, accent));
     painter.circle_filled(p, 3.0, accent.lerp_to_gamma(TEXT, 0.55));
@@ -184,17 +187,13 @@ pub fn draw_dualpol_map_badges(
     if !clip.is_positive() {
         return;
     }
+    let bounds =
+        camera.viewport_bounds(viewport_rect.width().into(), viewport_rect.height().into());
     let project = |lat: f64, lon: f64| {
         if !lat.is_finite() || !lon.is_finite() {
             return None;
         }
-        let (x, y) = camera.lat_lon_to_screen(
-            lat,
-            lon,
-            viewport_rect.width().into(),
-            viewport_rect.height().into(),
-        );
-        let p = viewport_rect.min + vec2(x, y);
+        let p = crate::overlays::lat_lon_to_pos(viewport_rect, &bounds, lat, lon);
         clip.contains(p).then_some(p)
     };
     let debris: Vec<_> = tds_list
@@ -210,24 +209,38 @@ pub fn draw_dualpol_map_badges(
 
     // Reserve every fix before placing any label. The maximum ring excursion
     // stays reserved throughout the pulse so the text never jumps.
-    let mut placed_rects: Vec<_> = debris
-        .iter()
-        .map(|(p, _)| *p)
-        .chain(columns.iter().map(|(p, _)| *p))
-        .map(|p| Rect::from_center_size(p, Vec2::splat(2.0 * MARKER_RADIUS)))
-        .collect();
-    let mut labels = Vec::new();
-    let mut place = |p: Pos2, loft: Option<f32>, values: String| {
+    let visible = debris.len() + columns.len();
+    let mut placed_rects = Vec::with_capacity(2 * visible);
+    placed_rects.extend(
+        debris
+            .iter()
+            .map(|(p, _)| *p)
+            .chain(columns.iter().map(|(p, _)| *p))
+            .map(|p| Rect::from_center_size(p, Vec2::splat(2.0 * MARKER_RADIUS))),
+    );
+    let mut labels = Vec::with_capacity(visible);
+    let mut place = |p: Pos2, loft: Option<f32>, values: Arguments<'_>| {
         let alert = loft.is_some();
         let name = if alert { "TDS " } else { "ZDR COL " };
         let accent = loft.map_or(VIOLET, loft_color);
         let font = FontId::monospace(12.0);
-        let mut job = LayoutJob::simple_singleline(
-            name.into(),
-            font.clone(),
-            accent.lerp_to_gamma(TEXT, 0.45),
+        let mut job = LayoutJob {
+            text: String::with_capacity(32),
+            sections: Vec::with_capacity(2),
+            break_on_newline: false,
+            ..Default::default()
+        };
+        job.append(
+            name,
+            0.0,
+            TextFormat::simple(font.clone(), accent.lerp_to_gamma(TEXT, 0.45)),
         );
-        job.append(&values, 0.0, TextFormat::simple(font, TEXT));
+        job.text.write_fmt(values).expect("writing to a String");
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: name.len()..job.text.len(),
+            format: TextFormat::simple(font, TEXT),
+        });
         let galley = painter.layout_job(job);
         let size = galley.size() + vec2(if alert { 25.0 } else { 20.0 }, 9.0);
         if let Some(rect) = label_rect(&painter, p, size, &placed_rects) {
@@ -243,14 +256,14 @@ pub fn draw_dualpol_map_badges(
         place(
             p,
             Some(d.debris_top_km),
-            format!("{:.1}km LOFT · CC {:.2}", d.debris_top_km, d.min_cc),
+            format_args!("{:.1}km LOFT · CC {:.2}", d.debris_top_km, d.min_cc),
         );
     }
     for &(p, c) in &columns {
         place(
             p,
             None,
-            format!("{:+.1}km · {:.1}dB", c.depth_above_0c_km, c.peak_zdr_db),
+            format_args!("{:+.1}km · {:.1}dB", c.depth_above_0c_km, c.peak_zdr_db),
         );
     }
     for (p, _) in columns {
@@ -263,8 +276,9 @@ pub fn draw_dualpol_map_badges(
         } else {
             0.0
         };
+        let pings = debris_pings(phase);
         for (p, d) in debris {
-            draw_debris(&painter, p, phase, loft_color(d.debris_top_km));
+            draw_debris(&painter, p, &pings, loft_color(d.debris_top_km));
         }
     }
     for (rect, galley, accent, alert) in labels {

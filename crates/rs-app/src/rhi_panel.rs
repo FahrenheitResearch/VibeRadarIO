@@ -133,8 +133,14 @@ pub fn draw_rhi_dock_with_context<'a>(
             image: None,
         });
     }
-    let baseline =
-        line.map(|l| haversine_bearing_km(l.start_lat, l.start_lon, l.end_lat, l.end_lon));
+    let baseline = line
+        .filter(|l| {
+            (-90.0..=90.0).contains(&l.start_lat)
+                && (-90.0..=90.0).contains(&l.end_lat)
+                && (-180.0..=180.0).contains(&l.start_lon)
+                && (-180.0..=180.0).contains(&l.end_lon)
+        })
+        .map(|l| haversine_bearing_km(l.start_lat, l.start_lon, l.end_lat, l.end_lon));
     let mut action = RhiPanelAction::default();
     egui::Panel::bottom("viberadar_rhi_dock")
         .frame(glass_frame(RADIUS_CARD, true).inner_margin(egui::Margin::symmetric(9, 6)))
@@ -145,6 +151,9 @@ pub fn draw_rhi_dock_with_context<'a>(
         .max_size(460.0)
         .show_inside(ui, |ui| {
             let before = *params;
+            if !(1.0..=rs_core::VOL3D_HEIGHT_KM).contains(&params.max_height_km) {
+                params.max_height_km = CrossSectionParams::default().max_height_km;
+            }
 
             ui.spacing_mut().item_spacing = vec2(7.0, 4.0);
             let wide = ui.available_width() >= 1320.0;
@@ -172,7 +181,9 @@ pub fn draw_rhi_dock_with_context<'a>(
                         format!("A–B  {km:.1} km  ·  {bearing:.1}°"),
                         TEXT_SECONDARY,
                     ))
-                    .on_hover_text(format!("{:.1} mi", km / 1.609_344));
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("{:.1} mi", km / 1.609_344));
+                    });
                 }
                 if wide {
                     slice_controls(ui, params);
@@ -180,7 +191,7 @@ pub fn draw_rhi_dock_with_context<'a>(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     action.close_requested = pill_button(ui, "Close", false, ACCENT_CYAN).clicked();
                     action.redraw_line_requested =
-                        pill_button(ui, "Redraw line", line.is_none(), ACCENT_CYAN)
+                        pill_button(ui, "Redraw line", baseline.is_none(), ACCENT_CYAN)
                             .on_hover_text("Draw a new section (X)")
                             .clicked()
                             || (!ui.ctx().egui_wants_keyboard_input()
@@ -255,7 +266,7 @@ pub fn draw_rhi_dock_with_context<'a>(
                 Stroke::new(pixel, GLASS_SPECULAR),
                 egui::StrokeKind::Inside,
             );
-            let ceiling = params.max_height_km.max(1.0);
+            let ceiling = params.max_height_km;
             draw_altitudes(&painter, plot, ceiling);
             draw_distances(&painter, plot, km);
             let painter = painter.with_clip_rect(plot);
@@ -329,7 +340,11 @@ fn slice_controls(ui: &mut Ui, params: &mut CrossSectionParams) {
 /// Keep the width stable as timings change so the other controls stay still.
 pub(crate) fn render_timing(ui: &mut Ui, render_us: f64, using_cuda: bool) {
     let backend = if using_cuda { "CUDA" } else { "CPU" };
-    let timing = if render_us >= 1_000_000.0 {
+    let timing = if !render_us.is_finite() || render_us < 0.0 {
+        format!("{backend} · --")
+    } else if render_us >= 1e9 {
+        format!("{backend} · {:.1e} s", render_us / 1_000_000.0)
+    } else if render_us >= 1_000_000.0 {
         format!("{backend} · {:.2} s", render_us / 1_000_000.0)
     } else {
         format!("{backend} · {:.2} ms", render_us / 1000.0)
@@ -460,7 +475,7 @@ fn draw_distances(painter: &Painter, plot: Rect, km: f64) {
     }
     tick(plot.left(), Align2::LEFT_TOP, "A (0 km)".into());
     tick(plot.right(), Align2::RIGHT_TOP, format!("B ({km:.1} km)"));
-    if km <= 0.0 {
+    if km < 0.001 {
         return;
     }
     // Choose a 1, 2 or 5 × 10^n step and leave room for the endpoint labels.
@@ -530,12 +545,15 @@ impl SliceTexture {
             return None;
         }
         let [x, y] = grid_cell(image.size, plot, pos)?;
-        Some(image[(x, y)])
+        image
+            .pixels
+            .get(y.checked_mul(image.width())?.checked_add(x)?)
+            .copied()
     }
 }
 
 fn grid_cell([w, h]: [usize; 2], plot: Rect, pos: Pos2) -> Option<[usize; 2]> {
-    if w == 0 || h == 0 || !plot.is_positive() || !plot.contains(pos) {
+    if w == 0 || h == 0 || !plot.is_positive() || !plot.size().is_finite() || !plot.contains(pos) {
         return None;
     }
     let uv = (pos - plot.min) / plot.size();
@@ -582,19 +600,25 @@ fn palette_estimate(product: Product, pixel: [u8; 4]) -> Option<f32> {
         Product::DifferentialReflectivity => 1200, // 0.01 dB
         _ => 1024,
     };
-    let (error, value) = (0..=steps)
-        .map(|i| {
-            let value = lo + (hi - lo) * i as f32 / steps as f32;
-            let error = sample_stops_with_palette(product, value, false)
-                .into_iter()
-                .zip(pixel)
-                .map(|(a, b)| a.abs_diff(b))
-                .max()
-                .unwrap_or_default();
-            (error, value)
-        })
-        .min_by_key(|&(error, _)| error)?;
-    (error <= 3).then_some(value)
+    let mut best = None;
+    let mut best_error = 4;
+    for i in 0..=steps {
+        let value = lo + (hi - lo) * i as f32 / steps as f32;
+        let rgba = sample_stops_with_palette(product, value, false);
+        if rgba == pixel {
+            return Some(value);
+        }
+        let error = rgba
+            .into_iter()
+            .zip(pixel)
+            .map(|(a, b)| a.abs_diff(b))
+            .max()?;
+        if error < best_error {
+            best = Some(value);
+            best_error = error;
+        }
+    }
+    best
 }
 
 enum Reading {
@@ -667,6 +691,11 @@ fn draw_probe(
     let pad = vec2(8.0, 5.0);
     let mut job = egui::text::LayoutJob::default();
     let width = plot.width() - 2.0 * pad.x;
+    let sep = " · ";
+    let sep_width = painter
+        .layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED)
+        .size()
+        .x;
     let mut row_width = 0.0;
     for (i, field) in fields.iter().enumerate() {
         let color = if i == 2 { ACCENT_CYAN } else { TEXT_PRIMARY };
@@ -676,11 +705,6 @@ fn draw_probe(
             .size()
             .x;
         if i != 0 {
-            let sep = " · ";
-            let sep_width = painter
-                .layout_no_wrap(sep.into(), font.clone(), TEXT_MUTED)
-                .size()
-                .x;
             if row_width + sep_width + field_width > width {
                 job.append("\n", 0.0, format.clone());
                 row_width = 0.0;
@@ -732,12 +756,53 @@ mod tests {
     }
 
     #[test]
-    fn freezing_reference_uses_sounding_and_rejects_invalid_heights() {
-        let mut state = crate::state::UiState::default();
-        state.active_sharp_analysis = Some(rs_core::SharpSoundingAnalysis {
-            freezing_level_m: 4250.0,
+    fn invalid_section_uses_prompt_and_repairs_ceiling_once() {
+        let ctx = egui::Context::default();
+        let mut params = CrossSectionParams {
+            max_height_km: f32::NAN,
             ..Default::default()
-        });
+        };
+        let line = CrossSectionLine {
+            start_lat: f64::INFINITY,
+            start_lon: 0.,
+            end_lat: 35.,
+            end_lon: f64::MAX,
+        };
+        for changed in [true, false] {
+            let out = ctx.run_ui(RawInput::default(), |ui| {
+                let action = draw_rhi_dock(ui, Some(line), &mut params, None, f64::NAN, false);
+                assert_eq!(action.params_changed, changed);
+                assert_eq!(
+                    params.max_height_km,
+                    CrossSectionParams::default().max_height_km
+                );
+            });
+            assert!(has_text(&out, PROMPT));
+            assert!(!has_text(&out, "NaN") && !has_text(&out, "inf"));
+        }
+    }
+
+    #[test]
+    fn probe_rejects_unbounded_geometry_and_overflowing_dimensions() {
+        assert_eq!(grid_cell([1, 1], Rect::EVERYTHING, Pos2::ZERO), None);
+        let plot = Rect::from_min_size(Pos2::ZERO, vec2(120., 60.));
+        let grid = RhiGrid {
+            size: [usize::MAX, 2],
+            values: &[],
+        };
+        assert_eq!(grid.sample(plot, plot.max), None);
+        assert_eq!(grid_cell([1, 1], plot, pos2(f32::NAN, 2.)), None);
+    }
+
+    #[test]
+    fn freezing_reference_uses_sounding_and_rejects_invalid_heights() {
+        let mut state = crate::state::UiState {
+            active_sharp_analysis: Some(rs_core::SharpSoundingAnalysis {
+                freezing_level_m: 4250.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let km = RhiInputs::from(&mut state).freezing_km;
         assert_eq!(freezing_level(km, 15.0), (4.25, "RAOB"));
         for valid in [0.2, 15.0] {

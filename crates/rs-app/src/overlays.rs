@@ -2,8 +2,9 @@
 //! storm detection markers, distance/bearing ruler, synchronized crosshairs,
 //! and multi-product live cursor inspector.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use egui::cache::{ComputerMut, FrameCache};
 use egui::emath::GuiRounding;
 use egui::epaint::{Mesh, PathShape, Shape};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2, pos2, vec2};
@@ -76,6 +77,34 @@ pub(crate) fn rect_bounds(rect: Rect, camera: &MercatorCamera) -> ViewportBounds
 /// Maximum vertices per water polygon ring before uniform decimation keeps ear-clipping < 0.5 ms.
 const MAX_WATER_RING_VERTS: usize = 160;
 
+// Underlay and overlay run sequentially. Drain each layer in painter order and
+// retain the backing storage for the next pane without holding the context lock.
+#[derive(Clone, Default)]
+struct VectorBuffers {
+    points: Vec<Pos2>,
+    indices: Vec<usize>,
+    layers: [Vec<Shape>; 8],
+}
+
+impl VectorBuffers {
+    fn take(painter: &egui::Painter) -> Self {
+        painter
+            .ctx()
+            .data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Self>(egui::Id::NULL)))
+    }
+
+    fn paint(mut self, painter: &egui::Painter) {
+        for layer in &mut self.layers {
+            if !layer.is_empty() {
+                painter.extend(layer.drain(..));
+            }
+        }
+        painter.ctx().data_mut(|data| {
+            *data.get_temp_mut_or_default::<Self>(egui::Id::NULL) = self;
+        });
+    }
+}
+
 /// Draw dark-mode OpenFreeMap vector tile underlay **under** the radar sweep:
 /// water polygons (ear-clipped), waterways, roads (secondary/trunk/motorway), and base borders.
 pub fn draw_vector_basemap_underlay(
@@ -105,15 +134,18 @@ pub fn draw_vector_basemap_underlay(
     let show_secondary = camera.zoom >= 8.5;
     let show_counties = camera.zoom >= 6.0;
 
-    let mut scratch: Vec<Pos2> = Vec::with_capacity(256);
-    let mut water_shapes: Vec<Shape> = Vec::with_capacity(64);
-    let mut waterway_shapes: Vec<Shape> = Vec::with_capacity(64);
-    let mut secondary_shapes: Vec<Shape> = Vec::with_capacity(128);
-    let mut trunk_shapes: Vec<Shape> = Vec::with_capacity(128);
-    let mut motorway_shapes: Vec<Shape> = Vec::with_capacity(128);
-    let mut county_shapes: Vec<Shape> = Vec::with_capacity(64);
-    let mut state_shapes: Vec<Shape> = Vec::with_capacity(64);
-    let mut country_shapes: Vec<Shape> = Vec::with_capacity(32);
+    let mut buffers = VectorBuffers::take(&painter);
+    let scratch = &mut buffers.points;
+    let [
+        water_shapes,
+        waterway_shapes,
+        secondary_shapes,
+        trunk_shapes,
+        motorway_shapes,
+        county_shapes,
+        state_shapes,
+        country_shapes,
+    ] = &mut buffers.layers;
 
     for tile in tiles {
         // 1. Water polygons (ear-clipped dark navy-slate fill + subtle shoreline stroke)
@@ -124,8 +156,9 @@ pub fn draw_vector_basemap_underlay(
                 &bounds,
                 cull_rect,
                 MAX_WATER_RING_VERTS,
-                &mut scratch,
-            ) && let Some(mesh) = triangulate_polygon_mesh(&scratch, water_fill)
+                scratch,
+            ) && let Some(mesh) =
+                triangulate_polygon_mesh(scratch, water_fill, &mut buffers.indices)
             {
                 water_shapes.push(Shape::mesh(mesh));
                 water_shapes.push(Shape::Path(PathShape::closed_line(
@@ -137,7 +170,7 @@ pub fn draw_vector_basemap_underlay(
 
         // 2. Waterways
         for line in &tile.waterways {
-            if project_polyline(&line.points, rect, &bounds, cull_rect, 2.25, &mut scratch) {
+            if project_polyline(&line.points, rect, &bounds, cull_rect, 2.25, scratch) {
                 waterway_shapes.push(Shape::Path(PathShape::line(
                     scratch.clone(),
                     waterway_stroke,
@@ -147,91 +180,43 @@ pub fn draw_vector_basemap_underlay(
 
         // 3. Roads (bucketed by hierarchy so Motorways paint cleanly over Trunk & Secondary)
         for road in &tile.roads {
-            match road.kind {
-                PolylineKind::SecondaryRoad => {
-                    if show_secondary
-                        && project_polyline(
-                            &road.points,
-                            rect,
-                            &bounds,
-                            cull_rect,
-                            2.25,
-                            &mut scratch,
-                        )
-                    {
-                        secondary_shapes.push(Shape::Path(PathShape::line(
-                            scratch.clone(),
-                            secondary_stroke,
-                        )));
-                    }
+            let (layer, stroke, min_seg_sq) = match road.kind {
+                PolylineKind::SecondaryRoad if show_secondary => {
+                    (&mut *secondary_shapes, secondary_stroke, 2.25)
                 }
-                PolylineKind::TrunkPrimary => {
-                    if project_polyline(&road.points, rect, &bounds, cull_rect, 2.25, &mut scratch)
-                    {
-                        trunk_shapes
-                            .push(Shape::Path(PathShape::line(scratch.clone(), trunk_stroke)));
-                    }
-                }
-                PolylineKind::Motorway => {
-                    if project_polyline(&road.points, rect, &bounds, cull_rect, 2.0, &mut scratch) {
-                        motorway_shapes.push(Shape::Path(PathShape::line(
-                            scratch.clone(),
-                            motorway_stroke,
-                        )));
-                    }
-                }
-                _ => {}
+                PolylineKind::TrunkPrimary => (&mut *trunk_shapes, trunk_stroke, 2.25),
+                PolylineKind::Motorway => (&mut *motorway_shapes, motorway_stroke, 2.0),
+                _ => continue,
+            };
+            if project_polyline(&road.points, rect, &bounds, cull_rect, min_seg_sq, scratch) {
+                layer.push(Shape::line(scratch.clone(), stroke));
             }
         }
 
         // 4. Base County, State & Country borders under radar
         for border in &tile.boundaries {
-            match border.kind {
-                PolylineKind::CountyBorder => {
-                    if show_counties
-                        && project_polyline(
-                            &border.points,
-                            rect,
-                            &bounds,
-                            cull_rect,
-                            2.25,
-                            &mut scratch,
-                        )
-                    {
-                        county_shapes
-                            .push(Shape::Path(PathShape::line(scratch.clone(), county_stroke)));
-                    }
+            let (layer, stroke, min_seg_sq) = match border.kind {
+                PolylineKind::CountyBorder if show_counties => {
+                    (&mut *county_shapes, county_stroke, 2.25)
                 }
-                PolylineKind::StateBorder => {
-                    if project_polyline(&border.points, rect, &bounds, cull_rect, 2.0, &mut scratch)
-                    {
-                        state_shapes
-                            .push(Shape::Path(PathShape::line(scratch.clone(), state_stroke)));
-                    }
-                }
-                PolylineKind::CountryBorder => {
-                    if project_polyline(&border.points, rect, &bounds, cull_rect, 2.0, &mut scratch)
-                    {
-                        country_shapes.push(Shape::Path(PathShape::line(
-                            scratch.clone(),
-                            country_stroke,
-                        )));
-                    }
-                }
-                _ => {}
+                PolylineKind::StateBorder => (&mut *state_shapes, state_stroke, 2.0),
+                PolylineKind::CountryBorder => (&mut *country_shapes, country_stroke, 2.0),
+                _ => continue,
+            };
+            if project_polyline(
+                &border.points,
+                rect,
+                &bounds,
+                cull_rect,
+                min_seg_sq,
+                scratch,
+            ) {
+                layer.push(Shape::line(scratch.clone(), stroke));
             }
         }
     }
 
-    // Emit in strict painter's order (water -> waterways -> roads -> borders)
-    painter.extend(water_shapes);
-    painter.extend(waterway_shapes);
-    painter.extend(secondary_shapes);
-    painter.extend(trunk_shapes);
-    painter.extend(motorway_shapes);
-    painter.extend(county_shapes);
-    painter.extend(state_shapes);
-    painter.extend(country_shapes);
+    buffers.paint(&painter);
 }
 
 /// Draw crisp RadarScope Pro geographic context **on top of** the radar sweep:
@@ -264,16 +249,20 @@ pub fn draw_vector_basemap_overlay(
         let country_over = Stroke::new(1.6, Color32::from_rgba_unmultiplied(190, 215, 245, 185));
 
         let show_counties = camera.zoom >= 6.5;
-        let mut scratch: Vec<Pos2> = Vec::with_capacity(256);
-        let mut motorway_shapes: Vec<Shape> = Vec::with_capacity(128);
-        let mut county_shapes: Vec<Shape> = Vec::with_capacity(64);
-        let mut state_shapes: Vec<Shape> = Vec::with_capacity(64);
-        let mut country_shapes: Vec<Shape> = Vec::with_capacity(32);
+        let mut buffers = VectorBuffers::take(&painter);
+        let scratch = &mut buffers.points;
+        let [
+            ..,
+            motorway_shapes,
+            county_shapes,
+            state_shapes,
+            country_shapes,
+        ] = &mut buffers.layers;
 
         for tile in tiles {
             for road in &tile.roads {
                 if road.kind == PolylineKind::Motorway
-                    && project_polyline(&road.points, rect, &bounds, cull_rect, 2.0, &mut scratch)
+                    && project_polyline(&road.points, rect, &bounds, cull_rect, 2.0, scratch)
                 {
                     motorway_shapes
                         .push(Shape::Path(PathShape::line(scratch.clone(), motorway_over)));
@@ -281,61 +270,47 @@ pub fn draw_vector_basemap_overlay(
             }
 
             for border in &tile.boundaries {
-                match border.kind {
-                    PolylineKind::CountyBorder => {
-                        if show_counties
-                            && project_polyline(
-                                &border.points,
-                                rect,
-                                &bounds,
-                                cull_rect,
-                                2.25,
-                                &mut scratch,
-                            )
-                        {
-                            county_shapes
-                                .push(Shape::Path(PathShape::line(scratch.clone(), county_over)));
-                        }
+                let (layer, stroke, min_seg_sq) = match border.kind {
+                    PolylineKind::CountyBorder if show_counties => {
+                        (&mut *county_shapes, county_over, 2.25)
                     }
-                    PolylineKind::StateBorder => {
-                        if project_polyline(
-                            &border.points,
-                            rect,
-                            &bounds,
-                            cull_rect,
-                            2.0,
-                            &mut scratch,
-                        ) {
-                            state_shapes
-                                .push(Shape::Path(PathShape::line(scratch.clone(), state_over)));
-                        }
-                    }
-                    PolylineKind::CountryBorder => {
-                        if project_polyline(
-                            &border.points,
-                            rect,
-                            &bounds,
-                            cull_rect,
-                            2.0,
-                            &mut scratch,
-                        ) {
-                            country_shapes
-                                .push(Shape::Path(PathShape::line(scratch.clone(), country_over)));
-                        }
-                    }
-                    _ => {}
+                    PolylineKind::StateBorder => (&mut *state_shapes, state_over, 2.0),
+                    PolylineKind::CountryBorder => (&mut *country_shapes, country_over, 2.0),
+                    _ => continue,
+                };
+                if project_polyline(
+                    &border.points,
+                    rect,
+                    &bounds,
+                    cull_rect,
+                    min_seg_sq,
+                    scratch,
+                ) {
+                    layer.push(Shape::line(scratch.clone(), stroke));
                 }
             }
         }
 
-        painter.extend(motorway_shapes);
-        painter.extend(county_shapes);
-        painter.extend(state_shapes);
-        painter.extend(country_shapes);
+        buffers.paint(&painter);
     }
 
     if draw_labels {
         draw_vector_labels(&painter, rect, &bounds, camera.zoom, tiles);
+    }
+}
+
+// Cache the Unicode transformation across frames, leaving font atlas and DPI
+// invalidation to egui. The layout API takes ownership of the resulting string.
+#[derive(Default)]
+struct RegionName;
+
+impl ComputerMut<(LabelKind, &str), String> for RegionName {
+    fn compute(&mut self, (kind, text): (LabelKind, &str)) -> String {
+        if kind == LabelKind::State {
+            format_spaced_uppercase(text)
+        } else {
+            text.to_uppercase()
+        }
     }
 }
 
@@ -346,7 +321,9 @@ fn draw_vector_labels(
     zoom: f64,
     tiles: &[Arc<DecodedVectorTile>],
 ) {
-    let mut candidates: Vec<(&VectorLabel, Pos2)> = Vec::with_capacity(128);
+    let available = tiles.iter().map(|tile| tile.labels.len()).sum::<usize>();
+    let mut candidates: Vec<(&VectorLabel, Pos2)> = Vec::with_capacity(available.min(256));
+    let mut shields = 0;
     let label_bounds = label_bounds(painter);
 
     for tile in tiles {
@@ -364,6 +341,7 @@ fn draw_vector_labels(
             let pos = merc_to_screen(rect, bounds, f64::from(label.mx), f64::from(label.my));
             if pos.x.is_finite() && pos.y.is_finite() && label_bounds.contains(pos) {
                 candidates.push((label, pos));
+                shields += usize::from(label.kind == LabelKind::HighwayShield);
             }
         }
     }
@@ -373,7 +351,8 @@ fn draw_vector_labels(
     }
 
     // Priority order: major cities -> states -> countries -> highway shields -> towns
-    candidates.sort_by(|(a, _), (b, _)| {
+    // Equal keys have identical text, position and styling, so ties need no stable sort.
+    candidates.sort_unstable_by(|(a, _), (b, _)| {
         label_kind_priority(a.kind)
             .cmp(&label_kind_priority(b.kind))
             .then_with(|| a.rank.cmp(&b.rank))
@@ -397,8 +376,8 @@ fn draw_vector_labels(
     let town_font = FontId::proportional(10.0);
     let shield_font = FontId::monospace(9.5);
 
-    let mut placed_shields: Vec<(&str, Pos2)> = Vec::with_capacity(48);
-    let mut placed_places: Vec<(&str, Pos2)> = Vec::with_capacity(64);
+    let mut placed_shields = Vec::with_capacity(shields.min(48));
+    let mut placed_places = Vec::with_capacity((candidates.len() - shields).min(64));
 
     with_place_rects(painter, |placed_rects| {
         for (label, pos) in candidates {
@@ -414,16 +393,17 @@ fn draw_vector_labels(
             }
             match label.kind {
                 LabelKind::Country | LabelKind::State => {
-                    let (text, font, fg, gap) = if label.kind == LabelKind::Country {
-                        (label.text.to_uppercase(), &country_font, country_fg, 6.0)
+                    let (font, fg, gap) = if label.kind == LabelKind::Country {
+                        (&country_font, country_fg, 6.0)
                     } else {
-                        (
-                            format_spaced_uppercase(&label.text),
-                            &state_font,
-                            state_fg,
-                            5.0,
-                        )
+                        (&state_font, state_fg, 5.0)
                     };
+                    let text = painter.ctx().memory_mut(|mem| {
+                        mem.caches
+                            .cache::<FrameCache<String, RegionName>>()
+                            .get((label.kind, label.text.as_str()))
+                            .clone()
+                    });
                     let name = MapLabel::new(
                         painter.layout_no_wrap(text, font.clone(), fg),
                         Vec2::ZERO,
@@ -440,6 +420,11 @@ fn draw_vector_labels(
                     name.paint(painter, rect);
                 }
                 LabelKind::City | LabelKind::Town => {
+                    // The dot is part of the footprint, so a covered center can
+                    // never pass placement. Avoid constructing a layout for it.
+                    if placed_rects.iter().any(|r| r.contains(pos)) {
+                        continue;
+                    }
                     let (font, fg, radius, dot, stroke) = if label.kind == LabelKind::Town {
                         (
                             &town_font,
@@ -627,12 +612,12 @@ fn project_polygon_ring(
     if out.len() > max_verts && max_verts >= 3 {
         let n = out.len();
         let step = n as f64 / max_verts as f64;
-        let mut decimated = Vec::with_capacity(max_verts);
+        // step > 1, so each source is at or ahead of its destination.
         for i in 0..max_verts {
             let idx = ((i as f64) * step).floor() as usize;
-            decimated.push(out[idx.min(n - 1)]);
+            out[i] = out[idx.min(n - 1)];
         }
-        *out = decimated;
+        out.truncate(max_verts);
     }
 
     out.len() >= 3
@@ -647,15 +632,38 @@ pub fn draw_us_states(painter: &egui::Painter, rect: Rect, camera: &MercatorCame
     let bounds = rect_bounds(rect, camera);
     let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 136, 175, 110));
 
-    let mut shapes = Vec::with_capacity(512);
-    for seg in visible_us_segments(&bounds) {
+    painter.extend(visible_us_segments(&bounds).filter_map(|seg| {
         let p1 = merc_to_screen(rect, &bounds, f64::from(seg.mx1), f64::from(seg.my1));
         let p2 = merc_to_screen(rect, &bounds, f64::from(seg.mx2), f64::from(seg.my2));
-        if p1.x.is_finite() && p1.y.is_finite() && p2.x.is_finite() && p2.y.is_finite() {
-            shapes.push(Shape::line_segment([p1, p2], stroke));
-        }
+        (p1.is_finite() && p2.is_finite()).then(|| Shape::line_segment([p1, p2], stroke))
+    }));
+}
+
+const RINGS_KM: [(f64, &str); 4] = [
+    (50.0, "50 km"),
+    (100.0, "100 km"),
+    (150.0, "150 km"),
+    (200.0, "200 km"),
+];
+const RING_VERTICES: usize = 128;
+type MercatorRings = [[(f64, f64); RING_VERTICES]; RINGS_KM.len()];
+
+// Only the site changes the geodesics. Keep full precision through the
+// Mercator projection so that panning and zooming need just a screen transform.
+#[derive(Default)]
+struct RingBuilder;
+
+impl ComputerMut<[u64; 2], Arc<MercatorRings>> for RingBuilder {
+    fn compute(&mut self, site: [u64; 2]) -> Arc<MercatorRings> {
+        let [lat, lon] = site.map(f64::from_bits);
+        Arc::new(RINGS_KM.map(|(radius_km, _)| {
+            std::array::from_fn(|i| {
+                let bearing = (i as f64) * (360.0 / RING_VERTICES as f64);
+                let (lat, lon) = destination_lat_lon(lat, lon, radius_km, bearing);
+                lat_lon_to_merc_norm(lat, lon)
+            })
+        }))
     }
-    painter.extend(shapes);
 }
 
 /// Draw concentric geodesic range rings at 50 km intervals, cardinal spokes,
@@ -675,21 +683,22 @@ pub fn draw_range_rings(
     let bounds = rect_bounds(rect, camera);
     let center = lat_lon_to_pos(rect, &bounds, site_lat, site_lon);
 
-    const RINGS_KM: &[f64] = &[50.0, 100.0, 150.0, 200.0];
-    const RING_VERTICES: usize = 128;
+    type RingCache = FrameCache<Arc<MercatorRings>, RingBuilder>;
+    let site = [site_lat.to_bits(), site_lon.to_bits()];
+    let rings = painter
+        .ctx()
+        .memory_mut(|mem| Arc::clone(mem.caches.cache::<RingCache>().get(site)));
     let grid = Stroke::new(
         painter.pixels_per_point().recip(),
         Color32::from_rgba_unmultiplied(148, 163, 184, 34),
     );
     let mut spokes = [center; 4];
     let mut occupied = Vec::with_capacity(RINGS_KM.len());
-    for &radius_km in RINGS_KM {
-        let mut pts = Vec::with_capacity(RING_VERTICES);
-        for i in 0..RING_VERTICES {
-            let bearing = (i as f64) * (360.0 / RING_VERTICES as f64);
-            let (lat, lon) = destination_lat_lon(site_lat, site_lon, radius_km, bearing);
-            pts.push(lat_lon_to_pos(rect, &bounds, lat, lon));
-        }
+    for (ring, (_, label)) in rings.iter().zip(RINGS_KM) {
+        let pts: Vec<_> = ring
+            .iter()
+            .map(|&(mx, my)| merc_to_screen(rect, &bounds, mx, my))
+            .collect();
 
         // Follow the same projected cardinal crossings as the geodesic rings.
         for (i, previous) in spokes.iter_mut().enumerate() {
@@ -706,7 +715,7 @@ pub fn draw_range_rings(
                 &painter,
                 Rect::from_center_size(north, Vec2::splat(4.0)),
                 &[Vec2::RIGHT, Vec2::LEFT],
-                &format!("{radius_km:.0} km"),
+                label,
                 MapTag::Range,
                 &mut occupied,
             );
@@ -803,6 +812,7 @@ pub fn draw_nws_warnings(
     let (min_lat, max_lon) = merc_norm_to_lat_lon(bounds.mx_max, bounds.my_max);
 
     let mut tags = Vec::new();
+    let mut indices = Vec::new();
     let mut draw_single = |alert: &WeatherAlert, is_selected: bool| {
         let (a_min_lat, a_min_lon, a_max_lat, a_max_lon) = alert.bbox;
         if a_max_lat < min_lat || a_min_lat > max_lat || a_max_lon < min_lon || a_min_lon > max_lon
@@ -850,7 +860,7 @@ pub fn draw_nws_warnings(
             }
 
             // Fill polygon accurately (handles both convex and concave NWS warning polygons)
-            if let Some(mesh) = triangulate_polygon_mesh(&pts, fill_color) {
+            if let Some(mesh) = triangulate_polygon_mesh(&pts, fill_color, &mut indices) {
                 painter.add(Shape::mesh(mesh));
             }
 
@@ -890,7 +900,7 @@ pub fn draw_nws_warnings(
     }
 
     // Place the selected and most severe tags first, above all polygon fills.
-    let mut occupied = Vec::new();
+    let mut occupied = Vec::with_capacity(tags.len());
     for (center, short, color, selected) in tags.into_iter().rev() {
         draw_map_tag(
             &painter,
@@ -931,8 +941,18 @@ pub fn draw_radar_sites(
     const HIT_RADIUS_PX: f32 = 9.0;
     let hit_radius_sq = HIT_RADIUS_PX * HIT_RADIUS_PX;
 
-    for site in all_radar_sites() {
-        let pos = lat_lon_to_pos(rect, &bounds, site.lat, site.lon);
+    // The catalog is immutable and shared by every pane.
+    static SITES: LazyLock<Vec<(&rs_ingest::SiteInfo, f64, f64)>> = LazyLock::new(|| {
+        all_radar_sites()
+            .iter()
+            .map(|site| {
+                let (mx, my) = lat_lon_to_merc_norm(site.lat, site.lon);
+                (site, mx, my)
+            })
+            .collect()
+    });
+    for &(site, mx, my) in SITES.iter() {
+        let pos = merc_to_screen(rect, &bounds, mx, my);
         if !expanded.contains(pos) {
             continue;
         }
@@ -1230,9 +1250,11 @@ pub fn draw_mping_reports(
     let painter = &painter.with_clip_rect(rect);
     let bounds = rect_bounds(rect, camera);
     let mut hovered = None;
+    let hover_pos = response.hover_pos();
+    let cull_rect = rect.expand(10.0);
     for report in reports {
         let pos = lat_lon_to_pos(rect, &bounds, report.lat, report.lon);
-        if !rect.expand(10.0).contains(pos) {
+        if !cull_rect.contains(pos) {
             continue;
         }
         let (letter, color) = match report.category {
@@ -1243,9 +1265,7 @@ pub fn draw_mping_reports(
             MpingCategory::WinterPrecip => ("S", Color32::LIGHT_BLUE),
             MpingCategory::Other => ("•", Color32::WHITE),
         };
-        let hit = response
-            .hover_pos()
-            .is_some_and(|p| pos.distance_sq(p) <= 100.0);
+        let hit = hover_pos.is_some_and(|p| pos.distance_sq(p) <= 100.0);
         if hit {
             hovered = Some((report, pos));
         }
@@ -1805,29 +1825,39 @@ fn draw_bounded_text(
 #[derive(Clone, Default)]
 struct PlacePass {
     pass: u64,
+    active: usize,
     panes: Vec<(Rect, Vec<Rect>)>,
 }
 
 fn with_place_rects(painter: &egui::Painter, draw: impl FnOnce(&mut Vec<Rect>)) {
     let ctx = painter.ctx();
     let id = egui::Id::new(("map_place_labels", ctx.viewport_id(), painter.layer_id()));
-    let mut state = ctx
-        .data_mut(|data| data.remove_temp::<PlacePass>(id))
-        .unwrap_or_default();
+    let mut state =
+        ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<PlacePass>(id)));
     let pass = ctx.cumulative_pass_nr();
     if state.pass != pass {
         state.pass = pass;
-        state.panes.clear();
+        state.active = 0;
     }
     let pane = painter.clip_rect();
-    if let Some((_, placed_rects)) = state.panes.iter_mut().find(|(rect, _)| *rect == pane) {
-        draw(placed_rects);
-    } else {
-        let mut placed_rects = Vec::with_capacity(96);
-        draw(&mut placed_rects);
-        state.panes.push((pane, placed_rects));
-    }
-    ctx.data_mut(|data| data.insert_temp(id, state));
+    // Only the active prefix belongs to this pass. Reuse the remaining
+    // allocations even if the panes moved or changed size since the last pass.
+    let index = state.panes[..state.active]
+        .iter()
+        .position(|(rect, _)| *rect == pane)
+        .unwrap_or_else(|| {
+            let index = state.active;
+            if index == state.panes.len() {
+                state.panes.push((pane, Vec::with_capacity(96)));
+            } else {
+                state.panes[index].0 = pane;
+                state.panes[index].1.clear();
+            }
+            state.active += 1;
+            index
+        });
+    draw(&mut state.panes[index].1);
+    ctx.data_mut(|data| *data.get_temp_mut_or_default::<PlacePass>(id) = state);
 }
 
 fn reserve_label(placed_rects: &mut Vec<Rect>, rect: Rect, gap: f32) -> bool {
@@ -1993,21 +2023,24 @@ fn draw_dashed_line(
     let dir = delta / total_len;
     let step = (dash_len + gap_len).max(1.0);
     let mut dist = 0.0;
-    let mut shapes = Vec::new();
-    while dist < total_len {
+    painter.extend(std::iter::from_fn(|| {
+        if dist >= total_len {
+            return None;
+        }
         let seg_end = (dist + dash_len).min(total_len);
-        shapes.push(Shape::line_segment(
-            [p1 + dir * dist, p1 + dir * seg_end],
-            stroke,
-        ));
+        let shape = Shape::line_segment([p1 + dir * dist, p1 + dir * seg_end], stroke);
         dist += step;
-    }
-    painter.extend(shapes);
+        Some(shape)
+    }));
 }
 
 /// Triangulate an arbitrary simple 2D polygon (convex or concave) using ear-clipping
 /// into a solid-colored `egui::Mesh` so NWS warning polygons never suffer fan-fill artifacts.
-fn triangulate_polygon_mesh(pts: &[Pos2], color: Color32) -> Option<Mesh> {
+fn triangulate_polygon_mesh(
+    pts: &[Pos2],
+    color: Color32,
+    indices: &mut Vec<usize>,
+) -> Option<Mesh> {
     let n = pts.len();
     if n < 3 || color.a() == 0 {
         return None;
@@ -2026,6 +2059,8 @@ fn triangulate_polygon_mesh(pts: &[Pos2], color: Color32) -> Option<Mesh> {
     let orient = if area2 > 0.0 { 1.0_f32 } else { -1.0_f32 };
 
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(n);
+    mesh.reserve_triangles(n - 2);
     for &p in pts {
         mesh.colored_vertex(p, color);
     }
@@ -2035,7 +2070,8 @@ fn triangulate_polygon_mesh(pts: &[Pos2], color: Color32) -> Option<Mesh> {
         return Some(mesh);
     }
 
-    let mut indices: Vec<usize> = (0..n).collect();
+    indices.clear();
+    indices.extend(0..n);
     let mut guard = n * n;
 
     while indices.len() > 3 && guard > 0 {
@@ -2475,6 +2511,33 @@ mod tests {
     }
 
     #[test]
+    fn cached_rings_match_direct_projection_across_zoom_and_site_changes() {
+        let ctx = egui::Context::default();
+        let mut camera = MercatorCamera::default();
+        let rect = Rect::from_min_size(pos2(21.0, 13.0), vec2(830.0, 600.0));
+        for (zoom, lat, lon) in [(7.2, 35.3, -97.2), (9.0, 35.3, -97.2), (9.0, 35.5, -97.1)] {
+            camera.zoom = zoom;
+            let bounds = rect_bounds(rect, &camera);
+            let out = ctx.run_ui(Default::default(), |ui| {
+                draw_range_rings(ui.painter(), rect, &camera, lat, lon);
+            });
+            let mut paths = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Path(path) => Some(path),
+                _ => None,
+            });
+            for (radius, _) in RINGS_KM {
+                let path = paths.next().unwrap();
+                assert_eq!(path.points.len(), RING_VERTICES);
+                for (i, &point) in path.points.iter().enumerate() {
+                    let bearing = i as f64 * (360.0 / RING_VERTICES as f64);
+                    let (lat, lon) = destination_lat_lon(lat, lon, radius, bearing);
+                    assert_eq!(point, lat_lon_to_pos(rect, &bounds, lat, lon));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn range_rings_use_one_device_pixel_and_four_distances() {
         let camera = MercatorCamera::default();
         let ctx = egui::Context::default();
@@ -2624,8 +2687,12 @@ mod tests {
             pos2(50.0, 40.0), // reflex vertex
             pos2(0.0, 100.0),
         ];
-        let mesh = triangulate_polygon_mesh(&pts, Color32::from_rgba_unmultiplied(255, 0, 0, 60))
-            .expect("concave polygon must triangulate");
+        let mesh = triangulate_polygon_mesh(
+            &pts,
+            Color32::from_rgba_unmultiplied(255, 0, 0, 60),
+            &mut Vec::new(),
+        )
+        .expect("concave polygon must triangulate");
         assert_eq!(mesh.vertices.len(), 5);
         assert_eq!(mesh.indices.len(), 3 * 3);
     }
@@ -2642,6 +2709,38 @@ mod tests {
         let p = lat_lon_to_pos(rect, &bounds, cam.center_lat, cam.center_lon);
         assert!((p.x - rect.center().x).abs() < 0.01);
         assert!((p.y - rect.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn region_names_keep_unicode_spacing_and_kind_across_frames() {
+        let ctx = egui::Context::default();
+        let camera = MercatorCamera {
+            zoom: 5.0,
+            ..Default::default()
+        };
+        let (mx, my) = lat_lon_to_merc_norm(camera.center_lat, camera.center_lon);
+        let label = |kind, dx| VectorLabel {
+            kind,
+            mx: mx as f32 + dx,
+            my: my as f32,
+            text: "Straße".into(),
+            rank: 1,
+        };
+        let tiles = [Arc::new(DecodedVectorTile {
+            labels: vec![
+                label(LabelKind::Country, -0.02),
+                label(LabelKind::State, 0.02),
+            ],
+            ..Default::default()
+        })];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0));
+        for _ in 0..2 {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                draw_vector_basemap_overlay(ui.painter(), rect, &camera, &tiles, false, true);
+            });
+            assert!(has_label(&out, "STRASSE"));
+            assert!(has_label(&out, "S T R A SS E"));
+        }
     }
 
     #[test]
@@ -2727,13 +2826,17 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw_input, |ui| {
-            let rect = ui.available_rect_before_wrap();
-            let painter = ui.painter();
-            let tiles = vec![Arc::clone(&tile)];
-            draw_vector_basemap_underlay(painter, rect, &cam, &tiles);
-            draw_vector_basemap_overlay(painter, rect, &cam, &tiles, true, true);
-        });
+        let frame = || {
+            ctx.run_ui(raw_input.clone(), |ui| {
+                let rect = ui.available_rect_before_wrap();
+                let painter = ui.painter();
+                let tiles = std::slice::from_ref(&tile);
+                draw_vector_basemap_underlay(painter, rect, &cam, tiles);
+                draw_vector_basemap_overlay(painter, rect, &cam, tiles, true, true);
+            })
+        };
+        let out = frame();
         assert!(!out.shapes.is_empty());
+        assert_eq!(out.shapes, frame().shapes);
     }
 }

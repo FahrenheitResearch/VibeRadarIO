@@ -70,13 +70,8 @@ type FnCuMemFreeV2 = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
 type FnCuMemcpyHtoDV2 = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 type FnCuMemcpyDtoHV2 = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
 type FnCuMemsetD32V2 = unsafe extern "C" fn(CUdeviceptr, u32, usize) -> CUresult;
-type FnCuModuleLoadDataEx = unsafe extern "C" fn(
-    *mut CUmodule,
-    *const c_void,
-    u32,
-    *mut i32,
-    *mut *mut c_void,
-) -> CUresult;
+type FnCuModuleLoadDataEx =
+    unsafe extern "C" fn(*mut CUmodule, *const c_void, u32, *mut i32, *mut *mut c_void) -> CUresult;
 type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
 type FnCuModuleGetFunction =
     unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
@@ -324,7 +319,8 @@ impl CudaDriver {
         if byte_count == 0 {
             return Ok(());
         }
-        let rc = unsafe { (self.cu_memcpy_htod_v2)(dst, src.as_ptr() as *const c_void, byte_count) };
+        let rc =
+            unsafe { (self.cu_memcpy_htod_v2)(dst, src.as_ptr() as *const c_void, byte_count) };
         self.check("cuMemcpyHtoD_v2", rc)
     }
 
@@ -333,7 +329,8 @@ impl CudaDriver {
         if byte_count == 0 {
             return Ok(());
         }
-        let rc = unsafe { (self.cu_memcpy_dtoh_v2)(dst.as_mut_ptr() as *mut c_void, src, byte_count) };
+        let rc =
+            unsafe { (self.cu_memcpy_dtoh_v2)(dst.as_mut_ptr() as *mut c_void, src, byte_count) };
         self.check("cuMemcpyDtoH_v2", rc)
     }
 

@@ -4,7 +4,7 @@ use egui::{
     Align, Color32, FontId, Layout, Margin, PointerButton, Rect, Sense, Slider, Stroke, Ui,
     UiBuilder, Vec2, vec2,
 };
-use rs_core::{Camera3D, Product, VOL3D_HEIGHT_KM, Volume3DParams};
+use rs_core::{Camera3D, Product, VOL3D_HEIGHT_KM, VOL3D_RANGE_KM, Volume3DParams};
 
 use crate::rhi_panel::render_timing;
 use crate::theme::{
@@ -40,7 +40,7 @@ impl CameraTransition {
     /// passes do not change the trajectory. Normalize to land exactly at 250 ms.
     fn advance(self, now: f64, camera: &mut Camera3D) -> bool {
         let t = ((now - self.started) / 0.25).clamp(0.0, 1.0) as f32;
-        if t >= 1.0 {
+        if !t.is_finite() || t >= 1.0 {
             *camera = self.target;
             return false;
         }
@@ -55,6 +55,40 @@ impl CameraTransition {
     }
 }
 
+fn default_threshold(product: Product) -> f32 {
+    if product == Product::Reflectivity {
+        Volume3DParams::default().min_threshold
+    } else {
+        0.0
+    }
+}
+
+// Repair individual fields before navigation, even when the controls are hidden.
+// The renderer accepts a wider range than the sliders for several parameters.
+fn sanitize_view(camera: &mut Camera3D, params: &mut Volume3DParams) {
+    let finite = |value: f32, fallback| if value.is_finite() { value } else { fallback };
+    let pose = Camera3D::default();
+    camera.orbit_deg = finite(camera.orbit_deg, pose.orbit_deg).rem_euclid(360.0);
+    camera.tilt_deg = finite(camera.tilt_deg, pose.tilt_deg).clamp(5.0, 85.0);
+    camera.distance_km = finite(camera.distance_km, pose.distance_km).clamp(30.0, 520.0);
+    for offset in [&mut camera.target_x_km, &mut camera.target_y_km] {
+        *offset = finite(*offset, 0.0).clamp(-VOL3D_RANGE_KM, VOL3D_RANGE_KM);
+    }
+    camera.target_z_km = finite(camera.target_z_km, pose.target_z_km).clamp(0.0, 18.0);
+
+    let defaults = Volume3DParams::default();
+    let (lo, hi) = params.product.value_range();
+    params.min_threshold =
+        finite(params.min_threshold, default_threshold(params.product)).clamp(lo.min(0.0), hi);
+    params.z_exaggeration = finite(params.z_exaggeration, defaults.z_exaggeration).clamp(1.0, 12.0);
+    params.ray_step_km = finite(params.ray_step_km, defaults.ray_step_km).clamp(0.4, 2.0);
+    params.density = finite(params.density, defaults.density).clamp(0.2, 3.0);
+    for clip in [&mut params.clip_x, &mut params.clip_y, &mut params.clip_z] {
+        *clip = finite(*clip, 1.0).clamp(0.0, 1.0);
+    }
+    params.smooth_passes = params.smooth_passes.min(2);
+}
+
 /// Paint the last completed render and report changes for the next render.
 pub fn draw_volume_3d_panel(
     ui: &mut egui::Ui,
@@ -66,6 +100,7 @@ pub fn draw_volume_3d_panel(
     frame_label: &str,
 ) -> View3dOutput {
     let (old_camera, old_params) = (*camera, *params);
+    sanitize_view(camera, params);
     let (id, rect) = ui.allocate_space(ui.available_size());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0, BG_CANVAS);
@@ -79,6 +114,7 @@ pub fn draw_volume_3d_panel(
     let transition_id = id.with("camera_transition");
     let now = ui.input(|input| input.time);
     let mut transition = ui.data(|data| data.get_temp::<CameraTransition>(transition_id));
+    let was_moving = transition.is_some();
     navigate(&response, camera);
     if response.is_pointer_button_down_on()
         || response.dragged()
@@ -172,7 +208,7 @@ pub fn draw_volume_3d_panel(
     if let Some(motion) = transition {
         ui.data_mut(|data| data.insert_temp(transition_id, motion));
         ui.ctx().request_repaint();
-    } else {
+    } else if was_moving {
         ui.data_mut(|data| data.remove::<CameraTransition>(transition_id));
     }
 
@@ -192,6 +228,9 @@ fn navigate(response: &egui::Response, camera: &mut Camera3D) {
         return;
     }
     let delta = response.drag_delta();
+    if !delta.is_finite() {
+        return;
+    }
     let left = response.dragged_by(PointerButton::Primary);
     if response.dragged_by(PointerButton::Secondary)
         || (left && response.ctx.input(|i| i.modifiers.shift))
@@ -213,7 +252,7 @@ fn navigate(response: &egui::Response, camera: &mut Camera3D) {
             for event in &input.events {
                 if let egui::Event::MouseWheel { delta, .. } = event {
                     let scroll = delta.y;
-                    if scroll != 0.0 {
+                    if scroll.is_finite() && scroll != 0.0 {
                         camera.zoom(if scroll > 0.0 { 0.88 } else { 1.14 });
                     }
                 }
@@ -334,14 +373,10 @@ fn product_buttons(ui: &mut Ui, params: &mut Volume3DParams) {
     if segmented_control(ui, "volume_product", &choices, &mut product, ACCENT_CYAN) {
         // A dBZ threshold would hide the entire CC or ZDR volume.
         let id = ui.id().with("threshold");
-        let default = if product == Product::Reflectivity {
-            Volume3DParams::default().min_threshold
-        } else {
-            0.0
-        };
         params.min_threshold = ui.data_mut(|data| {
             data.insert_temp(id.with(params.product), params.min_threshold);
-            data.get_temp(id.with(product)).unwrap_or(default)
+            data.get_temp(id.with(product))
+                .unwrap_or_else(|| default_threshold(product))
         });
         params.product = product;
     }
@@ -399,7 +434,9 @@ fn header(
             ui.add(
                 egui::Label::new(mono_readout(frame_label, TEXT_SECONDARY).size(11.5)).truncate(),
             )
-            .on_hover_text(frame_label);
+            .on_hover_ui(|ui| {
+                ui.label(frame_label);
+            });
         }
     });
 }
@@ -758,6 +795,82 @@ fn compass(ui: &mut Ui, bounds: Rect, camera: &Camera3D) -> bool {
 mod tests {
     use super::*;
     use egui::{Event, Pos2, RawInput, TextureId, pos2};
+
+    #[test]
+    fn invalid_view_is_repaired_once_without_resetting_valid_fields() {
+        let ctx = egui::Context::default();
+        let mut camera = Camera3D {
+            orbit_deg: f32::NAN,
+            tilt_deg: f32::MAX,
+            distance_km: f32::NEG_INFINITY,
+            target_x_km: f32::MIN,
+            target_y_km: 12.,
+            target_z_km: f32::INFINITY,
+        };
+        let mut params = Volume3DParams {
+            product: Product::Velocity,
+            min_threshold: f32::NAN,
+            clip_x: f32::INFINITY,
+            clip_y: -1.,
+            clip_z: 0.38,
+            ray_step_km: 0.,
+            density: f32::NAN,
+            z_exaggeration: f32::MAX,
+            smooth_passes: u32::MAX,
+            ..Default::default()
+        };
+        for changed in [true, false] {
+            let out = ctx.run_ui(RawInput::default(), |ui| {
+                let action = draw_volume_3d_panel(
+                    ui,
+                    &mut camera,
+                    &mut params,
+                    None,
+                    f64::INFINITY,
+                    false,
+                    "",
+                );
+                assert_eq!(action.camera_changed, changed);
+                assert_eq!(action.params_changed, changed);
+            });
+            for primitive in ctx.tessellate(out.shapes, out.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                    assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+                }
+            }
+        }
+        assert_eq!(
+            camera,
+            Camera3D {
+                tilt_deg: 85.,
+                target_x_km: -VOL3D_RANGE_KM,
+                target_y_km: 12.,
+                ..Default::default()
+            }
+        );
+        assert_eq!(params.min_threshold, 0.);
+        assert_eq!(
+            [params.clip_x, params.clip_y, params.clip_z],
+            [1., 0., 0.38]
+        );
+        assert_eq!(params.density, Volume3DParams::default().density);
+        assert_eq!(params.z_exaggeration, 12.);
+        assert_eq!(params.ray_step_km, 0.4);
+        assert_eq!(params.smooth_passes, 2);
+    }
+
+    #[test]
+    fn invalid_transition_clock_finishes_at_target() {
+        let mut camera = Camera3D::default();
+        let target = camera_presets(camera)[0].1;
+        let motion = CameraTransition {
+            start: camera,
+            target,
+            started: 1.,
+        };
+        assert!(!motion.advance(f64::NAN, &mut camera));
+        assert_eq!(camera, target);
+    }
 
     #[test]
     fn presets_preserve_pan_and_interpolate_over_the_short_arc() {

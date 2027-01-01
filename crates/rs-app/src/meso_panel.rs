@@ -1,5 +1,8 @@
 //! Floating mesoanalysis presets, overlay controls and domain maxima.
 
+use std::sync::Arc;
+
+use chrono::Timelike;
 use egui::{Align, Color32, FontId, Id, Layout, Ui, emath::GuiRounding, pos2, vec2};
 use rs_core::{MesoField, MesoGrid2D, MesoOverlaySettings, MesoPreset};
 
@@ -433,19 +436,6 @@ fn footer(
 
 fn field_source(grid: &MesoGrid2D, field: MesoField) -> (String, Color32) {
     let barnes = is_barnes(grid);
-    let (source, accent) = if barnes {
-        ("BARNES ASOS".to_owned(), ACCENT_EMERALD)
-    } else {
-        let dx = grid.dx_m.round();
-        let source = if !dx.is_finite() || dx <= 0.0 {
-            "ARWEN WRF".to_owned()
-        } else if dx % 1000.0 == 0.0 {
-            format!("ARWEN {}KM", dx / 1000.0)
-        } else {
-            format!("ARWEN {dx}M")
-        };
-        (source, ACCENT_AMBER)
-    };
     // Barnes zero-fills diagnostics that require a model column.
     let available = !barnes
         || matches!(
@@ -463,7 +453,18 @@ fn field_source(grid: &MesoGrid2D, field: MesoField) -> (String, Color32) {
         "" => "unitless",
         unit => unit,
     };
-    (format!("{source} · {unit}"), accent)
+    if barnes {
+        return (format!("BARNES ASOS · {unit}"), ACCENT_EMERALD);
+    }
+    let dx = grid.dx_m.round();
+    let caption = if !dx.is_finite() || dx <= 0.0 {
+        format!("ARWEN WRF · {unit}")
+    } else if dx % 1000.0 == 0.0 {
+        format!("ARWEN {}KM · {unit}", dx / 1000.0)
+    } else {
+        format!("ARWEN {dx}M · {unit}")
+    };
+    (caption, ACCENT_AMBER)
 }
 
 fn active_field_footer(ui: &mut Ui, grid: &MesoGrid2D, field: MesoField) {
@@ -635,25 +636,25 @@ fn opacity_slider(ui: &mut Ui, opacity: &mut f32, width: f32) {
 const PEAKS: [(MesoField, &str, [f32; 3], &str); 4] = [
     (
         MesoField::StpEff,
-        "STP-Eff",
+        "Max STP-Eff ",
         [0.5, 1.0, 3.0],
         "The dimensionless Significant Tornado Parameter combines mixed-layer CAPE, inhibition and cloud-base height with effective SRH and bulk shear. Elevated inflow or shear below 12.5 m/s gives zero.",
     ),
     (
         MesoField::Ecape,
-        "ECAPE",
+        "Max ECAPE ",
         [500.0, 1500.0, 3000.0],
         "Buoyant energy of a surface parcel after entrainment of environmental air. The calculation uses storm-relative inflow in the lowest kilometre.",
     ),
     (
         MesoField::Srh05,
-        "0–500m SRH",
+        "Max 0–500m SRH ",
         [50.0, 100.0, 200.0],
         "The vertical integral of storm-relative wind dotted with horizontal vorticity from the surface to 500 m above ground, using Bunkers right-moving storm motion.",
     ),
     (
         MesoField::Vppgf,
-        "VPPGF",
+        "Max VPPGF ",
         [2.0, 6.0, 10.0],
         "Vertical acceleration from the dynamic perturbation pressure gradient, averaged over 0.5–3 km above ground. Positive values indicate upward acceleration.",
     ),
@@ -681,6 +682,48 @@ fn peak_reading(value: f32, decimals: usize) -> String {
     } else {
         format!("{value:.decimals$}")
     }
+}
+
+struct PeakSnapshot {
+    grid_id: u64,
+    readings: [(String, Color32, bool); PEAKS.len()],
+    dewpoint: String,
+    dewpoint_color: Color32,
+}
+
+// Scan and format once per grid, outside the UI data lock. Arc keeps cache
+// hits from copying the formatted strings on each pass.
+fn peak_snapshot(ui: &Ui, grid: &MesoGrid2D) -> Arc<PeakSnapshot> {
+    let surface_only = is_barnes(grid);
+    let id = ui.id().with(("domain_maxima", surface_only));
+    if let Some(snapshot) = ui.data(|d| d.get_temp::<Arc<PeakSnapshot>>(id))
+        && snapshot.grid_id == grid.id
+    {
+        return snapshot;
+    }
+    let readings = PEAKS.map(|(field, _, breaks, _)| {
+        // Surface-only grids zero-fill fields that require a model column.
+        let value = if surface_only {
+            f32::NAN
+        } else {
+            grid.max_value(field)
+        };
+        let decimals = usize::from(matches!(field, MesoField::StpEff | MesoField::Vppgf));
+        (
+            peak_reading(value, decimals),
+            peak_color(value, breaks),
+            value.is_finite(),
+        )
+    });
+    let dewpoint = grid.max_value(MesoField::Dewpoint2m);
+    let snapshot = Arc::new(PeakSnapshot {
+        grid_id: grid.id,
+        readings,
+        dewpoint: format!("Max Td {}", peak_reading(dewpoint, 0)),
+        dewpoint_color: peak_color(dewpoint, [50.0, 60.0, 70.0]),
+    });
+    ui.data_mut(|d| d.insert_temp(id, Arc::clone(&snapshot)));
+    snapshot
 }
 
 fn paint_peak(
@@ -729,12 +772,25 @@ fn paint_peak(
 
     let label = egui::TextFormat::simple(FontId::proportional(11.0), TEXT_SECONDARY);
     let value = egui::TextFormat::simple(FontId::monospace(11.0), value_color);
-    let mut job = egui::text::LayoutJob::default();
+    let mut job = egui::text::LayoutJob {
+        text: String::with_capacity(caption.len() + reading.len()),
+        sections: Vec::with_capacity(2),
+        ..Default::default()
+    };
+    // Reuse the last gap, not the galley (its font atlas may change). Only
+    // remeasure if the rendered text no longer fits the two 7-point insets.
+    let gap_id = response.id.with("peak_gap");
+    let gap = ui.data(|d| d.get_temp::<f32>(gap_id)).unwrap_or_default();
     job.append(caption, 0.0, label);
-    job.append(reading, 0.0, value);
-    let width = painter.layout_job(job.clone()).size().x;
-    job.sections[1].leading_space = (rect.width() - width - 14.0).max(0.0);
-    let galley = painter.layout_job(job);
+    job.append(reading, gap, value);
+    let mut galley = painter.layout_job(job);
+    let adjusted = (gap + rect.width() - 14.0 - galley.size().x).max(0.0);
+    if (adjusted - gap).abs() > px * 0.5 {
+        let mut job = (*galley.job).clone();
+        job.sections[1].leading_space = adjusted;
+        galley = painter.layout_job(job);
+        ui.data_mut(|d| d.insert_temp(gap_id, adjusted));
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -753,24 +809,7 @@ fn draw_maxima(
     tracking: &mut bool,
     grid: &MesoGrid2D,
 ) {
-    // A snapshot can contain millions of cells. Scan once per grid, outside the UI data lock.
-    let surface_only = is_barnes(grid);
-    let cache_id = ui.id().with(("domain_maxima", surface_only));
-    let cached = ui.data(|data| data.get_temp::<(u64, [f32; PEAKS.len()], f32)>(cache_id));
-    let (_, maxima, dewpoint) = match cached {
-        Some(cached) if cached.0 == grid.id => cached,
-        _ => {
-            // A surface-only Barnes grid zero-fills unavailable model fields.
-            let values = if surface_only {
-                [f32::NAN; PEAKS.len()]
-            } else {
-                PEAKS.map(|(field, ..)| grid.max_value(field))
-            };
-            let snapshot = (grid.id, values, grid.max_value(MesoField::Dewpoint2m));
-            ui.data_mut(|data| data.insert_temp(cache_id, snapshot));
-            snapshot
-        }
-    };
+    let snapshot = peak_snapshot(ui, grid);
 
     // Three columns on desktop. Wrap whole buttons, never individual glyphs.
     let gap = ui.spacing().item_spacing.x;
@@ -785,22 +824,29 @@ fn draw_maxima(
     ui.painter().text(
         pos2(stamp.left() + 4.0, center.y),
         egui::Align2::LEFT_CENTER,
-        grid.timestamp_utc.format("%H:%MZ"),
+        format_args!(
+            "{:02}:{:02}Z",
+            grid.timestamp_utc.hour(),
+            grid.timestamp_utc.minute()
+        ),
         FontId::monospace(11.0),
         ACCENT_CYAN,
     );
     ui.painter().text(
         pos2(stamp.right() - 4.0, center.y),
         egui::Align2::RIGHT_CENTER,
-        format!("Max Td {}", peak_reading(dewpoint, 0)),
+        &snapshot.dewpoint,
         FontId::monospace(11.0),
-        peak_color(dewpoint, [50.0, 60.0, 70.0]),
+        snapshot.dewpoint_color,
     );
-    time.on_hover_text(format!(
-        "{} | {} UTC\nMaximum 2 m dewpoint (°F)",
-        grid.source_label,
-        grid.timestamp_utc.format("%Y-%m-%d %H:%M")
-    ));
+    time.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(format!(
+            "{} | {} UTC\nMaximum 2 m dewpoint (°F)",
+            grid.source_label,
+            grid.timestamp_utc.format("%Y-%m-%d %H:%M")
+        ));
+    });
 
     // Resolve all clicks before painting so only the new fill is lit on this pass.
     let buttons = PEAKS.map(|(field, ..)| {
@@ -811,16 +857,15 @@ fn draw_maxima(
         }
         response
     });
-    for (((field, label, breaks, detail), value), response) in
-        PEAKS.into_iter().zip(maxima).zip(buttons)
+    for (((field, label, _, detail), (reading, color, available)), response) in
+        PEAKS.into_iter().zip(&snapshot.readings).zip(buttons)
     {
-        let decimals = usize::from(matches!(field, MesoField::StpEff | MesoField::Vppgf));
         paint_peak(
             ui,
             &response,
-            &format!("Max {label} "),
-            &peak_reading(value, decimals),
-            peak_color(value, breaks),
+            label,
+            reading,
+            *color,
             settings.enabled && settings.fill_field == Some(field),
             ACCENT_CYAN,
         );
@@ -833,7 +878,7 @@ fn draw_maxima(
                     .color(ACCENT_CYAN),
             );
             ui.label(detail);
-            if !value.is_finite() {
+            if !available {
                 ui.label("Unavailable in this grid.");
             }
         });

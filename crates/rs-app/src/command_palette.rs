@@ -1317,6 +1317,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_long_queries_respect_result_limits() {
+        assert_eq!(search_palette("", usize::MAX).len(), catalog().len());
+        assert!(search_palette("KTLX", 0).is_empty());
+        assert!(search_palette(&"İ".repeat(65_536), usize::MAX).is_empty());
+        assert_eq!(top(&"KTLX ".repeat(4096)), SelectSite("KTLX".into()));
+    }
+
+    #[test]
     fn highlighted_runs_preserve_case_and_only_mark_complete_title_matches() {
         for (title, query, expected) in [
             ("Refresh Barnes surface", "brns surf", "Brnssurf"),
@@ -1585,7 +1593,7 @@ mod tests {
             .1;
         let radar = SelectSite("KTLX".into());
         assert_eq!(app.click(pos), Some(radar.clone()));
-        assert_eq!(app.state.recent, [radar.clone()]);
+        assert_eq!(app.state.recent, std::slice::from_ref(&radar));
         app.state = CommandPaletteState {
             open: true,
             focus_requested: true,

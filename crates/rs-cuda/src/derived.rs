@@ -343,8 +343,7 @@ mod tests {
             };
             let (scale, offset) = product.quantization();
             let index = ((expected as f32 - offset) / scale).round() as usize;
-            let mut color =
-                lut_for_product_with_palette(product, scale, offset, false)[index];
+            let mut color = lut_for_product_with_palette(product, scale, offset, false)[index];
             color[3] = ((u32::from(color[3]) * 128 + 127) / 255) as u8;
             for (az, pixel) in [(0., color), (90., [0; 4])] {
                 let (_, launches) = gpu.render_derived_mercator(

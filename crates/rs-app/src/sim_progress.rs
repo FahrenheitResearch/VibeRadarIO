@@ -1,7 +1,7 @@
 //! Floating ArWen and FlashDA telemetry, anchored below the top toolbar.
 
 use egui::{
-    Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Order, Rect, Sense, Shape, Stroke,
+    Align, Align2, Area, Color32, FontId, Id, Layout, Margin, Order, Rect, Sense, Stroke,
     StrokeKind, Ui, emath::GuiRounding, pos2, vec2,
 };
 
@@ -95,8 +95,9 @@ impl<'a> From<(&'a rs_core::ArwenStatus, f32)> for SimProgressView<'a> {
         let bg = da.bg_refl_rms_dbz;
         let analysis = da.an_refl_rms_dbz;
         let seconds = da.total_da_ms / 1000.0;
-        let has_rms = bg.is_finite() && bg > 0.0 && analysis.is_finite();
+        let has_rms = bg.is_finite() && bg > 0.0 && analysis.is_finite() && analysis >= 0.0;
         let da_summary = match (has_rms, seconds.is_finite() && seconds > 0.0) {
+            _ if !status.running && !da.active && status.stage != "error" => String::new(),
             (true, true) => format!("DA: {bg:.1} -> {analysis:.1} dBZ | {seconds:.1}s"),
             (true, false) => format!("DA: {bg:.1} -> {analysis:.1} dBZ"),
             (false, true) => format!("DA: {seconds:.1}s"),
@@ -126,7 +127,7 @@ impl<'a> From<(&'a rs_core::ArwenStatus, f32)> for SimProgressView<'a> {
                 && status.estimated_vram_gb > 0.0
             {
                 status.estimated_vram_gb
-            } else if da.used_cuda && da.peak_vram_mb.is_finite() {
+            } else if da.used_cuda && da.peak_vram_mb.is_finite() && da.peak_vram_mb > 0.0 {
                 da.peak_vram_mb / 1024.0
             } else {
                 0.0
@@ -163,6 +164,9 @@ pub fn draw_sim_progress_strip(
     }
 
     let bounds = ui.available_rect_before_wrap();
+    if !bounds.is_finite() || !bounds.is_positive() {
+        return SimProgressAction::default();
+    }
     let width = (bounds.width() - 16.0).clamp(0.0, MAX_WIDTH);
     Area::new(Id::new("sim_progress_island"))
         .order(Order::Foreground)
@@ -287,7 +291,7 @@ fn draw_header(
 fn draw_pipeline(
     ui: &Ui,
     rect: Rect,
-    steps: &[std::sync::Arc<egui::Galley>],
+    steps: &[std::sync::Arc<egui::Galley>; STEPS.len()],
     content_width: f32,
     active: usize,
     accent: Color32,
@@ -301,14 +305,10 @@ fn draw_pipeline(
         let dot = pos2(x + 7.0, y);
         if i < active {
             painter.circle_filled(dot, 5.5, EMERALD);
-            painter.add(Shape::line(
-                vec![
-                    dot + vec2(-2.8, 0.0),
-                    dot + vec2(-0.8, 2.0),
-                    dot + vec2(2.9, -2.1),
-                ],
-                Stroke::new(1.5, BG_CANVAS),
-            ));
+            let joint = dot + vec2(-0.8, 2.0);
+            let stroke = Stroke::new(1.5, BG_CANVAS);
+            painter.line_segment([dot + vec2(-2.8, 0.0), joint], stroke);
+            painter.line_segment([joint, dot + vec2(2.9, -2.1)], stroke);
         } else if i == active {
             paint_pulse_dot(painter, dot, 3.5, accent, ui.input(|i| i.time));
         } else {
@@ -328,14 +328,10 @@ fn draw_pipeline(
                 SLATE.gamma_multiply_u8(145)
             };
             let mid = pos2(x + gap * 0.5, y);
-            painter.add(Shape::line(
-                vec![
-                    mid + vec2(-1.5, -3.0),
-                    mid + vec2(1.5, 0.0),
-                    mid + vec2(-1.5, 3.0),
-                ],
-                Stroke::new(1.2, color),
-            ));
+            let tip = mid + vec2(1.5, 0.0);
+            let stroke = Stroke::new(1.2, color);
+            painter.line_segment([mid + vec2(-1.5, -3.0), tip], stroke);
+            painter.line_segment([tip, mid + vec2(-1.5, 3.0)], stroke);
             x += gap;
         }
     }
@@ -361,27 +357,6 @@ fn draw_readouts(ui: &mut Ui, view: &SimProgressView<'_>) {
     };
     let vram = view.estimated_vram_gb;
     let gpu = vram.is_finite() && vram > 0.0;
-    let readings = [
-        (
-            "ELAPSED",
-            format_duration_clock(view.elapsed_secs),
-            TEXT_PRIMARY,
-            6,
-        ),
-        (
-            "LEAD",
-            format!("{} / {horizon}", lead(view.sim_lead_minutes)),
-            SKY,
-            2 * horizon.len() + 3,
-        ),
-        (
-            "FRAMES",
-            format!("{}/{expected}", view.frames_generated),
-            TEXT_PRIMARY,
-            2 * expected.len() + 1,
-        ),
-        ("VRAM", format!("~{vram:.1} GB"), EMERALD, 0),
-    ];
     // Reserve the counter's final digit count so the columns don't move as
     // the lead and delivered frame count cross powers of ten.
     let value_size = if ui.available_width() < 460.0 {
@@ -389,12 +364,8 @@ fn draw_readouts(ui: &mut Ui, view: &SimProgressView<'_>) {
     } else {
         12.0
     };
-    let digit = ui
-        .painter()
-        .layout_no_wrap("0".into(), FontId::monospace(value_size), TEXT_PRIMARY)
-        .size()
-        .x;
-    let cells = readings.map(|(label, value, color, chars)| {
+    let digit = ui.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(value_size), '0'));
+    let cell = |label: &str, value, color, chars: usize| {
         let badge = label == "VRAM";
         let label = ui.painter().layout_no_wrap(
             label.into(),
@@ -407,9 +378,29 @@ fn draw_readouts(ui: &mut Ui, view: &SimProgressView<'_>) {
         let slot = value.size().x.max(digit * chars as f32);
         let width = label.size().x + 5.0 + slot + if badge { 14.0 } else { 0.0 };
         (label, value, width, badge)
-    });
-    let cells = &cells[..if gpu { 4 } else { 3 }];
-    let needed = cells.iter().map(|c| c.2).sum::<f32>() + 10.0 * (cells.len() - 1) as f32;
+    };
+    let cells = [
+        Some(cell(
+            "ELAPSED",
+            format_duration_clock(view.elapsed_secs),
+            TEXT_PRIMARY,
+            6,
+        )),
+        Some(cell(
+            "LEAD",
+            format!("{} / {horizon}", lead(view.sim_lead_minutes)),
+            SKY,
+            2 * horizon.len() + 3,
+        )),
+        Some(cell(
+            "FRAMES",
+            format!("{}/{expected}", view.frames_generated),
+            TEXT_PRIMARY,
+            2 * expected.len() + 1,
+        )),
+        gpu.then(|| cell("VRAM", format!("~{vram:.1} GB"), EMERALD, 0)),
+    ];
+    let needed = cells.iter().flatten().map(|c| c.2 + 10.0).sum::<f32>() - 10.0;
     let columns = if needed <= ui.available_width() {
         cells.len()
     } else {
@@ -418,11 +409,12 @@ fn draw_readouts(ui: &mut Ui, view: &SimProgressView<'_>) {
     for row in cells.chunks(columns) {
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        let used = row.iter().map(|c| c.2).sum::<f32>();
-        let gap = (rect.width() - used) / (row.len() - 1).max(1) as f32;
+        let used = row.iter().flatten().map(|c| c.2).sum::<f32>();
+        let gaps = row.iter().flatten().count().saturating_sub(1);
+        let gap = (rect.width() - used) / gaps.max(1) as f32;
         let mut x = rect.left();
         let painter = ui.painter();
-        for (label, value, width, badge) in row {
+        for (label, value, width, badge) in row.iter().flatten() {
             if *badge {
                 let badge = Rect::from_min_size(pos2(x, rect.top()), vec2(*width, rect.height()));
                 paint_badge(ui, badge);
@@ -476,7 +468,13 @@ fn draw_meter(ui: &Ui, rect: Rect, fraction: Option<f32>, accent: Color32) {
     if let Some(fraction) = fraction {
         fill.set_width(fill.width() * fraction);
     } else if accent != CRIMSON {
-        let phase = ui.input(|i| (i.time * 3.0).cos() as f32);
+        let phase = ui.input(|i| {
+            if i.time.is_finite() {
+                (i.time.rem_euclid(std::f64::consts::TAU) * 3.0).cos() as f32
+            } else {
+                1.0
+            }
+        });
         let width = fill.width();
         fill.min.x += width * 0.4 * (1.0 - phase);
         fill.set_width(width * 0.2);
@@ -525,7 +523,7 @@ fn draw_status(ui: &mut Ui, view: &SimProgressView<'_>) {
     draw_meter(ui, meter, fraction, accent);
     row.min.x = meter.right() + 6.0;
     for (value, color) in [(percent, accent), (format!("ETA {eta}"), TEXT_SECONDARY)] {
-        let g = single_line(ui, &value, FontId::monospace(11.0), color, row.width());
+        let g = single_line(ui, value, FontId::monospace(11.0), color, row.width());
         let pos = row.left_center() - vec2(0.0, g.size().y / 2.0);
         row.min.x += g.size().x + 7.0;
         ui.painter().galley(pos, g, color);
@@ -580,7 +578,7 @@ fn draw_status(ui: &mut Ui, view: &SimProgressView<'_>) {
 
 fn single_line(
     ui: &Ui,
-    value: &str,
+    value: impl Into<String>,
     font: FontId,
     color: Color32,
     width: f32,
@@ -1070,6 +1068,29 @@ mod tests {
             hud.frame(&view, 960.0, vec![]);
         }
         assert_eq!(area_rect(&hud), closed);
+    }
+
+    #[test]
+    fn invalid_da_readings_and_empty_log_keep_the_strip_usable() {
+        let mut status = running();
+        status.da.an_refl_rms_dbz = -1.0;
+        status.da.total_da_ms = f32::INFINITY;
+        status.da.used_cuda = true;
+        status.da.peak_vram_mb = f32::NAN;
+        status.recent_log.clear();
+        status.elapsed_secs = f32::INFINITY;
+        status.eta_secs = Some(f32::NAN);
+        status.sim_lead_minutes = f32::NEG_INFINITY;
+        let view = SimProgressView::from((&status, f32::MAX));
+        let mut hud = Hud {
+            expanded: true,
+            ..Default::default()
+        };
+        let output = hud.render(&view, 960.0);
+        for label in ["DA: active", "-- / --", "--:--", "ETA --:--", "Stop"] {
+            text(&output, label);
+        }
+        assert!(!labels(&output).any(|t| t.galley.text() == "VRAM"));
     }
 
     #[test]

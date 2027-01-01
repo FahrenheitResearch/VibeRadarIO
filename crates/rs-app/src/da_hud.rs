@@ -1,5 +1,7 @@
 //! Floating FlashDA diagnostics. The host owns the cycle history and map layers.
 
+use std::fmt::{self, Write as _};
+
 use egui::{
     Align, Align2, Area, Color32, Context, FontId, Id, Layout, Order, Painter, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, vec2,
@@ -51,7 +53,7 @@ pub fn draw_da_telemetry_card(
     let screen = ctx.content_rect();
     let mut action = DaHudAction::default();
     // Keep room for the fixed close control even when the body must scroll.
-    if !*open || screen.width() < 56.0 || screen.height() < 58.0 {
+    if !*open || !screen.is_finite() || screen.width() < 56.0 || screen.height() < 58.0 {
         return action;
     }
     let width = WIDTH.min(screen.width());
@@ -331,18 +333,29 @@ fn valid(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
-fn reading(value: f32, decimals: usize) -> String {
-    if valid(value) {
-        format!("{value:.decimals$}")
-    } else {
-        "—".into()
+/// Nonnegative telemetry formatted directly into the enclosing HUD label.
+pub(crate) struct Measurement(pub(crate) f32);
+
+impl fmt::Display for Measurement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if valid(self.0) {
+            fmt::Display::fmt(&self.0, f)
+        } else {
+            f.write_str("—")
+        }
     }
 }
 
 fn reduction(ui: &mut Ui, label: &str, bg: f32, an: f32, unit: &str, accent: Color32) {
     // A zero background has no defined relative change. Never show a gain
     // for a missing measurement or turn an increase into a positive fill.
-    let mut value = format!("{} → {} {unit}", reading(bg, 1), reading(an, 1));
+    let mut value = String::with_capacity(40);
+    let _ = write!(
+        value,
+        "{:.1} → {:.1} {unit}",
+        Measurement(bg),
+        Measurement(an)
+    );
     let mut fraction = 0.0;
     let mut ink = TEXT_SECONDARY;
     if valid(bg) && bg > 0.0 && valid(an) {
@@ -352,7 +365,7 @@ fn reduction(ui: &mut Ui, label: &str, bg: f32, an: f32, unit: &str, accent: Col
         if percent == 0.0 {
             value.push_str(" (0%)");
         } else {
-            value.push_str(&format!(" ({percent:+.0}%)"));
+            let _ = write!(value, " ({percent:+.0}%)");
         }
         ink = if change > 0.0 { ACCENT_AMBER } else { accent };
     }
@@ -433,13 +446,17 @@ fn convergence(ui: &mut Ui, bg: &[f32], an: &[f32]) {
 }
 
 fn trace(p: &Painter, plot: Rect, values: &[f32], peak: f32, color: Color32) {
+    if values.len() < 2 || !plot.is_positive() {
+        return;
+    }
+    let last = values.len() - 1;
     let mut previous = None;
     for (i, &value) in values.iter().enumerate() {
         if !valid(value) {
             previous = None;
             continue;
         }
-        let x = i as f32 / (values.len() - 1) as f32;
+        let x = i as f32 / last as f32;
         let y = if peak > 0.0 { value / peak } else { 0.0 };
         let point = plot.left_bottom() + vec2(x * plot.width(), -y * plot.height());
         if let Some(from) = previous {
@@ -448,7 +465,7 @@ fn trace(p: &Painter, plot: Rect, values: &[f32], peak: f32, color: Color32) {
             }
             p.line_segment([from, point], Stroke::new(1.6, color));
         }
-        if i == values.len() - 1 {
+        if i == last {
             p.circle_filled(point, 5.0, color.gamma_multiply(0.22));
             p.circle_filled(point, 2.5, color);
         } else if previous.is_none() && !valid(values[i + 1]) {
@@ -466,10 +483,13 @@ fn telemetry_grid(ui: &mut Ui, snap: &DaHudSnapshot) {
         ("ASOS Blended", snap.surface_stations_blended.to_string()),
         (
             "Loc Radius",
-            format!("{} km", reading(snap.effective_loc_km, 1)),
+            format!("{:.1} km", Measurement(snap.effective_loc_km)),
         ),
-        ("Total ms", reading(da.total_da_ms, 1)),
-        ("Peak VRAM MB", reading(da.peak_vram_mb, 0)),
+        ("Total ms", format!("{:.1}", Measurement(da.total_da_ms))),
+        (
+            "Peak VRAM MB",
+            format!("{:.0}", Measurement(da.peak_vram_mb)),
+        ),
     ];
     if ui.available_width() < 86.0 {
         ui.vertical_centered(|ui| {
@@ -487,7 +507,7 @@ fn telemetry_grid(ui: &mut Ui, snap: &DaHudSnapshot) {
         });
         return;
     }
-    let cols = (ui.available_width() / 86.0).clamp(1.0, 3.0) as usize;
+    let cols = ((ui.available_width() / 86.0) as usize).clamp(1, 3);
     let grid = row(ui, 40.0 * (cells.len() / cols) as f32);
     let width = grid.width() / cols as f32;
     let p = ui.painter();
@@ -509,11 +529,10 @@ fn telemetry_grid(ui: &mut Ui, snap: &DaHudSnapshot) {
             FontId::proportional(10.5),
             TEXT_MUTED,
         );
-        p.text(
-            cell.center() + vec2(0.0, 8.0),
-            Align2::CENTER_CENTER,
+        let value = p.layout_no_wrap(value, FontId::monospace(13.0), TEXT_PRIMARY);
+        p.galley(
+            cell.center() + vec2(0.0, 8.0) - value.size() * 0.5,
             value,
-            FontId::monospace(13.0),
             TEXT_PRIMARY,
         );
     }
@@ -540,7 +559,7 @@ fn actions(ui: &mut Ui, layer: Option<&str>, action: &mut DaHudAction) {
             &mut action.trigger_cycle_now,
         ),
     ];
-    let cols = (ui.available_width() / 90.0).clamp(1.0, 3.0) as usize;
+    let cols = ((ui.available_width() / 90.0) as usize).clamp(1, 3);
     for group in buttons.chunks_mut(cols) {
         ui.columns(group.len(), |columns| {
             for (col, (label, active, color, clicked)) in columns.iter_mut().zip(group) {
@@ -949,6 +968,22 @@ mod tests {
         assert_eq!(bg[1][1].y, an[0][0].y);
         assert!(bg[0][0].y < an[0][0].y && an[0][0].y < an[1][1].y);
         assert_eq!(bg[1][1].x, an[1][1].x);
+    }
+
+    #[test]
+    fn unmatched_and_extreme_histories_keep_the_plot_finite() {
+        let mut hud = Hud::new();
+        let mut snap = sample();
+        snap.bg_dbz_history = vec![f32::MAX, 0.0, f32::MIN_POSITIVE];
+        for history in [vec![], vec![1.0]] {
+            snap.an_dbz_history = history;
+            let output = hud.render(&snap);
+            assert!(!labels(&output).any(|(label, _)| label == "dBZ RMS"));
+        }
+        snap.an_dbz_history = vec![f32::INFINITY, 0.0, f32::MAX];
+        let output = hud.render(&snap);
+        assert_eq!(lines(&output, ACCENT_EMERALD).len(), 1);
+        assert_eq!(lines(&output, ACCENT_AMBER.gamma_multiply(0.72)).len(), 2);
     }
 
     #[test]

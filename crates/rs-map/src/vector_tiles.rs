@@ -295,7 +295,9 @@ impl<'a> MvtValue<'a> {
             Self::Uint(v) => v != 0,
             Self::Float(v) => v != 0.0,
             Self::Double(v) => v != 0.0,
-            Self::Str(s) => s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes"),
+            Self::Str(s) => {
+                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+            }
             Self::None => false,
         }
     }
@@ -755,7 +757,10 @@ fn linestring_label_anchor(
     }
 
     let mid = best_line[best_line.len() / 2];
-    Some((xform.to_tile_norm(mid.0, mid.1), xform.to_mercator(mid.0, mid.1)))
+    Some((
+        xform.to_tile_norm(mid.0, mid.1),
+        xform.to_mercator(mid.0, mid.1),
+    ))
 }
 
 fn format_highway_shield(raw_ref: &str, network: Option<&str>) -> Option<String> {
@@ -1047,8 +1052,9 @@ fn decode_layer(
                     GeomType::LineString => linestring_label_anchor(&feat.geometry, &xform),
                     GeomType::Point => {
                         let pts = decode_points(&feat.geometry);
-                        pts.first()
-                            .map(|&(cx, cy)| (xform.to_tile_norm(cx, cy), xform.to_mercator(cx, cy)))
+                        pts.first().map(|&(cx, cy)| {
+                            (xform.to_tile_norm(cx, cy), xform.to_mercator(cx, cy))
+                        })
                     }
                     _ => None,
                 };
@@ -1589,7 +1595,7 @@ mod tests {
 
     fn encode_value_int(v: i64) -> Vec<u8> {
         let mut buf = Vec::new();
-        encode_varint((4 << 3) | 0, &mut buf);
+        encode_varint(4 << 3, &mut buf);
         encode_varint(v as u64, &mut buf);
         buf
     }
@@ -1621,7 +1627,7 @@ mod tests {
         encode_len_delim(1, b"water", &mut water_layer);
         {
             let mut feat = Vec::new();
-            encode_varint((3 << 3) | 0, &mut feat);
+            encode_varint(3 << 3, &mut feat);
             encode_varint(3, &mut feat); // Polygon
             let geom = vec![
                 // Outer ring CW: (0,0) -> (2048,0) -> (2048,2048) -> (0,2048) -> ClosePath
@@ -1652,7 +1658,7 @@ mod tests {
             encode_packed_u32_field(4, &geom, &mut feat);
             encode_len_delim(2, &feat, &mut water_layer);
         }
-        encode_varint((5 << 3) | 0, &mut water_layer);
+        encode_varint(5 << 3, &mut water_layer);
         encode_varint(4096, &mut water_layer);
         encode_len_delim(3, &water_layer, &mut tile_bytes);
 
@@ -1662,7 +1668,7 @@ mod tests {
         {
             let mut feat = Vec::new();
             encode_packed_u32_field(2, &[0, 0, 1, 1, 2, 2], &mut feat);
-            encode_varint((3 << 3) | 0, &mut feat);
+            encode_varint(3 << 3, &mut feat);
             encode_varint(1, &mut feat); // Point
             let geom = vec![
                 (1 << 3) | 1,
@@ -1716,10 +1722,7 @@ mod tests {
 
     #[test]
     fn disk_cache_async_decode_and_repaint_callback() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "rs_map_mvt_test_{}",
-            std::process::id()
-        ));
+        let temp_dir = std::env::temp_dir().join(format!("rs_map_mvt_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
 
         let key = VectorTileKey { z: 7, x: 29, y: 50 };
@@ -1733,7 +1736,7 @@ mod tests {
         encode_len_delim(4, &encode_value_int(4), &mut layer);
         let mut feat = Vec::new();
         encode_packed_u32_field(2, &[0, 0], &mut feat);
-        encode_varint((3 << 3) | 0, &mut feat);
+        encode_varint(3 << 3, &mut feat);
         encode_varint(2, &mut feat); // LineString
         let geom = vec![
             (1 << 3) | 1,
@@ -1764,7 +1767,10 @@ mod tests {
             if let Some(t) = mgr.get_or_request(key) {
                 break t;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for disk-cached MVT tile");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for disk-cached MVT tile"
+            );
             thread::sleep(Duration::from_millis(10));
         };
 
@@ -1795,7 +1801,11 @@ mod tests {
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .send()
                 .expect("fetch OpenFreeMap MVT tile");
-            assert!(resp.status().is_success(), "HTTP status for {z}/{x}/{y}: {}", resp.status());
+            assert!(
+                resp.status().is_success(),
+                "HTTP status for {z}/{x}/{y}: {}",
+                resp.status()
+            );
             let bytes = resp.bytes().expect("read body");
             assert!(!bytes.is_empty());
             let t0 = Instant::now();
@@ -1836,18 +1846,38 @@ mod tests {
             ok_tile.labels.len(),
         );
 
-        assert!(!ok_tile.water_polys.is_empty(), "expected Oklahoma lakes/water polys");
-        assert!(!ok_tile.waterways.is_empty(), "expected Oklahoma rivers/waterways");
+        assert!(
+            !ok_tile.water_polys.is_empty(),
+            "expected Oklahoma lakes/water polys"
+        );
+        assert!(
+            !ok_tile.waterways.is_empty(),
+            "expected Oklahoma rivers/waterways"
+        );
         assert!(motorways > 0, "expected interstates/motorways");
         assert!(trunk_primary > 0, "expected trunk/primary highways");
-        assert!(cities.contains(&"Oklahoma City"), "expected Oklahoma City, got: {cities:?}");
-        assert!(cities.contains(&"Tulsa"), "expected Tulsa, got: {cities:?}");
-        assert!(cities.contains(&"Norman"), "expected Norman, got: {cities:?}");
-        // Buffer-only cities outside tile [0, 1)^2 must be filtered to prevent duplicate labels
-        assert!(!cities.contains(&"Dallas"), "Dallas should not leak from tile buffer");
-        assert!(!cities.contains(&"Wichita"), "Wichita should not leak from tile buffer");
         assert!(
-            shields.iter().any(|s| *s == "I 35" || *s == "I 40" || *s == "I 44"),
+            cities.contains(&"Oklahoma City"),
+            "expected Oklahoma City, got: {cities:?}"
+        );
+        assert!(cities.contains(&"Tulsa"), "expected Tulsa, got: {cities:?}");
+        assert!(
+            cities.contains(&"Norman"),
+            "expected Norman, got: {cities:?}"
+        );
+        // Buffer-only cities outside tile [0, 1)^2 must be filtered to prevent duplicate labels
+        assert!(
+            !cities.contains(&"Dallas"),
+            "Dallas should not leak from tile buffer"
+        );
+        assert!(
+            !cities.contains(&"Wichita"),
+            "Wichita should not leak from tile buffer"
+        );
+        assert!(
+            shields
+                .iter()
+                .any(|s| *s == "I 35" || *s == "I 40" || *s == "I 44"),
             "expected Oklahoma interstate shields, got: {shields:?}"
         );
 
@@ -1884,7 +1914,13 @@ mod tests {
             ok9_tile.roads.len(),
             ok9_tile.labels.len(),
         );
-        assert!(county_borders > 0, "expected Oklahoma county borders in 9/117/200");
-        assert!(secondary_roads > 0, "expected secondary/tertiary roads in 9/117/200");
+        assert!(
+            county_borders > 0,
+            "expected Oklahoma county borders in 9/117/200"
+        );
+        assert!(
+            secondary_roads > 0,
+            "expected secondary/tertiary roads in 9/117/200"
+        );
     }
 }

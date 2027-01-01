@@ -769,12 +769,19 @@ impl eframe::App for RecastScopeApp {
             self.engine.tactical_raster_overlay(),
         );
 
-        // Only the RHI dock reserves space before sizing the canvas.
+        // Keep the workspace fixed while the RHI dock reserves part of it.
         let screen = ctx.content_rect();
-        let before_rhi = ui.available_rect_before_wrap();
+        let workspace = ui.available_rect_before_wrap();
+        ui.expand_to_include_rect(workspace);
+        let mut canvas_rect = workspace;
         let rhi = self.state.rhi_open.then(|| {
+            // Adding the baseline readout changes the toolbar's widget order.
+            // Scope each layout separately so buttons cannot inherit stale IDs.
+            let mut dock = ui.new_child(
+                egui::UiBuilder::new().id_salt(("rhi_dock", self.state.rhi_line.is_some())),
+            );
             let action = rhi_panel::draw_rhi_dock_with_context(
-                ui,
+                &mut dock,
                 self.state.rhi_line,
                 &mut self.state.rhi_params,
                 self.engine.rhi_texture_id(),
@@ -790,6 +797,7 @@ impl eframe::App for RecastScopeApp {
                     rgba_pixels: self.engine.rhi_pixel_buffer(),
                 },
             );
+            canvas_rect = dock.available_rect_before_wrap();
             if action.close_requested {
                 self.state.close_rhi();
             } else if action.redraw_line_requested {
@@ -797,7 +805,7 @@ impl eframe::App for RecastScopeApp {
             }
             action
         });
-        let rhi_dock_height = before_rhi.height() - ui.available_rect_before_wrap().height();
+        let rhi_dock_height = workspace.height() - canvas_rect.height();
         if !screen.is_finite() || !screen.is_positive() || rhi_dock_height >= screen.height() {
             return;
         }
@@ -813,9 +821,13 @@ impl eframe::App for RecastScopeApp {
         });
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("hud_slot_rects"), slots));
 
-        // A child UI lets the central panel fill the available space without
-        // advancing the parent's cursor before the floating controls are drawn.
-        let mut canvas = ui.new_child(egui::UiBuilder::new().id_salt("radar_canvas"));
+        // Keep canvas widget IDs independent of the optional dock and leave
+        // the parent's cursor in place for floating controls.
+        let mut canvas = ui.new_child(
+            egui::UiBuilder::new()
+                .id(egui::Id::new("radar_canvas"))
+                .max_rect(canvas_rect),
+        );
         let site_lat_lon = current_frame_arc
             .as_deref()
             .map(|f| (f.site_lat, f.site_lon))
@@ -922,7 +934,8 @@ impl eframe::App for RecastScopeApp {
                 }
                 let mut volume = ui.new_child(
                     egui::UiBuilder::new()
-                        .id_salt("volume")
+                        // Split and full-width volumes arrange their controls differently.
+                        .id_salt(("volume", self.state.view_mode == ViewMode::Split2D3D))
                         .max_rect(volume_rect),
                 );
                 volume.shrink_clip_rect(volume_rect);
@@ -1896,6 +1909,201 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interactive_60_frame_stress_zero_panics_and_budget() {
+        use rs_core::MesoField;
+        use state::CompareMode;
+
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        app.state.feed_mode = state::DataFeedMode::Live;
+        engine::seed_test_scan(&mut app.engine);
+        let scan = app.engine.current_frame(&app.state).unwrap().clone();
+        app.engine.obs_ring.replace_all(vec![scan.clone()]);
+        app.engine.sim_ring.replace_all(vec![scan]);
+
+        // Populate both sounding plots and give the threat banner a stable signal.
+        let levels = (0..=16)
+            .map(|i| {
+                let km = i as f32;
+                rs_core::SoundingLevel {
+                    z_agl_m: 1000.0 * km,
+                    p_hpa: 1000.0 * (-km / 8.0).exp(),
+                    t_c: 28.0 - 6.5 * km,
+                    td_c: 22.0 - 7.0 * km,
+                    u_mps: 2.0 * km,
+                    v_mps: 10.0 - km,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut sounding = rs_arwen::analyze_sounding_from_levels(
+            &levels, "KTLX", "Test", "12Z", 35.33, -97.28, 370.0,
+        );
+        sounding.hazard = rs_core::SharpHazardType::Tor;
+
+        let press = |key| keystroke(key, Modifiers::NONE);
+        let pointer = |pos, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let label = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+
+        let mut latencies = Vec::with_capacity(60);
+        let slots_id = egui::Id::new("hud_slot_rects");
+        // The app catches some panics. Count recoveries even during discarded egui passes.
+        let recoveries = crash_guard::RECOVERED_PANICS.get();
+        let mut run = |app: &mut RecastScopeApp, events| {
+            let number = latencies.len() + 1;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.data_mut(|d| d.remove::<layout_engine::HudSlotRects>(slots_id));
+            let start = Instant::now();
+            let output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+            latencies.push(start.elapsed().as_secs_f64() * 1000.0);
+
+            assert_eq!(
+                crash_guard::RECOVERED_PANICS.get(),
+                recoveries,
+                "frame {number}"
+            );
+            let report = visual_qa::audit_egui_output(&output, screen);
+            assert!(report.text_shapes_checked > 0, "frame {number}");
+            assert_eq!(report.non_finite_geometry_count, 0, "frame {number}");
+            assert!(
+                report.non_ascii_emoji_found.is_empty(),
+                "frame {number}: {report:?}"
+            );
+            let slots = ctx
+                .data(|d| d.get_temp::<layout_engine::HudSlotRects>(slots_id))
+                .unwrap_or_else(|| panic!("frame {number}: missing HUD slots"));
+            layout_engine::assert_zero_hud_overlaps(&slots)
+                .unwrap_or_else(|err| panic!("frame {number}: {err}"));
+            assert_eq!(slots.meso_dock.is_some(), app.state.meso_bar_open);
+            assert_eq!(slots.right_inspector.is_some(), app.state.show_right_drawer);
+            output
+        };
+
+        // Warm every view once, then time the same sequence on the same app.
+        for _ in 0..2 {
+            run(&mut app, vec![]);
+            assert_eq!(app.state.view_mode, ViewMode::Map2D);
+            assert!(app.engine.pane_slot(0).is_some());
+
+            for field in [MesoField::Ecape, MesoField::Srh05, MesoField::StpEff] {
+                app.dispatch_palette(PaletteSelection::SelectMesoField(field));
+                run(&mut app, vec![]);
+                assert!(app.state.meso_bar_open && app.state.meso.enabled);
+                assert_eq!(app.state.meso.fill_field, Some(field));
+            }
+
+            run(&mut app, press(Key::Tab));
+            let inspector = run(&mut app, vec![]);
+            let button = label(&inspector, "Stretch").expect("inspector raster button");
+            run(&mut app, pointer(button, true));
+            run(&mut app, pointer(button, false));
+            assert_eq!(
+                app.state.active_tactical_layer,
+                Some(TacticalRasterLayer::VortStretching)
+            );
+
+            app.state.arwen_config.flash_da.enabled = true;
+            app.engine.arwen_status.da.cycle_index = 3;
+            app.state.rapid_cycle_metrics.bg_dbz_rms_history = vec![14.0, 12.0, 10.0];
+            app.state.rapid_cycle_metrics.an_dbz_rms_history = vec![9.0, 7.0, 5.0];
+            run(&mut app, press(Key::D));
+            let card = run(&mut app, vec![]);
+            assert!(app.state.da_hud_open && label(&card, "CYCLE #3").is_some());
+            assert_eq!(app.engine.rapid_cycle_next_secs(), Some(0));
+            assert!(label(&card, "READY").is_some());
+
+            app.state.active_sharp_analysis = Some(sounding.clone());
+            run(&mut app, press(Key::C));
+            assert_eq!(app.state.compare_mode, CompareMode::SideBySide);
+            app.toasts.push_warn("Storm update");
+            app.toasts.push_info("Comparison ready");
+            app.state.compare_swipe_pos = 0.3;
+            for mode in [CompareMode::SideBySide, CompareMode::Swipe] {
+                app.state.compare_mode = mode;
+                let output = run(&mut app, vec![]);
+                assert_eq!(app.state.compare_mode, mode);
+                assert!(app.state.verify_report.is_some() && !app.toasts.is_empty());
+                assert!(label(&output, "TOR ENV").is_some());
+            }
+            app.state.compare_swipe_pos = 0.7;
+            let swipe = run(&mut app, vec![]);
+            assert!(label(&swipe, "Storm update").is_some());
+
+            app.toasts = Default::default();
+            app.state.active_tactical_layer = None;
+            let close = [Key::C, Key::M, Key::Tab, Key::D]
+                .into_iter()
+                .flat_map(press)
+                .collect();
+            run(&mut app, close);
+            assert!(!app.state.comparing() && !app.state.meso_bar_open);
+            assert!(!app.state.show_right_drawer && !app.state.da_hud_open);
+
+            run(&mut app, keystroke(Key::K, Modifiers::CTRL));
+            run(&mut app, vec![Event::Text("ecape".into())]);
+            assert!(app.state.command_palette.open);
+            assert_eq!(app.state.command_palette.query, "ecape");
+            run(&mut app, press(Key::Escape));
+            assert!(!app.state.command_palette.open);
+
+            run(&mut app, press(Key::S));
+            run(&mut app, vec![]);
+            let studio = run(&mut app, vec![]);
+            assert!(app.state.sharppyrs_open && label(&studio, "HODOGRAPH").is_some());
+            run(&mut app, press(Key::Escape));
+            assert!(!app.state.sharppyrs_open);
+            app.state.active_sharp_analysis = None;
+
+            run(&mut app, press(Key::X));
+            run(&mut app, pointer(pos2(650.0, 310.0), true));
+            let end = pos2(940.0, 390.0);
+            run(&mut app, vec![Event::PointerMoved(end)]);
+            run(&mut app, pointer(end, false));
+            assert!(app.state.rhi_open && !app.state.rhi_drawing);
+            assert!(app.engine.rhi_texture_id().is_some());
+            app.state.close_rhi();
+            run(&mut app, press(Key::Num3));
+            assert!(!app.state.rhi_open);
+            assert_eq!(app.state.view_mode, ViewMode::Split2D3D);
+            run(&mut app, press(Key::Num3));
+            run(&mut app, vec![]);
+            assert_eq!(app.state.view_mode, ViewMode::Volume3D);
+            assert!(app.engine.vol3d_texture_id().is_some());
+            run(&mut app, press(Key::Num3));
+            assert_eq!(app.state.view_mode, ViewMode::Map2D);
+        }
+
+        assert_eq!(latencies.len(), 60);
+        let steady = &mut latencies[30..];
+        steady.sort_unstable_by(f64::total_cmp);
+        let mid = steady.len() / 2;
+        let median_ms = (steady[mid - 1] + steady[mid]) / 2.0;
+        println!("Steady-state median UI pass latency (30 frames): {median_ms:.3} ms");
     }
 
     #[test]

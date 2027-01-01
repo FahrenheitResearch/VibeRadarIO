@@ -299,7 +299,8 @@ impl VramRing {
         sweep: &CompactSweep,
     ) -> Result<ResidentSweepView, CudaError> {
         let expected_gates = (sweep.num_radials as usize).saturating_mul(sweep.num_gates as usize);
-        if sweep.azimuths_deg.len() < sweep.num_radials as usize || sweep.gates.len() < expected_gates
+        if sweep.azimuths_deg.len() < sweep.num_radials as usize
+            || sweep.gates.len() < expected_gates
         {
             return Err(CudaError::InvalidArgument(format!(
                 "CompactSweep buffer length mismatch: radials={} (az len={}), gates={}x{} (gates len={})",
@@ -317,8 +318,10 @@ impl VramRing {
         let d_azimuths = d_base;
         let d_gates = d_base + (gates_offset as u64);
 
-        if let Err(e) = driver.memcpy_htod(d_azimuths, &sweep.azimuths_deg[..sweep.num_radials as usize])
-        {
+        if let Err(e) = driver.memcpy_htod(
+            d_azimuths,
+            &sweep.azimuths_deg[..sweep.num_radials as usize],
+        ) {
             let _ = driver.mem_free(d_base);
             return Err(e);
         }

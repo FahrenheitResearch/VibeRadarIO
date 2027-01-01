@@ -45,7 +45,14 @@ fn open_search(state: &mut UiState) {
     state.command_palette.focus_requested = true;
 }
 
-fn clipped_line(ui: &Ui, rect: Rect, label: &str, font: FontId, color: Color32) {
+fn hover_text(response: Response, text: impl FnOnce() -> String) -> Response {
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(text());
+    })
+}
+
+fn clipped_line(ui: &Ui, rect: Rect, label: impl Into<String>, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let p = ui.painter().with_clip_rect(rect);
@@ -96,11 +103,9 @@ fn command_island(
     };
     let code = &state.current_site_id;
     let city = if code.eq_ignore_ascii_case("KTLX") {
-        "Oklahoma City".to_owned()
+        "Oklahoma City"
     } else {
-        find_site(code)
-            .map(|s| s.name.to_string())
-            .unwrap_or_default()
+        find_site(code).map_or("", |s| s.name.as_str())
     };
     let (site, trigger) = ui.allocate_exact_size(
         vec2(if compact { 74.0 } else { 142.0 }, 32.0),
@@ -137,7 +142,7 @@ fn command_island(
     let badge = if compact || city.is_empty() {
         mode_label
     } else {
-        &city
+        city
     };
     clipped_line(
         ui,
@@ -146,9 +151,10 @@ fn command_island(
         FontId::proportional(10.0),
         accent,
     );
-    if trigger
-        .on_hover_text(format!("{code}  {city} · Change radar site (Ctrl+K)"))
-        .clicked()
+    if hover_text(trigger, || {
+        format!("{code}  {city} · Change radar site (Ctrl+K)")
+    })
+    .clicked()
     {
         open_search(state);
     }
@@ -323,9 +329,7 @@ fn tool_dock(
             FontId::monospace(11.0),
             TEXT_PRIMARY,
         );
-        toggle |= badge
-            .on_hover_text(format!("{} active alerts", cctx.alert_count))
-            .clicked();
+        toggle |= hover_text(badge, || format!("{} active alerts", cctx.alert_count)).clicked();
     }
     if toggle {
         state.show_right_drawer = !state.show_right_drawer;
@@ -386,12 +390,17 @@ fn product_rail(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFrame>) 
     glass_frame(14.0, true)
         .inner_margin(Margin::symmetric(5, 7))
         .show(ui, |ui| {
-            for label in ["REF", "VEL", "SRV", "CC", "ZDR", "KDP", "VIL", "ET"] {
-                // Only dispatch supported products. PHI and KDP have different units.
-                let product = Product::ALL
-                    .iter()
-                    .copied()
-                    .find(|p| p.short_code() == label);
+            for product in [
+                Some(Product::Reflectivity),
+                Some(Product::Velocity),
+                Some(Product::StormRelativeVelocity),
+                Some(Product::CorrelationCoefficient),
+                Some(Product::DifferentialReflectivity),
+                None, // KDP is unavailable. PHI has different units.
+                Some(Product::Vil),
+                Some(Product::EchoTops),
+            ] {
+                let label = product.map_or("KDP", Product::short_code);
                 let selected = product == Some(state.active_product());
                 let sense = if product.is_some() {
                     Sense::click()
@@ -446,45 +455,61 @@ fn product_rail(ui: &mut Ui, state: &mut UiState, frame: Option<&CompactFrame>) 
             ui.separator();
             let product = state.active_product();
             let all = product.is_multi_tilt_derived();
-            let tilts = frame
+            let (lower, current, higher) = frame
                 .filter(|_| !all)
-                .map(|f| f.available_tilts(product))
-                .unwrap_or_default();
-            let index = tilts
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (**a - state.target_tilt_deg)
-                        .abs()
-                        .total_cmp(&(**b - state.target_tilt_deg).abs())
-                })
-                .map(|(i, _)| i);
-            let higher = index.and_then(|i| tilts.get(i + 1));
-            let lower = index.and_then(|i| i.checked_sub(1)).map(|i| &tilts[i]);
+                .and_then(|f| rail_tilts(ui, f, product, state.target_tilt_deg))
+                .unwrap_or((None, state.target_tilt_deg, None));
             if tilt_arrow(ui, true, higher.is_some())
-                && let Some(&tilt) = higher
+                && let Some(tilt) = higher
             {
                 state.target_tilt_deg = tilt;
             }
-            let label = if all {
-                "ALL".into()
-            } else {
-                format!("{:.1}°", index.map_or(state.target_tilt_deg, |i| tilts[i]))
-            };
             let (rect, _) = ui.allocate_exact_size(vec2(46.0, 16.0), Sense::hover());
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
+            let label = ui.painter().layout_no_wrap(
+                if all {
+                    "ALL".into()
+                } else {
+                    format!("{current:.1}°")
+                },
                 FontId::monospace(12.0),
                 SKY,
             );
+            ui.painter()
+                .galley(rect.center() - label.size() * 0.5, label, SKY);
             if tilt_arrow(ui, false, lower.is_some())
-                && let Some(&tilt) = lower
+                && let Some(tilt) = lower
             {
                 state.target_tilt_deg = tilt;
             }
         });
+}
+
+// A frame's sweeps are immutable. Keep just the current product's sorted,
+// deduplicated list and borrow it in place, even while stepping through tilts.
+fn rail_tilts(
+    ui: &Ui,
+    frame: &CompactFrame,
+    product: Product,
+    target: f32,
+) -> Option<(Option<f32>, f32, Option<f32>)> {
+    let id = ui.id().with("rail_tilts");
+    ui.data_mut(|data| {
+        let key = (frame.id, product.source_product());
+        let cache = data.get_temp_mut_or_insert_with(id, || (key, frame.available_tilts(product)));
+        if cache.0 != key {
+            *cache = (key, frame.available_tilts(product));
+        }
+        let tilts = &cache.1;
+        let (i, &current) = tilts
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (**a - target).abs().total_cmp(&(**b - target).abs()))?;
+        Some((
+            i.checked_sub(1).map(|j| tilts[j]),
+            current,
+            tilts.get(i + 1).copied(),
+        ))
+    })
 }
 
 fn tilt_arrow(ui: &mut Ui, up: bool, enabled: bool) -> bool {
@@ -775,23 +800,33 @@ fn paint_frame_preview(
         egui::Order::Tooltip,
         ui.id().with("frame_preview"),
     ));
-    let mut labels = vec![p.layout_no_wrap(
-        format!("Frame {} / {}", hovered + 1, cctx.frame_count),
-        FontId::monospace(11.5),
-        TEXT_PRIMARY,
-    )];
-    if let Some(time) = time {
-        labels.push(p.layout_no_wrap(
-            time.format("%H:%M:%SZ").to_string(),
+    let mut labels = [
+        Some(p.layout_no_wrap(
+            format!("Frame {} / {}", hovered + 1, cctx.frame_count),
             FontId::monospace(11.5),
-            TEXT_SECONDARY,
-        ));
-    }
-    labels.push(p.layout_no_wrap(offset, FontId::monospace(11.5), accent));
+            TEXT_PRIMARY,
+        )),
+        time.map(|time| {
+            p.layout_no_wrap(
+                time.format("%H:%M:%SZ").to_string(),
+                FontId::monospace(11.5),
+                TEXT_SECONDARY,
+            )
+        }),
+        Some(p.layout_no_wrap(offset, FontId::monospace(11.5), accent)),
+    ];
     let bounds = transport_bounds(ui.ctx()).shrink(6.0);
-    let mut width = labels.iter().map(|g| g.size().x + 12.0).sum::<f32>() + 12.0;
-    if width > bounds.width() && time.is_some() {
-        width -= labels.remove(0).size().x + 12.0;
+    let mut width = labels
+        .iter()
+        .flatten()
+        .map(|g| g.size().x + 12.0)
+        .sum::<f32>()
+        + 12.0;
+    if width > bounds.width()
+        && time.is_some()
+        && let Some(label) = labels[0].take()
+    {
+        width -= label.size().x + 12.0;
     }
     let size = vec2(width, 30.0);
     if bounds.width() < width || bounds.height() < size.y {
@@ -809,7 +844,7 @@ fn paint_frame_preview(
         StrokeKind::Inside,
     );
     let mut x = pill.left() + 12.0;
-    for label in labels {
+    for label in labels.into_iter().flatten() {
         let size = label.size();
         p.galley(pos2(x, pill.center().y - size.y * 0.5), label, TEXT_PRIMARY);
         x += size.x + 12.0;
@@ -916,9 +951,9 @@ fn transport_readouts(
     let t = cctx.telemetry;
     let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
     let n = cctx.frame_count;
-    let total = n.to_string();
+    let width = n.max(1).ilog10() as usize + 1;
     let current = state.current_frame_idx.saturating_add(1).min(n);
-    let count = format!("{current:>width$} / {total}", width = total.len());
+    let count = format!("{current:>width$} / {n}");
     // A right-to-left allocation leaves exactly the residual space for the track.
     if !stacked && ui.available_width() > 460.0 {
         if gpu {
@@ -958,7 +993,7 @@ fn transport_readouts(
     if stacked && state.comparing() {
         // A toast can leave only 260 points for the second row.
         ui.label(
-            RichText::new(&count)
+            RichText::new(count)
                 .font(FontId::monospace(11.0))
                 .color(SKY),
         );
@@ -985,11 +1020,13 @@ fn transport_readouts(
             .color(TEXT_PRIMARY),
     );
     if let Some(f) = cctx.frame {
-        clock.on_hover_text(format!(
-            "{} · {}",
-            f.timestamp_utc.format("%Y-%m-%d %H:%M:%SZ"),
-            f.source_label
-        ));
+        hover_text(clock, || {
+            format!(
+                "{} · {}",
+                f.timestamp_utc.format("%Y-%m-%d %H:%M:%SZ"),
+                f.source_label
+            )
+        });
     }
 }
 
@@ -1212,11 +1249,10 @@ fn display_settings(
 ) {
     section_eyebrow(ui, "Display & layout");
     let mut layout = (!state.comparing()).then_some(state.layout);
-    let layouts: Vec<_> = PaneLayout::ALL
-        .iter()
-        .map(|&pane| (Some(pane), pane.label()))
-        .chain([(None, "Compare")])
-        .collect();
+    let mut layouts = [(None, "Compare"); PaneLayout::ALL.len() + 1];
+    for (slot, &pane) in layouts.iter_mut().zip(PaneLayout::ALL) {
+        *slot = (Some(pane), pane.label());
+    }
     if segmented_control(ui, "layout", &layouts, &mut layout, SKY) {
         if let Some(layout) = layout {
             state.set_layout(layout);
@@ -1370,18 +1406,32 @@ fn export_controls(ui: &mut Ui, commands: &mut Vec<UiCommand>) {
 }
 
 fn median_latency(samples: &[f32]) -> Option<f32> {
-    // Keep the shared samples in chronological order for the plot.
-    let mut sorted: Vec<_> = samples
-        .iter()
-        .copied()
-        .filter(|ms| ms.is_finite() && *ms >= 0.0)
-        .collect();
-    if sorted.is_empty() {
+    // The host's rolling window fits on the stack. Preserve longer histories
+    // from other publishers and keep the original plot in chronological order.
+    let mut window = [0.0; crate::RENDER_HISTORY_LEN];
+    let mut overflow;
+    let scratch = if samples.len() <= window.len() {
+        &mut window[..]
+    } else {
+        overflow = vec![0.0; samples.len()];
+        &mut overflow[..]
+    };
+    let mut n = 0;
+    for &ms in samples {
+        if ms.is_finite() && ms >= 0.0 {
+            scratch[n] = ms;
+            n += 1;
+        }
+    }
+    if n == 0 {
         return None;
     }
-    sorted.sort_unstable_by(f32::total_cmp);
-    let mid = sorted.len() / 2;
-    Some(sorted[mid].midpoint(sorted[(sorted.len() - 1) / 2]))
+    let (lower, &mut middle, _) = scratch[..n].select_nth_unstable_by(n / 2, f32::total_cmp);
+    if n.is_multiple_of(2) {
+        Some(middle.midpoint(lower.iter().copied().fold(0.0, f32::max)))
+    } else {
+        Some(middle)
+    }
 }
 
 fn render_latency(ui: &mut Ui, state: &mut UiState, t: &BackendTelemetry) {
@@ -1402,19 +1452,16 @@ fn render_latency(ui: &mut Ui, state: &mut UiState, t: &BackendTelemetry) {
         _ => ACCENT_CRIMSON,
     };
     let gpu = t.cuda_available && state.render_mode == RenderMode::CudaPtx;
-    let backend = if gpu {
-        format!("{} PTX", compact_gpu_name(&t.cuda_device_name))
-    } else {
-        "CPU Rayon".to_owned()
-    };
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 26.0),
         Layout::right_to_left(Align::Center),
         |ui| {
             if t.cuda_available
-                && pill_button(ui, if gpu { "Use CPU" } else { "Use GPU" }, false, SKY)
-                    .on_hover_text(format!("Switch renderer (G)\n{}", t.cuda_device_name))
-                    .clicked()
+                && hover_text(
+                    pill_button(ui, if gpu { "Use CPU" } else { "Use GPU" }, false, SKY),
+                    || format!("Switch renderer (G)\n{}", t.cuda_device_name),
+                )
+                .clicked()
             {
                 state.toggle_renderer();
             }
@@ -1422,13 +1469,23 @@ fn render_latency(ui: &mut Ui, state: &mut UiState, t: &BackendTelemetry) {
             clipped_line(
                 ui,
                 label,
-                &format!("{backend} · {latest:.2} ms"),
+                if gpu {
+                    format!(
+                        "{} PTX · {latest:.2} ms",
+                        compact_gpu_name(&t.cuda_device_name)
+                    )
+                } else {
+                    format!("CPU Rayon · {latest:.2} ms")
+                },
                 FontId::monospace(12.0),
                 accent,
             );
         },
     );
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let p = ui.painter();
     p.rect(
         rect,
@@ -1439,10 +1496,9 @@ fn render_latency(ui: &mut Ui, state: &mut UiState, t: &BackendTelemetry) {
     );
     if let Some(ms) = median {
         paint_sparkline(p, rect, samples, accent, 62);
-        response.on_hover_text(format!(
-            "Median render time · {ms:.2} ms\n{} samples",
-            samples.len()
-        ));
+        hover_text(response, || {
+            format!("Median render time · {ms:.2} ms\n{} samples", samples.len())
+        });
     } else {
         p.text(
             rect.center(),
@@ -1597,7 +1653,7 @@ fn alerts_section(
         }
         return;
     };
-    let mut warnings: Vec<_> = alerts
+    let count = alerts
         .iter()
         .filter(|a| {
             matches!(
@@ -1605,9 +1661,8 @@ fn alerts_section(
                 AlertKind::TornadoWarning | AlertKind::SevereThunderstormWarning
             )
         })
-        .collect();
-    warnings.sort_by_key(|a| std::cmp::Reverse(a.kind.severity_rank()));
-    if warnings.is_empty() {
+        .count();
+    if count == 0 {
         ui.label(
             RichText::new("No tornado or severe thunderstorm warnings")
                 .small()
@@ -1617,8 +1672,16 @@ fn alerts_section(
         ScrollArea::vertical()
             .id_salt("warning_cards")
             .max_height(160.0)
-            .show_rows(ui, 48.0, warnings.len(), |ui, rows| {
-                for alert in &warnings[rows] {
+            .show_rows(ui, 48.0, count, |ui, rows| {
+                // Only two severities are displayed. Visit each in source order
+                // and stop at the last visible card instead of sorting every pass.
+                let warnings = [
+                    AlertKind::TornadoWarning,
+                    AlertKind::SevereThunderstormWarning,
+                ]
+                .into_iter()
+                .flat_map(|kind| alerts.iter().filter(move |alert| alert.kind == kind));
+                for alert in warnings.skip(rows.start).take(rows.len()) {
                     warning_card(ui, alert, state);
                 }
             });
@@ -1725,17 +1788,17 @@ fn advanced_settings(
             if pill_button(ui, "Latest 12", false, SKY).clicked() {
                 commands.push(UiCommand::FetchRecentLoop(12));
             }
-            if ui
+            let refresh = ui
                 .add_enabled_ui(!cctx.mping.is_refreshing(), |ui| {
                     pill_button(ui, "Refresh mPING", false, SKY)
                 })
-                .inner
-                .on_hover_text(
-                    cctx.mping
-                        .last_error()
-                        .unwrap_or_else(|| format!("{} reports", cctx.mping.reports().len())),
-                )
-                .clicked()
+                .inner;
+            if hover_text(refresh, || {
+                cctx.mping
+                    .last_error()
+                    .unwrap_or_else(|| format!("{} reports", cctx.mping.reports().len()))
+            })
+            .clicked()
             {
                 commands.push(UiCommand::RefreshMping);
             }
@@ -2375,6 +2438,18 @@ mod tests {
     }
 
     #[test]
+    fn rail_refreshes_when_frame_or_source_product_changes() {
+        let mut hud = Hud::new(1600.0);
+        hud.state.target_tilt_deg = 1.3;
+        text_rect(&hud.settle(), "1.4°");
+        hud.frame.id += 1;
+        hud.frame.sweeps.pop();
+        text_rect(&hud.settle(), "0.5°");
+        hud.state.set_active_product(Product::Velocity);
+        text_rect(&hud.settle(), "1.3°");
+    }
+
+    #[test]
     fn product_steps_follow_real_sweeps_and_views_toggle() {
         let mut hud = Hud::new(1600.0);
         let output = hud.settle();
@@ -2432,6 +2507,23 @@ mod tests {
         for label in ["6000 / 6000", "SIM", "20:16:42Z", "12 fps"] {
             assert!(transport.contains_rect(text_rect(&out, label)), "{label}");
         }
+    }
+
+    #[test]
+    fn latency_median_skips_invalid_values_and_includes_long_histories() {
+        assert_eq!(median_latency(&[f32::NAN, -1.0, f32::INFINITY]), None);
+        assert_eq!(
+            median_latency(&[9.0, 2.0, -1.0, 4.0, 0.0, f32::NAN]),
+            Some(3.0)
+        );
+        let history: Vec<_> = (0..=crate::RENDER_HISTORY_LEN)
+            .rev()
+            .map(|i| i as f32)
+            .collect();
+        assert_eq!(
+            median_latency(&history),
+            Some(crate::RENDER_HISTORY_LEN as f32 * 0.5)
+        );
     }
 
     #[test]

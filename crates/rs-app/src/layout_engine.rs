@@ -125,16 +125,19 @@ impl HudSlotRects {
 /// Solve the horizontal constraints first, then fit the resulting rows to the
 /// height above the RHI.
 ///
-/// # Panics
-/// Panics if the screen above the RHI is not finite and positive. Skip HUD
-/// rendering while the window is minimized or the RHI fills the viewport.
+/// Slots collapse to a point when the window is minimized, the RHI fills
+/// the viewport, or the available space is non-finite.
 pub fn solve_hud_layout(input: HudLayoutInput) -> HudSlotRects {
     let mut area = input.screen;
     area.max.y -= input.rhi_dock_height.max(0.0);
-    assert!(
-        area.is_finite() && area.is_positive(),
-        "HUD needs space above the RHI"
-    );
+    if !area.is_finite() || !area.size().is_finite() || !area.is_positive() {
+        let origin = if area.min.is_finite() {
+            area.min
+        } else {
+            Pos2::ZERO
+        };
+        area = Rect::from_min_max(origin, origin);
+    }
     area = area.shrink2(vec2(
         14.0_f32.min(area.width() / 8.0),
         12.0_f32.min(area.height() / 4.0),
@@ -382,6 +385,38 @@ mod tests {
             }
         }
         slots
+    }
+
+    #[test]
+    fn minimized_or_fully_docked_viewports_collapse_all_slots() {
+        for (width, height, dock) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 600.0, 0.0),
+            (1280.0, 0.0, 0.0),
+            (1280.0, 600.0, 600.0),
+            (1280.0, 600.0, 800.0),
+        ] {
+            let mut case = input(width, height, 15);
+            case.rhi_dock_height = dock;
+            case.toasts_count = usize::MAX;
+            let slots = solve_hud_layout(case);
+            let point = Rect::from_min_max(case.screen.min, case.screen.min);
+            for rect in [
+                slots.top_left_command,
+                slots.top_center_sim.unwrap(),
+                slots.top_right_dock,
+                slots.product_rail,
+                slots.meso_dock.unwrap(),
+                slots.verify_strip.unwrap(),
+                slots.right_inspector.unwrap(),
+                slots.bottom_timeline,
+                slots.scale_bar_rect(),
+                slots.zoom_pill_rect(),
+                slots.toast_region(),
+            ] {
+                assert_eq!(rect, point, "{case:?}");
+            }
+        }
     }
 
     #[test]
