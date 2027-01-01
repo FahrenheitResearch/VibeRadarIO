@@ -34,7 +34,7 @@ const FPS_PRESETS: &[f32] = &[10.0, 30.0, 60.0];
 /// Render the RadarScope Pro obsidian top toolbar with brand mark, site selector pill,
 /// feed controls, layout switcher, ruler toggle, hero CUDA PTX vs CPU Rayon toggle, and VRAM pill.
 pub fn draw_top_bar(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     state: &mut UiState,
     cctx: &mut ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
@@ -44,11 +44,10 @@ pub fn draw_top_bar(
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .inner_margin(Margin::symmetric(10, 5));
 
-    #[allow(deprecated)]
     Panel::top("recast_top_bar")
         .frame(panel_frame)
         .min_size(38.0)
-        .show(ctx, |ui| {
+        .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -354,7 +353,7 @@ fn draw_cuda_hero_toggle(ui: &mut Ui, state: &mut UiState, telemetry: &BackendTe
 /// Render the classic RadarScope bottom playback transport bar with timeline scrubber,
 /// exact UTC timestamp, FPS controls, and live async ingest progress bar.
 pub fn draw_bottom_transport(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     state: &mut UiState,
     cctx: &ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
@@ -364,10 +363,9 @@ pub fn draw_bottom_transport(
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .inner_margin(Margin::symmetric(10, 5));
 
-    #[allow(deprecated)]
     Panel::bottom("recast_bottom_transport")
         .frame(panel_frame)
-        .show(ctx, |ui| {
+        .show_inside(ui, |ui| {
             // Optional slim cyan ingest progress strip
             let mut cancel_clicked = false;
             if let Some((done, total, msg)) = &state.loading_progress {
@@ -606,7 +604,7 @@ pub fn draw_bottom_transport(
 /// Products, Elevation Tilts, Rendering & Processing, Map & Overlays, CUDA PTX Engine & Frame Ring,
 /// and Local Folder Loader.
 pub fn draw_right_drawer(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     state: &mut UiState,
     cctx: &mut ChromeContext<'_>,
     commands: &mut Vec<UiCommand>,
@@ -620,12 +618,11 @@ pub fn draw_right_drawer(
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .inner_margin(Margin::symmetric(8, 6));
 
-    #[allow(deprecated)]
     Panel::right("recast_right_drawer")
         .frame(panel_frame)
         .resizable(false)
         .exact_size(272.0)
-        .show(ctx, |ui| {
+        .show_inside(ui, |ui| {
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1418,9 +1415,9 @@ mod tests {
                 detection_count: 0,
                 alerts_updating: true,
             };
-            draw_top_bar(ui.ctx(), &mut state, &mut cctx, &mut cmds);
-            draw_bottom_transport(ui.ctx(), &mut state, &cctx, &mut cmds);
-            draw_right_drawer(ui.ctx(), &mut state, &mut cctx, &mut cmds);
+            draw_top_bar(ui, &mut state, &mut cctx, &mut cmds);
+            draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
+            draw_right_drawer(ui, &mut state, &mut cctx, &mut cmds);
         });
         assert!(!out.shapes.is_empty());
 
@@ -1473,9 +1470,9 @@ mod tests {
                 detection_count: 2,
                 alerts_updating: false,
             };
-            draw_top_bar(ui.ctx(), &mut state, &mut cctx, &mut cmds);
-            draw_bottom_transport(ui.ctx(), &mut state, &cctx, &mut cmds);
-            draw_right_drawer(ui.ctx(), &mut state, &mut cctx, &mut cmds);
+            draw_top_bar(ui, &mut state, &mut cctx, &mut cmds);
+            draw_bottom_transport(ui, &mut state, &cctx, &mut cmds);
+            draw_right_drawer(ui, &mut state, &mut cctx, &mut cmds);
         });
         assert!(!out2.shapes.is_empty());
     }

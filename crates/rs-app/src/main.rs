@@ -207,9 +207,9 @@ impl eframe::App for RecastScopeApp {
                 detection_count,
                 alerts_updating,
             };
-            draw_top_bar(&ctx, &mut self.state, &mut cctx, &mut self.commands);
-            draw_bottom_transport(&ctx, &mut self.state, &cctx, &mut self.commands);
-            draw_right_drawer(&ctx, &mut self.state, &mut cctx, &mut self.commands);
+            draw_top_bar(ui, &mut self.state, &mut cctx, &mut self.commands);
+            draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
+            draw_right_drawer(ui, &mut self.state, &mut cctx, &mut self.commands);
         }
 
         // 5. Central synchronized 1 / 2 / 4-pane slippy-map viewport + GIS overlays.
