@@ -4,6 +4,7 @@ mod arwen_modal;
 mod chrome;
 mod colorbar;
 mod engine;
+mod meso_overlay;
 mod modals;
 mod overlays;
 mod rhi_panel;
