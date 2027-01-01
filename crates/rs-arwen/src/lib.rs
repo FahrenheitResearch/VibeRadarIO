@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod bridge;
 pub mod export;
 pub mod forward_op;
+pub mod hrrr_runner;
 pub mod live_sim;
 pub mod meso_compute;
 pub mod tile_plan;

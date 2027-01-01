@@ -1,0 +1,870 @@
+//! Single-domain, real-data ArWen forecasts. The Python environment that
+//! prepares the domain also owns its physics registry and evidence formats.
+
+use crate::{ArwenEnvironment, ArwenSupervisedRun, render_arwen_tiles_toml, spawn_arwen_run};
+use rs_core::{ArwenInitSource, ArwenLaunchMode, ArwenRunConfig};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HrrrRunPlanSummary {
+    pub source: String,
+    pub cycle_utc: String,
+    pub duration_hours: f32,
+    pub dx_m: u32,
+    pub nx: u32,
+    pub ny: u32,
+    pub physics_profile: String,
+    pub history_vars: Vec<String>,
+}
+
+pub fn meso_history_vars() -> &'static [&'static str] {
+    &[
+        "REFL_10CM",
+        "U",
+        "V",
+        "W",
+        "T",
+        "P",
+        "PB",
+        "PH",
+        "PHB",
+        "QVAPOR",
+        "QRAIN",
+        "QGRAUP",
+        "QHAIL",
+        "T2",
+        "Q2",
+        "PSFC",
+        "U10",
+        "V10",
+        "HGT",
+        "XLAT",
+        "XLONG",
+    ]
+}
+
+impl From<&ArwenRunConfig> for HrrrRunPlanSummary {
+    fn from(cfg: &ArwenRunConfig) -> Self {
+        Self {
+            source: cfg.init_source.as_cli_str().into(),
+            cycle_utc: if cfg.launch_mode == ArwenLaunchMode::Hrrr1kmLive {
+                "latest".into()
+            } else {
+                cfg.reanalysis_cycle_utc.trim().into()
+            },
+            duration_hours: cfg.duration_hours,
+            dx_m: cfg.dx_m,
+            nx: cfg.domain_nx,
+            ny: cfg.domain_ny,
+            physics_profile: cfg.physics.profile_id().into(),
+            history_vars: meso_history_vars().iter().map(|&s| s.into()).collect(),
+        }
+    }
+}
+
+const SCRIPT: &str = "arwen_hrrr_meso_runner.py";
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Standalone launcher. Pass --domain-only to validate and write the real
+/// ArWen authorities without probing mirrors, downloading or starting CUDA.
+pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) -> String {
+    // The public renderer returns a full example for auto/on, a table for
+    // off. Reuse just its table, never its example GFS cycle or physics.
+    let rendered = render_arwen_tiles_toml(cfg);
+    let (_, tiles) = rendered.rsplit_once("[tiles]").expect("tile_plan schema");
+    let geog = cfg.geog_root.trim();
+    let settings = json!({
+        "root": absolute(work_dir),
+        "plan": HrrrRunPlanSummary::from(cfg),
+        "center": [cfg.center_lat, cfg.center_lon],
+        "mp": cfg.physics.mp_physics_id(),
+        "scan_minutes": cfg.scan_interval_min,
+        "geog": if geog.is_empty() { PathBuf::new() } else { absolute(Path::new(geog)) },
+        "tiles": format!("[tiles]{tiles}"),
+    });
+    // A JSON string literal prevents paths or user-entered cycles from
+    // becoming Python syntax. Keep the driver runnable outside Studio.
+    format!(
+        "#!/usr/bin/env python3\nimport json\nCFG = json.loads({})\n{DRIVER}",
+        json!(settings.to_string())
+    )
+}
+
+const DRIVER: &str = r#"
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import traceback
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(CFG["root"])
+DATA = ROOT / "data"
+PREPARED = ROOT / "prepared"
+OUT = ROOT / "wrfout"
+CONFIG = ROOT / "experiment.toml"
+WPS = ROOT / "namelist.wps"
+PLAN = CFG["plan"]
+SOURCE = PLAN["source"]
+CLI = [sys.executable, "-B", "-u", "-m", "gpuwm.cli"]
+CYCLE_FORMAT = "%Y-%m-%d %H:00Z"
+
+
+def emit(stage, message, event="stage", **details):
+    record = dict(event=event, stage=stage, message=message, **details)
+    with (ROOT / "events.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def resolve_cycle(seconds, probe):
+    from gpuwm.fetch import parse_cycle, resolve_latest_cycle
+    from gpuwm.hrrr_forecast import hrrr_cycle_horizon
+
+    request = PLAN["cycle_utc"]
+    hours = math.ceil(seconds / 3600)
+    if request.lower() != "latest":
+        cycle = datetime.strptime(request, CYCLE_FORMAT)
+        if cycle.strftime(CYCLE_FORMAT) != request:
+            raise ValueError("Use YYYY-MM-DD HH:00Z for the UTC cycle")
+        parse_cycle(cycle.strftime("%Y-%m-%dT%H"), SOURCE)
+    else:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if SOURCE == "era5":
+            # ERA5T has a publication delay and must cover the END too.
+            return resolve_latest_cycle(SOURCE, hours, now=now - timedelta(hours=hours))
+        hour = now.replace(minute=0, second=0, microsecond=0)
+        try:
+            from gpuwm.da.background import plan_background_cycle
+            cycle = plan_background_cycle(
+                SOURCE, init=hour, now=now, run_seconds=seconds).cycle
+        except (ImportError, ValueError) as error:
+            # A long forecast from f00 may fit an extended HRRR cycle
+            # even when a forecast initialized at the current hour cannot.
+            cycle = hour - timedelta(hours=2)
+            if SOURCE == "gfs" or hours > 18:
+                cycle -= timedelta(hours=cycle.hour % 6)
+            emit("resolve", f"{error}. Fallback candidate {cycle:{CYCLE_FORMAT}}")
+        if probe:
+            # The planner estimates lag. The fetcher's HEAD probes check
+            # the last required objects and fetch rechecks named cycles.
+            try:
+                cycle = resolve_latest_cycle(SOURCE, hours, now=now)
+            except (OSError, RuntimeError, ValueError) as error:
+                emit("resolve", f"{error}. Fetch must verify {cycle:{CYCLE_FORMAT}}")
+    if SOURCE == "hrrr" and hours > hrrr_cycle_horizon(cycle):
+        raise ValueError("This HRRR cycle cannot cover the run. Choose 00/06/12/18Z.")
+    return cycle
+
+
+def geography():
+    from gpuwm.doctor import geography_gaps
+    from gpuwm.geog_assets import default_geog_root
+
+    choices = [CFG["geog"]] if CFG["geog"] else [
+        os.getenv("GPUWM_GEOG_ROOT"), os.getenv("WPS_GEOG"),
+        default_geog_root(), Path.home() / "Downloads" / "WPS_GEOG"]
+    for value in filter(None, choices):
+        path = Path(value).expanduser().resolve()
+        if path.is_dir() and not geography_gaps(path):
+            return path
+    return None
+
+
+def hrrr_inputs(exp):
+    from dataclasses import replace
+    from gpuwm import hrrr_route_inputs as route
+
+    paths = route.route_input_paths(CONFIG)
+    refusal = route.coverage_refusal(exp)
+    if refusal:
+        raise ValueError(refusal)
+    run = exp.root.run
+    # The shared namelist renderer is for NESTS, which always set cu=0.
+    # Single-domain HRRR instead pins the profile's actual d01 switches
+    # (including KF for NSSL2/Morrison). Re-import and check the final bytes.
+    template = replace(exp, domains=(replace(exp.root, run=replace(run, cu_physics=0)),))
+    namelist = route.render_namelist_input(template)
+    namelist = re.sub(r"(?m)^ cu_physics\s*=.*$", f" cu_physics = {run.cu_physics},", namelist)
+    if run.mp_physics == 10:
+        namelist = namelist.replace("&physics\n", f"&physics\n morr_rimed_ice = {run.morr_rimed_ice},\n")
+    paths["target_domain"].write_text(route.render_target_domain(exp), encoding="utf-8")
+    paths["namelist_input"].write_text(namelist, encoding="utf-8")
+    route.verify_round_trip(exp, WPS, paths["namelist_input"])
+
+
+def domain(cycle, seconds, interval):
+    from gpuwm import domain_wizard as wizard
+
+    nx, ny, dx = PLAN["nx"], PLAN["ny"], PLAN["dx_m"]
+    projection = wizard._projection_entries(
+        *CFG["center"], choice="lambert" if SOURCE == "hrrr" else "auto")
+    area = wizard.fetch_area_hint(projection, nx, ny, source=SOURCE, root_dx_m=dx)
+    fetch = dict(source=SOURCE, cycle=cycle.strftime("%Y-%m-%dT%H"),
+                 hours=math.ceil(seconds / 3600), area=area, out="data")
+    if SOURCE != "hrrr":
+        fetch["cadence"] = 1
+    geometry = dict(projection=projection, dims=[(nx, ny)], ratios=(), root_dx_m=dx)
+    text = wizard.render_config(
+        name="arwen_meso", start_time=cycle, hours=seconds / 3600,
+        **geometry, fetch_hints=fetch, case_data=None,
+        profile=PLAN["physics_profile"], history_interval_s=interval,
+        cumulus_requested=SOURCE == "hrrr")
+    # Keep the wizard's stable clock unless a requested whole-second
+    # duration or scan would fall between model steps. Only shorten it.
+    dt = wizard.root_time_step_s(CFG["center"][0], dx)
+    if seconds % dt or interval % dt:
+        common = math.gcd(seconds, interval, 60)
+        step = next(s for s in range(int(dt), 0, -1) if common % s == 0)
+        text = re.sub(r"(?m)^time_step_fract_(num|den) = .*\n", "", text)
+        text = re.sub(r"(?m)^time_step = .*$", f"time_step = {step}", text)
+    text = re.sub(r"(?m)^run_seconds = .*$", f"run_seconds = {seconds}.0", text)
+    text += "\n[output]\nhistory_vars = " + json.dumps(PLAN["history_vars"]) + "\n\n"
+    text += CFG["tiles"]
+    exp = wizard.experiment_from_text(text, source=SOURCE)
+    if exp.root.run.mp_physics != CFG["mp"]:
+        raise ValueError("ArWen profile disagrees with requested mp_physics")
+    wps = wizard.render_wps_namelist(**geometry, source=SOURCE)
+    # GFS and ERA5 default to coarser forcing, but we request hourly data.
+    wps = re.sub(r"interval_seconds\s*=\s*\d+", "interval_seconds = 3600", wps)
+    CONFIG.write_bytes(text.encode("utf-8"))
+    WPS.write_bytes(wps.encode("utf-8"))
+    if SOURCE == "hrrr":
+        hrrr_inputs(exp)
+    (ROOT / "run_plan.json").write_text(json.dumps(
+        dict(PLAN, cycle_utc=cycle.strftime(CYCLE_FORMAT)), indent=2), encoding="utf-8")
+    return fetch
+
+
+def run(stage, command):
+    # No shell, and drain both streams together so downloader progress
+    # (including carriage-return updates) cannot block behind stderr.
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace") as process:
+        last = ""
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if line.strip():
+                last = line.strip()
+                emit(stage, last, "progress")
+        if process.wait():
+            raise RuntimeError(f"ArWen {stage} exited with status {process.returncode}. {last}")
+
+
+def acquire(fetch):
+    args = [*CLI, "fetch", "--source", SOURCE, "--cycle", fetch["cycle"],
+            "--hours", str(fetch["hours"]), "--area=" + fetch["area"]]
+    if "cadence" in fetch:
+        args += ["--cadence", str(fetch["cadence"])]
+    if SOURCE == "gfs" and PLAN["cycle_utc"].lower() != "latest":
+        # The operational CGI subsetter has limited retention.
+        args += ["--mode", "full-file"]
+    run("fetch", [*args, "--out", DATA])
+    if SOURCE == "era5":
+        # ArWen emits a CDS request and its matching retrieval program.
+        grib = DATA / "era5-combined.grib"
+        if not grib.exists():
+            emit("fetch", "Retrieving ERA5 with cdsapi and your CDS credentials")
+            run("fetch", [sys.executable, "-B", "-u", DATA / "era5-cds-retrieve.py"])
+        run("fetch", [*args, "--validate", grib])
+
+
+def prepare(cycle, seconds, interval, geog):
+    from gpuwm.fetch import sha256_file
+
+    stamp = cycle.strftime("%Y-%m-%d_%H:%M:%S")
+    args = [*CLI, "prep", "--source", SOURCE, "--geog-root", geog,
+            "--wps-namelist", WPS, "--output-root", PREPARED]
+    if SOURCE == "hrrr":
+        from gpuwm.hrrr_route_inputs import route_input_paths
+        files = route_input_paths(CONFIG)
+        manifest = DATA / "SHA256SUMS"
+        args += ["--source-root", DATA, "--domain-spec", files["target_domain"],
+                 "--namelist-input", files["namelist_input"], "--valid-time", stamp,
+                 "--physics-profile", PLAN["physics_profile"], "--run-seconds", str(seconds),
+                 "--history-interval-seconds", str(interval)]
+    elif SOURCE == "gfs":
+        # Prep binds the GFS manifest itself when both digest flags are omitted.
+        args += ["--gfs-series", DATA / "gfs-series.tsv", "--cycle", stamp,
+                 "--experiment-config", CONFIG]
+    else:
+        from gpuwm.bridges import resolve_source_decoder
+        from gpuwm.domain_wizard import _PACKAGED_VTABLE
+        from gpuwm.era5_direct import INPUT_MANIFEST_SCHEMA
+        paths = dict(grib=DATA / "era5-combined.grib", vtable=_PACKAGED_VTABLE,
+                     bridge=resolve_source_decoder("era5"), wps_namelist=WPS,
+                     experiment_config=CONFIG)
+        files = {role: dict(name=path.name, sha256=sha256_file(path))
+                 for role, path in paths.items()}
+        manifest = ROOT / "era5-input-manifest.json"
+        manifest.write_text(json.dumps(dict(schema=INPUT_MANIFEST_SCHEMA, files=files)),
+                            encoding="utf-8")
+        args += ["--grib", paths["grib"], "--vtable", paths["vtable"],
+                 "--bridge", paths["bridge"], "--experiment-config", CONFIG]
+    if SOURCE != "gfs":
+        args += ["--source-manifest", manifest, "--source-manifest-sha256", sha256_file(manifest)]
+    run("prep", args)
+
+
+def sim_command():
+    # HRRR publishes its own hash-bound authority pair. Never edit it.
+    config, wps = CONFIG, WPS
+    if SOURCE == "hrrr":
+        config, wps = PREPARED / "experiment.toml", PREPARED / "namelist.wps"
+    args = [*CLI, "sim", PREPARED, "--experiment-config", config, "--wps-namelist", wps,
+            "--outdir", OUT, "--run-stamp", "off", "--progress-format", "jsonl"]
+    tiles = tomllib.loads(CFG["tiles"])["tiles"]
+    if SOURCE != "hrrr" or tiles["mode"] == "off":
+        return args
+    # Only the prepared single-domain runner exposes the HRRR tile override.
+    # Ask sim for its actual command including all three verified digests.
+    printed = subprocess.check_output([*args, "--print-command"], encoding="utf-8")
+    command = shlex.split(printed.strip().splitlines()[-1])
+    if command[:3] != [sys.executable, "-m", "gpuwm.prepared_single_domain_forecast"]:
+        raise RuntimeError("Unexpected gpuwm sim runner for single-domain HRRR")
+    return [*command, "--tiles", json.dumps(tiles)]
+
+
+def publish_frames(seen):
+    # sim owns an empty --outdir and atomically publishes into its wrfout/
+    # child. Expose those same durable files directly to the bridge too.
+    if not OUT.is_dir():
+        return
+    frames = list((OUT / "wrfout").glob("wrfout_d0*"))
+    # The bridge already polls chain/run/wrfout and chain/run-*/run/wrfout.
+    # Surface deeper layouts without reporting those standard paths twice.
+    chain = ROOT / "chain"
+    if chain.is_dir():
+        for directory in chain.glob("**/wrfout"):
+            parts = directory.relative_to(chain).parts
+            if parts == ("run", "wrfout") or (len(parts) == 3 and
+                    parts[0].startswith("run-") and parts[1] == "run"):
+                continue
+            frames.extend(directory.glob("wrfout_d0*"))
+    for frame in sorted(frames):
+        if frame.name in seen or not re.fullmatch(r"wrfout_d0\d_\d{4}-\d\d-\d\d_\d\d_\d\d_\d\d", frame.name):
+            continue
+        target = OUT / frame.name
+        try:
+            os.link(frame, target)
+        except FileExistsError:
+            raise
+        except OSError:
+            part = target.with_suffix(".part")
+            shutil.copyfile(frame, part)
+            part.replace(target)
+        seen.add(frame.name)
+        emit("sim", frame.name, "frame", path=str(target))
+
+
+def progress(offset):
+    path = OUT / "progress.jsonl"
+    if not path.is_file():
+        return offset
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if not line.endswith(b"\n"):
+                break
+            offset += len(line)
+            record = json.loads(line)
+            emit("sim", record.get("text", ""), "progress", progress=record)
+    return offset
+
+
+def simulate():
+    seen = set()
+    offset = 0
+    with subprocess.Popen(sim_command()) as process:
+        try:
+            while process.poll() is None:
+                offset = progress(offset)
+                publish_frames(seen)
+                time.sleep(0.25)
+            progress(offset)
+            publish_frames(seen)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+        if process.returncode or not seen:
+            raise RuntimeError(f"ArWen sim exited {process.returncode}, {len(seen)} frames")
+
+
+def main():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    os.chdir(ROOT)
+    sys.stdout.reconfigure(encoding="utf-8")
+    os.environ.update(GPUWM_WRFOUT_WRITER="rust", PYTHONUNBUFFERED="1",
+                      PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    stage = "resolve"
+    try:
+        domain_only = sys.argv[1:] == ["--domain-only"]
+        if sys.argv[1:] and not domain_only:
+            raise ValueError("Only --domain-only is supported")
+        if SOURCE not in ("hrrr", "gfs", "era5"):
+            raise ValueError("Select HRRR, GFS or ERA5")
+        if not 0.5 <= PLAN["duration_hours"] <= 48 or not 1 <= CFG["scan_minutes"] <= 60:
+            raise ValueError("Use 0.5–48 hours and a 1–60 minute history interval")
+        seconds = round(PLAN["duration_hours"] * 3600)
+        interval = round(CFG["scan_minutes"] * 60)
+        emit(stage, f"Resolving {SOURCE} {PLAN['cycle_utc']}")
+        geog = None if domain_only else geography()
+        cycle = resolve_cycle(seconds, probe=geog is not None)
+        stage = "domain"
+        emit(stage, f"{SOURCE} {cycle:{CYCLE_FORMAT}}")
+        fetch = domain(cycle, seconds, interval)
+        if domain_only:
+            emit("done", "Domain validated")
+            return 0
+        if geog is None:
+            emit("geog_missing", "WPS_GEOG missing — click Download WPS_GEOG in ArWen Studio", "error")
+            return 1
+        if PREPARED.exists() or (OUT.exists() and any(OUT.iterdir())):
+            raise FileExistsError("Choose a fresh work directory for this forecast")
+        stage = "fetch"
+        emit(stage, f"Downloading {SOURCE} {fetch['cycle']} through f{fetch['hours']:03d}")
+        acquire(fetch)
+        stage = "prep"
+        emit(stage, f"Preparing {SOURCE} with {geog}")
+        prepare(cycle, seconds, interval, geog)
+        stage = "sim"
+        emit(stage, f"Running {PLAN['physics_profile']}")
+        simulate()
+        emit("done", "Forecast complete")
+        return 0
+    except Exception as error:
+        traceback.print_exc()
+        emit(stage, str(error), "error")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#;
+
+fn python_for(env: &ArwenEnvironment) -> Result<PathBuf, String> {
+    if let Some(py) = &env.python_exe {
+        return Ok(py.clone());
+    }
+    if let Some(bin) = env.gpuwm_cli.as_deref().and_then(Path::parent) {
+        for directory in bin.ancestors().take(2) {
+            for name in ["python", "python3"] {
+                let py = directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+                if py.is_file() {
+                    return Ok(py);
+                }
+            }
+        }
+    }
+    Err("Select the Python interpreter with gpuwm installed in ArWen Studio".into())
+}
+
+// bridge::supervise is private. Its public spawn entry point takes an
+// executable and appends legacy arguments. Give both branches the same
+// fixed launcher, which ignores those arguments and only runs our driver.
+fn launcher(dir: &Path, python: &Path) -> std::io::Result<PathBuf> {
+    let py = python.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Non-UTF-8 Python path")
+    })?;
+    #[cfg(windows)]
+    {
+        if py.contains(['"', '\r', '\n']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid Python path",
+            ));
+        }
+        let file = dir.join("launch.cmd");
+        fs::write(
+            &file,
+            format!(
+                "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\n\"{}\" -B -u \"..\\{SCRIPT}\"\r\nexit /b %errorlevel%\r\n",
+                py.replace('%', "%%")
+            ),
+        )?;
+        Ok(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("launch.sh");
+        fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\nexec '{}' -B -u '../{SCRIPT}'\n",
+                py.replace('\'', "'\\''")
+            ),
+        )?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+        Ok(file)
+    }
+}
+
+/// Start a forecast in a dedicated work directory. The bridge owns process
+/// tree cancellation, log handles, live event tailing and output polling.
+pub fn spawn_hrrr_or_reanalysis_run(
+    env: &ArwenEnvironment,
+    cfg: &ArwenRunConfig,
+    work_dir: &Path,
+) -> Result<ArwenSupervisedRun, String> {
+    if !env.available {
+        return Err(format!("ArWen unavailable. {}", env.summary));
+    }
+    if !matches!(
+        cfg.launch_mode,
+        ArwenLaunchMode::Hrrr1kmLive | ArwenLaunchMode::ReanalysisHistorical
+    ) || !matches!(
+        cfg.init_source,
+        ArwenInitSource::Hrrr | ArwenInitSource::Gfs | ArwenInitSource::Era5
+    ) {
+        return Err("Select live or historical HRRR, GFS or ERA5".into());
+    }
+    let python = python_for(env)?;
+    let root = std::path::absolute(work_dir).map_err(|e| e.to_string())?;
+    let control = root.join(".arwen-supervisor");
+    let setup = || -> std::io::Result<PathBuf> {
+        fs::create_dir_all(&root)?;
+        // Keep the bridge's own config files isolated from real authorities.
+        fs::create_dir(&control)?;
+        fs::write(
+            root.join(SCRIPT),
+            generate_hrrr_orchestrator_script(cfg, &root),
+        )?;
+        fs::write(
+            root.join("run_plan.json"),
+            serde_json::to_vec_pretty(&HrrrRunPlanSummary::from(cfg))?,
+        )?;
+        launcher(&control, &python)
+    };
+    let executable = setup().map_err(|e| format!("Setting up {} failed: {e}", root.display()))?;
+    let launch_env = ArwenEnvironment {
+        python_exe: Some(executable.clone()),
+        gpuwm_cli: Some(executable),
+        ..env.clone()
+    };
+    let result = spawn_arwen_run(&launch_env, cfg, &control);
+    // These fixed bridge inputs were just created in our exclusive
+    // directory. The launcher never consumes any of them.
+    for name in [
+        "arwen_viberadar_live_wrf.py",
+        "arwen_viberadar.py",
+        "arwen_viberadar.json",
+        "arwen_viberadar.toml",
+        "arwen_viberadar.namelist.wps",
+    ] {
+        let _ = fs::remove_file(control.join(name));
+    }
+    let mut run = result?;
+    run.events_path = root.join("events.jsonl");
+    run.work_dir = root;
+    Ok(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_core::{ArwenTileMode, ArwenTileStore, ArwenTileWriteMode};
+    use serde_json::Value;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    struct Work(PathBuf);
+
+    impl Work {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "arwen meso's {} {name} {:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, cfg: &ArwenRunConfig) -> PathBuf {
+            let path = self.0.join(SCRIPT);
+            fs::write(&path, generate_hrrr_orchestrator_script(cfg, &self.0)).unwrap();
+            path
+        }
+
+        fn domain(&self, cfg: &ArwenRunConfig, env: &ArwenEnvironment) -> String {
+            let mut py = Command::new(env.python_exe.as_ref().unwrap());
+            if let Some(repo) = &env.arwen_repo {
+                py.env("PYTHONPATH", repo);
+            }
+            let output = py
+                .args(["-B", "-X", "utf8"])
+                .arg(self.write(cfg))
+                .arg("--domain-only")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::read_to_string(self.0.join("experiment.toml")).unwrap()
+        }
+    }
+
+    impl Drop for Work {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python() -> PathBuf {
+        if let Some(path) = std::env::var_os("GPUWM_PYTHON") {
+            return path.into();
+        }
+        let output = ["python", "python3"]
+            .into_iter()
+            .find_map(|py| {
+                Command::new(py)
+                    .args(["-B", "-c", "import sys; print(sys.executable)"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            })
+            .expect("Python is required for the launcher tests");
+        PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+
+    // Offline validation against the real package when installed. The
+    // portable syntax and plan tests below need only Python and Rust.
+    fn arwen() -> Option<ArwenEnvironment> {
+        let py = python();
+        let env = crate::detect_arwen_environment(py.to_str().unwrap());
+        if !env.available {
+            eprintln!("ArWen integration unavailable: {}", env.summary);
+            return None;
+        }
+        Some(ArwenEnvironment {
+            python_exe: Some(python_for(&env).unwrap()),
+            ..env
+        })
+    }
+
+    #[test]
+    fn python_compiles_and_config_is_data() {
+        let work = Work::new("compile");
+        let cfg = ArwenRunConfig {
+            launch_mode: ArwenLaunchMode::ReanalysisHistorical,
+            reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+            geog_root: "a path with spaces and 'quotes'".into(),
+            ..Default::default()
+        };
+        let path = work.write(&cfg);
+        let output = Command::new(python())
+            .args(["-m", "py_compile"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(python())
+            .args([
+                "-B",
+                "-c",
+                "import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])['CFG']))",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        let settings: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(settings["plan"]["cycle_utc"], cfg.reanalysis_cycle_utc);
+        assert_eq!(
+            settings["plan"]["history_vars"],
+            json!([
+                "REFL_10CM",
+                "U",
+                "V",
+                "W",
+                "T",
+                "P",
+                "PB",
+                "PH",
+                "PHB",
+                "QVAPOR",
+                "QRAIN",
+                "QGRAUP",
+                "QHAIL",
+                "T2",
+                "Q2",
+                "PSFC",
+                "U10",
+                "V10",
+                "HGT",
+                "XLAT",
+                "XLONG"
+            ])
+        );
+        assert_eq!(settings["mp"], 18);
+        assert_eq!(settings["plan"]["dx_m"], 1000);
+        assert_eq!(
+            settings["tiles"],
+            "[tiles]\nmode = \"auto\"\nstore = \"host\"\nwrite_mode = \"ring\"\n"
+        );
+    }
+
+    #[test]
+    fn live_hrrr_defaults_and_native_domain() {
+        let cfg = ArwenRunConfig {
+            reanalysis_cycle_utc: "ignored for live".into(),
+            duration_hours: 0.5,
+            ..Default::default()
+        };
+        let summary = HrrrRunPlanSummary::from(&cfg);
+        assert_eq!(summary.cycle_utc, "latest");
+        assert_eq!(summary.source, "hrrr");
+        assert!(summary.physics_profile.starts_with("nssl2-mp18-"));
+        let Some(env) = arwen() else { return };
+        let work = Work::new("live");
+        let toml = work.domain(&cfg, &env);
+        for line in [
+            "mp_physics = 18",
+            "dx = 1000.0",
+            "nx = 240",
+            "ny = 240",
+            "run_seconds = 1800.0",
+            "history_interval_s = 300.0",
+            "hours = 1",
+            "[tiles]\nmode = \"auto\"",
+            "[output]\nhistory_vars = ",
+        ] {
+            assert!(toml.contains(line), "{line}");
+        }
+        assert!(!toml.contains("tile_nx"));
+        let target: Value =
+            serde_json::from_slice(&fs::read(work.0.join("experiment.d01-target.json")).unwrap())
+                .unwrap();
+        assert_eq!(target["ref_lat"], cfg.center_lat);
+        assert_eq!(target["ref_lon"], cfg.center_lon);
+        let wps = fs::read_to_string(work.0.join("namelist.wps")).unwrap();
+        assert!(wps.contains("e_we") && wps.contains("= 241,"));
+        assert!(work.0.join("experiment.namelist.input").is_file());
+    }
+
+    #[test]
+    fn historical_sources_and_tile_modes() {
+        let Some(env) = arwen() else { return };
+        for source in [
+            ArwenInitSource::Gfs,
+            ArwenInitSource::Hrrr,
+            ArwenInitSource::Era5,
+        ] {
+            let mut cfg = ArwenRunConfig {
+                launch_mode: ArwenLaunchMode::ReanalysisHistorical,
+                reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+                init_source: source,
+                duration_hours: 12.0,
+                scan_interval_min: 2.5,
+                ..Default::default()
+            };
+            cfg.tiles.mode = if source == ArwenInitSource::Era5 {
+                ArwenTileMode::Off
+            } else {
+                ArwenTileMode::On
+            };
+            cfg.tiles.store = ArwenTileStore::Device;
+            cfg.tiles.write_mode = ArwenTileWriteMode::Shadow;
+            cfg.tiles.tile_nx = 128;
+            cfg.tiles.tile_ny = 128;
+            let work = Work::new(source.as_cli_str());
+            let toml = work.domain(&cfg, &env);
+            assert!(toml.contains(&format!("source = \"{}\"", source.as_cli_str())));
+            assert!(toml.contains("start_time = 2024-05-21T18:00:00"));
+            assert!(toml.contains("cycle = \"2024-05-21T18\""));
+            assert!(toml.contains("run_seconds = 43200.0"));
+            assert!(toml.contains("hours = 12"));
+            assert!(toml.contains("history_interval_s = 150.0"));
+            let tiles = toml.split_once("[tiles]").unwrap().1.trim();
+            if cfg.tiles.mode == ArwenTileMode::Off {
+                assert_eq!(tiles, "mode = \"off\"");
+            } else {
+                assert_eq!(
+                    tiles,
+                    "mode = \"on\"\ntile_nx = 128\ntile_ny = 128\nnbuffers = 2\nstore = \"device\"\nwrite_mode = \"shadow\""
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extended_cycle_and_fractional_clocks() {
+        let Some(env) = arwen() else { return };
+        for (hours, minutes, seconds, interval, leads) in
+            [(48.0, 5.0, 172800, 300, 48), (1.33, 2.1, 4788, 126, 2)]
+        {
+            let cfg = ArwenRunConfig {
+                launch_mode: ArwenLaunchMode::ReanalysisHistorical,
+                reanalysis_cycle_utc: "2024-05-21 18:00Z".into(),
+                duration_hours: hours,
+                scan_interval_min: minutes,
+                ..Default::default()
+            };
+            let work = Work::new(&format!("clock-{seconds}"));
+            let toml = work.domain(&cfg, &env);
+            assert!(toml.contains(&format!("history_interval_s = {interval}.0")));
+            assert!(toml.contains(&format!("run_seconds = {seconds}.0")));
+            assert!(toml.contains(&format!("hours = {leads}\n")));
+            let namelist = fs::read_to_string(work.0.join("experiment.namelist.input")).unwrap();
+            assert!(namelist.contains("cu_physics = 1,"));
+        }
+    }
+
+    #[test]
+    fn supervised_errors_before_download() {
+        let Some(env) = arwen() else { return };
+        for (name, cycle, stage) in [
+            ("invalid", "2024-05-21 18:30Z", "resolve"),
+            ("missing", "2024-05-21 18:00Z", "geog_missing"),
+        ] {
+            let work = Work::new(name);
+            let cfg = ArwenRunConfig {
+                launch_mode: ArwenLaunchMode::ReanalysisHistorical,
+                reanalysis_cycle_utc: cycle.into(),
+                geog_root: work.0.join("absent").to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let mut run = spawn_hrrr_or_reanalysis_run(&env, &cfg, &work.0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(status) = run.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            assert!(!status.success());
+            let lines = run.poll_events().unwrap();
+            let stderr = fs::read_to_string(&run.stderr_log).unwrap();
+            assert!(!lines.is_empty(), "{stderr}");
+            let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+            assert_eq!(last["event"], "error");
+            assert_eq!(last["stage"], stage, "{stderr}");
+            if stage == "geog_missing" {
+                assert_eq!(
+                    last["message"],
+                    "WPS_GEOG missing — click Download WPS_GEOG in ArWen Studio"
+                );
+            }
+            assert!(!work.0.join("data").exists());
+            assert!(run.poll_outputs().is_empty());
+        }
+    }
+}
