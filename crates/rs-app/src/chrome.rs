@@ -8,7 +8,9 @@ use rs_core::{BackendTelemetry, CompactFrame, Product, RenderMode};
 use rs_ingest::find_site;
 use rs_map::BasemapStyle;
 
-use crate::state::{CompareMode, DataFeedMode, LoopMode, PaneLayout, UiCommand, UiState, ViewMode};
+use crate::state::{
+    CompareMode, DataFeedMode, LoopMode, PaneLayout, UiAction, UiCommand, UiState, ViewMode,
+};
 use crate::theme::{
     ACCENT_AMBER, ACCENT_CUDA, ACCENT_CYAN, ACCENT_LIVE, ACCENT_PHOSPHOR, ACCENT_WARN_SVR,
     ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_HOVER, BG_PANEL, BG_SURFACE, BORDER_SUBTLE,
@@ -139,6 +141,14 @@ pub fn draw_top_bar(
                     .clicked()
                 {
                     state.toggle_meso(cctx.meso_ready);
+                }
+                if beveled_button(ui, compact_button("SFC OI", false, ACCENT_PHOSPHOR))
+                    .on_hover_text(
+                        "Live keyless NOAA/AWC ASOS/METAR 2-pass Barnes surface mesoanalysis (B)",
+                    )
+                    .clicked()
+                {
+                    commands.push(UiAction::RefreshBarnesSurface);
                 }
                 let studio = if cctx.arwen_running {
                     led_button(ui, "ARWEN", ACCENT_AMBER)
@@ -365,6 +375,59 @@ fn segment(label: &str, active: bool) -> egui::Button<'_> {
     .min_size(vec2(24.0, 22.0))
 }
 
+fn beveled_button(ui: &mut Ui, button: egui::Button<'_>) -> egui::Response {
+    let response = ui.add(button.stroke(Stroke::NONE));
+    draw_bevel_rect(
+        ui.painter(),
+        response.rect,
+        Color32::TRANSPARENT,
+        response.is_pointer_button_down_on(),
+    );
+    response
+}
+
+fn draw_status_row(ui: &mut Ui, state: &UiState, commands: &mut Vec<UiCommand>) {
+    let pruned = state.disk_reclaimed_mb > 0.1;
+    if state.status_banner.is_empty() && state.barnes_status.is_none() && !pruned {
+        return;
+    }
+    ui.horizontal(|ui| {
+        // Reserve the cache action first so long status messages can't push it offscreen.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if pruned {
+                let label = format!("C: AUTO-PRUNED {:.0}MB", state.disk_reclaimed_mb);
+                let chip = egui::Button::new(mono_readout(label, TEXT_MUTED).size(11.0))
+                    .corner_radius(CONTROL_RADIUS)
+                    .fill(BG_SURFACE);
+                if beveled_button(ui, chip)
+                    .on_hover_text("Stop any active ArWen run and purge remaining disk cache now")
+                    .clicked()
+                {
+                    commands.push(UiAction::PurgeArwenDiskCache);
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if let Some(status) = &state.barnes_status {
+                    ui.scope(|ui| {
+                        if !state.status_banner.is_empty() {
+                            ui.set_max_width(ui.available_width() * 0.65);
+                        }
+                        ui.add(egui::Label::new(mono_readout(status, ACCENT_PHOSPHOR)).truncate())
+                            .on_hover_text(status);
+                    });
+                }
+                if !state.status_banner.is_empty() {
+                    let banner = RichText::new(&state.status_banner)
+                        .small()
+                        .color(TEXT_MUTED);
+                    ui.add(egui::Label::new(banner).truncate())
+                        .on_hover_text(&state.status_banner);
+                }
+            });
+        });
+    });
+}
+
 /// Render the classic RadarScope bottom playback transport bar with timeline scrubber,
 /// exact UTC timestamp, FPS controls, and live async ingest progress bar.
 pub fn draw_bottom_transport(
@@ -381,17 +444,7 @@ pub fn draw_bottom_transport(
     Panel::bottom("recast_bottom_transport")
         .frame(panel_frame)
         .show_inside(ui, |ui| {
-            if !state.status_banner.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&state.status_banner)
-                            .small()
-                            .color(TEXT_MUTED),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&state.status_banner);
-            }
+            draw_status_row(ui, state, commands);
             // Optional slim cyan ingest progress strip
             let mut cancel_clicked = false;
             if let Some((done, total, msg)) = &state.loading_progress {
@@ -1535,7 +1588,12 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 620.0));
-        let mut state = UiState::default();
+        let mut state = UiState {
+            barnes_status: Some("BARNES SFC READY".into()),
+            disk_reclaimed_mb: 128.4,
+            status_banner: "Long status message ".repeat(30),
+            ..Default::default()
+        };
         let mping = rs_map::MpingManager::new();
         let mut style = BasemapStyle::VectorOnly;
         let mut commands = Vec::new();
@@ -1562,20 +1620,29 @@ mod tests {
                             mping: &mping,
                         };
                         draw_top_bar(ui, state, &context, &mut commands);
+                        draw_bottom_transport(ui, state, &context, &mut commands);
                     },
                 )
             };
             let output = tick(vec![]);
             let mut target = None;
+            let mut barnes = false;
             for shape in output.shapes {
                 if let egui::epaint::Shape::Text(text) = shape.shape {
                     let rect = text.visual_bounding_rect();
                     assert!(screen.contains_rect(rect), "clipped {}", text.galley.text());
+                    if text.galley.text() == "BARNES SFC READY" {
+                        let format = &text.galley.job.sections[0].format;
+                        assert_eq!(format.color, ACCENT_PHOSPHOR);
+                        assert_eq!(format.font_id.family, FontFamily::Monospace);
+                        barnes = true;
+                    }
                     if text.galley.text() == label {
                         target = Some(rect.center());
                     }
                 }
             }
+            assert!(barnes);
             let pos = target.unwrap_or_else(|| panic!("missing {label}"));
             let button = |pressed| egui::Event::PointerButton {
                 pos,
@@ -1593,6 +1660,8 @@ mod tests {
         assert_eq!(state.compare_mode, CompareMode::SideBySide);
         click(&mut state, "Swipe");
         assert_eq!(state.compare_mode, CompareMode::Swipe);
+        click(&mut state, "SFC OI");
+        click(&mut state, "C: AUTO-PRUNED 128MB");
         click(&mut state, "Match NEXRAD");
         click(&mut state, "Split");
         assert_eq!(state.compare_mode, CompareMode::SideBySide);
@@ -1603,7 +1672,14 @@ mod tests {
         state.feed_mode = DataFeedMode::ArwenSim;
         click(&mut state, "ARWEN SIM");
         assert!(egui::Popup::is_any_open(&ctx));
-        assert_eq!(commands, [UiCommand::FetchMatchingObsForSim]);
+        assert_eq!(
+            commands,
+            [
+                UiAction::RefreshBarnesSurface,
+                UiAction::PurgeArwenDiskCache,
+                UiCommand::FetchMatchingObsForSim,
+            ]
+        );
     }
 
     #[test]
@@ -1749,6 +1825,7 @@ mod tests {
             "3D",
             "RHI",
             "MESO",
+            "SFC OI",
             "ARWEN",
             "1",
             "2",

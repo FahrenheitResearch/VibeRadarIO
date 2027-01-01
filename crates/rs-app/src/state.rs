@@ -189,6 +189,7 @@ pub struct SitePickerState {
 pub struct UiState {
     pub layout: PaneLayout,
     pub compare_mode: CompareMode,
+    pub verify_report: Option<rs_arwen::storm_verify::PairVerificationReport>,
     pub compare_swipe_pos: f32,
     pub compare_obs_product: Product,
     pub compare_sim_product: Product,
@@ -211,6 +212,9 @@ pub struct UiState {
     pub rhi_params: CrossSectionParams,
     pub arwen_modal_open: bool,
     pub arwen_config: ArwenRunConfig,
+    pub last_da_increments: Option<rs_arwen::flash_da_engine::FlashDaIncrements2D>,
+    pub barnes_status: Option<String>,
+    pub disk_reclaimed_mb: f32,
     pub meso: MesoOverlaySettings,
     pub meso_bar_open: bool,
     pub sounding_open: bool,
@@ -239,6 +243,7 @@ impl Default for UiState {
         Self {
             layout: PaneLayout::Single,
             compare_mode: CompareMode::Off,
+            verify_report: None,
             compare_swipe_pos: 0.5,
             compare_obs_product: Product::Reflectivity,
             compare_sim_product: Product::CompositeReflectivity,
@@ -261,6 +266,9 @@ impl Default for UiState {
             rhi_params: CrossSectionParams::default(),
             arwen_modal_open: false,
             arwen_config: ArwenRunConfig::default(),
+            last_da_increments: None,
+            barnes_status: None,
+            disk_reclaimed_mb: 0.0,
             meso: MesoOverlaySettings::default(),
             meso_bar_open: false,
             sounding_open: false,
@@ -303,6 +311,7 @@ impl UiState {
 
     pub fn set_layout(&mut self, layout: PaneLayout) {
         self.compare_mode = CompareMode::Off;
+        self.verify_report = None;
         self.layout = layout;
         self.active_pane = self.active_pane.min(layout.pane_count() - 1);
     }
@@ -474,6 +483,9 @@ pub enum UiCommand {
     CancelLoading,
     RefreshWarnings,
     StartArwenSim,
+    LaunchFlashDaNowcast,
+    RefreshBarnesSurface,
+    PurgeArwenDiskCache,
     StopArwenSim,
     ProbeArwenEnv,
     InstallArwenFullStack,
@@ -492,3 +504,5 @@ pub enum UiCommand {
     ResetZoom,
     JumpToFrame(usize),
 }
+
+pub use UiCommand as UiAction;

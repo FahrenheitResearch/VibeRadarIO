@@ -11,98 +11,34 @@ struct TickSpec {
     label: &'static str,
 }
 
-const REF_TICKS: &[TickSpec] = &[
-    TickSpec { value: -20.0, label: "-20" },
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 20.0, label: "20" },
-    TickSpec { value: 40.0, label: "40" },
-    TickSpec { value: 60.0, label: "60" },
-    TickSpec { value: 80.0, label: "80" },
-];
+// Use the same numeric literals for the tick position and its printed precision.
+macro_rules! ticks {
+    ($($v:literal),+) => {
+        &[$(TickSpec { value: $v as f32, label: stringify!($v) }),+]
+    };
+}
 
-const ARWEN_REF_TICKS: &[TickSpec] = &[
-    TickSpec { value: 5.0, label: "5" },
-    TickSpec { value: 15.0, label: "15" },
-    TickSpec { value: 25.0, label: "25" },
-    TickSpec { value: 35.0, label: "35" },
-    TickSpec { value: 45.0, label: "45" },
-    TickSpec { value: 55.0, label: "55" },
-    TickSpec { value: 65.0, label: "65" },
-    TickSpec { value: 75.0, label: "75" },
-];
+const REF_TICKS: &[TickSpec] = ticks!(-20, 0, 20, 40, 60, 80);
 
-const VEL_TICKS: &[TickSpec] = &[
-    TickSpec { value: -60.0, label: "-60" },
-    TickSpec { value: -30.0, label: "-30" },
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 30.0, label: "30" },
-    TickSpec { value: 60.0, label: "60" },
-];
+const ARWEN_REF_TICKS: &[TickSpec] = ticks!(5, 15, 25, 35, 45, 55, 65, 75);
 
-const CC_TICKS: &[TickSpec] = &[
-    TickSpec { value: 0.20, label: "0.2" },
-    TickSpec { value: 0.50, label: "0.5" },
-    TickSpec { value: 0.80, label: "0.8" },
-    TickSpec { value: 0.95, label: "0.95" },
-    TickSpec { value: 1.05, label: "1.05" },
-];
+const VEL_TICKS: &[TickSpec] = ticks!(-60, -30, 0, 30, 60);
 
-const ZDR_TICKS: &[TickSpec] = &[
-    TickSpec { value: -4.0, label: "-4" },
-    TickSpec { value: -2.0, label: "-2" },
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 2.0, label: "2" },
-    TickSpec { value: 4.0, label: "4" },
-    TickSpec { value: 6.0, label: "6" },
-    TickSpec { value: 8.0, label: "8" },
-];
+const CC_TICKS: &[TickSpec] = ticks!(0.2, 0.5, 0.8, 0.95, 1.05);
 
-const PHI_TICKS: &[TickSpec] = &[
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 90.0, label: "90" },
-    TickSpec { value: 180.0, label: "180" },
-    TickSpec { value: 270.0, label: "270" },
-    TickSpec { value: 360.0, label: "360" },
-];
+const ZDR_TICKS: &[TickSpec] = ticks!(-4, -2, 0, 2, 4, 6, 8);
 
-const SW_TICKS: &[TickSpec] = &[
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 10.0, label: "10" },
-    TickSpec { value: 20.0, label: "20" },
-    TickSpec { value: 30.0, label: "30" },
-];
+const PHI_TICKS: &[TickSpec] = ticks!(0, 90, 180, 270, 360);
 
-const AZS_TICKS: &[TickSpec] = &[
-    TickSpec { value: -15.0, label: "-15" },
-    TickSpec { value: -8.0, label: "-8" },
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 8.0, label: "8" },
-    TickSpec { value: 15.0, label: "15" },
-];
+const SW_TICKS: &[TickSpec] = ticks!(0, 10, 20, 30);
 
-const ET_TICKS: &[TickSpec] = &[
-    TickSpec { value: 5.0, label: "5" },
-    TickSpec { value: 20.0, label: "20" },
-    TickSpec { value: 35.0, label: "35" },
-    TickSpec { value: 50.0, label: "50" },
-    TickSpec { value: 65.0, label: "65" },
-];
+const AZS_TICKS: &[TickSpec] = ticks!(-15, -8, 0, 8, 15);
 
-const VIL_TICKS: &[TickSpec] = &[
-    TickSpec { value: 0.0, label: "0" },
-    TickSpec { value: 20.0, label: "20" },
-    TickSpec { value: 40.0, label: "40" },
-    TickSpec { value: 60.0, label: "60" },
-    TickSpec { value: 80.0, label: "80" },
-];
+const ET_TICKS: &[TickSpec] = ticks!(5, 20, 35, 50, 65);
 
-const MESH_TICKS: &[TickSpec] = &[
-    TickSpec { value: 0.5, label: "0.5" },
-    TickSpec { value: 1.5, label: "1.5" },
-    TickSpec { value: 2.5, label: "2.5" },
-    TickSpec { value: 3.5, label: "3.5" },
-    TickSpec { value: 4.5, label: "4.5" },
-];
+const VIL_TICKS: &[TickSpec] = ticks!(0, 20, 40, 60, 80);
+
+const MESH_TICKS: &[TickSpec] = ticks!(0.5, 1.5, 2.5, 3.5, 4.5);
 
 fn ticks_for(product: Product, arwen_palette: bool) -> &'static [TickSpec] {
     match product {
@@ -142,12 +78,6 @@ fn format_product_value(product: Product, value: f32) -> String {
 }
 
 fn meso_ticks(field: MesoField) -> &'static [TickSpec] {
-    // Use the same numeric literals for the tick position and its printed precision.
-    macro_rules! ticks {
-        ($($v:literal),+) => {
-            &[$(TickSpec { value: $v as f32, label: stringify!($v) }),+]
-        };
-    }
     match field {
         MesoField::Temp2m => ticks!(-20, 0, 32, 50, 70, 90, 110),
         MesoField::Dewpoint2m => ticks!(-10, 20, 40, 55, 70, 85),
@@ -163,11 +93,52 @@ fn meso_ticks(field: MesoField) -> &'static [TickSpec] {
         MesoField::Shear06 => ticks!(20, 40, 60, 85),
         MesoField::Mslp => ticks!(980, 996, 1012, 1024, 1036),
         MesoField::SbCin => ticks!(-300, -200, -100, -15),
+        MesoField::Ecape => ticks!(0, 500, 1000, 2000, 3000, 4500),
+        MesoField::Srh05 => ticks!(0, 50, 100, 175, 250, 400),
+        MesoField::EffectiveSrh => ticks!(0, 100, 200, 350, 500, 750),
+        MesoField::StpEff => ticks!(0, 1, 2, 4, 6, 10),
+        MesoField::Scp => ticks!(0, 2, 6, 12, 20, 30),
+        MesoField::Dcape => ticks!(0, 400, 800, 1200, 1600, 2200),
+        MesoField::Mfc => ticks!(-4, -2, 0, 2, 4, 8),
+        MesoField::Frontogenesis => ticks!(-4, 0, 4, 8, 12, 20),
+        MesoField::StreamwiseFrac => ticks!(0, 25, 50, 75, 90, 100),
+        MesoField::Vppgf => ticks!(-2, 0, 2, 5, 8, 12),
     }
 }
 
+fn meso_labels(field: MesoField) -> (&'static str, &'static str) {
+    match field {
+        MesoField::Srh05 => ("0-500m SRH", "m2/s2"),
+        MesoField::EffectiveSrh => ("EFF SRH", "m2/s2"),
+        MesoField::StpEff => ("STP-EFF", "index"),
+        MesoField::Stp | MesoField::Ehi | MesoField::Scp => (field.code(), "index"),
+        MesoField::Mfc => ("MFC", "g/kg/h"),
+        MesoField::Vppgf => ("VPPGF", "1e-2 m/s2"),
+        _ => (field.code(), field.unit()),
+    }
+}
+
+fn meso_heading(field: MesoField) -> String {
+    let (code, unit) = meso_labels(field);
+    match unit {
+        "index" => code.to_owned(),
+        "%" => format!("{code} %"),
+        _ => format!("{code} ({unit})"),
+    }
+}
+
+// The instrument scale can extend past a palette's masking or saturation thresholds.
+// Use one domain for the ramp, pixel positions and interactive readout.
+fn meso_range(field: MesoField) -> (f32, f32) {
+    if field == MesoField::SbCin {
+        return field.range(); // Include the weak-inhibition cutoff beyond the last mark.
+    }
+    let ticks = meso_ticks(field);
+    (ticks[0].value, ticks[ticks.len() - 1].value)
+}
+
 fn meso_ramp(field: MesoField) -> [[u8; 4]; 256] {
-    let (lo, hi) = field.range();
+    let (lo, hi) = meso_range(field);
     std::array::from_fn(|i| {
         let v = lo + (hi - lo) * (i as f32 / 255.0);
         let [r, g, b, _] = rs_core::sample_meso_color(field, v);
@@ -219,30 +190,43 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             colorbar_range_with_palette(product, arwen),
             ticks_for(product, arwen),
         ),
-        Strip::Meso(field) => (
-            field.code(),
-            field.label(),
-            field.unit(),
-            field.range(),
-            meso_ticks(field),
-        ),
+        Strip::Meso(field) => {
+            let (code, unit) = meso_labels(field);
+            (
+                code,
+                field.label(),
+                unit,
+                meso_range(field),
+                meso_ticks(field),
+            )
+        }
     };
     let painter = ui.painter();
 
     draw_beveled_rect(painter, rect, BG_PANEL);
     let inner = rect.shrink2(vec2(5.0, 3.0));
 
-    // Allow space for six-character codes such as MLCAPE.
-    let badge = painter.layout_no_wrap(code.into(), FontId::monospace(10.5), ACCENT_CYAN);
-    let badge_w = (badge.size().x + 8.0).max(34.0);
+    // Stack meso units inside the badge so long units leave both ramp ends readable.
+    let meso = matches!(strip, Strip::Meso(_));
+    let code_size = if meso && h < 32.0 { 9.0 } else { 10.5 };
+    let badge = painter.layout_no_wrap(code.into(), FontId::monospace(code_size), ACCENT_CYAN);
+    let mut suffix = (!unit.is_empty() && (meso || inner.width() >= 190.0))
+        .then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.5), TEXT_PRIMARY));
+    let stacked = if meso { suffix.take() } else { None };
+    let unit_width = stacked.as_ref().map_or(0.0, |s| s.size().x);
+    let badge_w = (badge.size().x.max(unit_width) + 8.0).max(34.0);
     let badge_rect = Rect::from_min_size(inner.min, vec2(badge_w, inner.height()));
     draw_beveled_rect(painter, badge_rect, BG_SURFACE);
-    painter.galley(badge_rect.center() - badge.size() * 0.5, badge, ACCENT_CYAN);
-
-    // Always keep model units visible, even in a narrow pane.
-    let show_unit = !unit.is_empty() && (matches!(strip, Strip::Meso(_)) || inner.width() >= 190.0);
-    let suffix = show_unit
-        .then(|| painter.layout_no_wrap(unit.into(), FontId::monospace(9.5), TEXT_PRIMARY));
+    let mut badge_pos = badge_rect.center() - badge.size() * 0.5;
+    if let Some(units) = stacked {
+        badge_pos.y -= units.size().y * 0.5;
+        let pos = pos2(
+            badge_rect.center().x - unit_width * 0.5,
+            badge_pos.y + badge.size().y,
+        );
+        painter.galley(pos, units, TEXT_PRIMARY);
+    }
+    painter.galley(badge_pos, badge, ACCENT_CYAN);
     let unit_w = suffix.as_ref().map_or(0.0, |text| text.size().x + 5.0);
     let ramp_left = badge_rect.right() + 6.0;
     let ramp_right = (inner.right() - unit_w).max(ramp_left + 20.0);
@@ -289,9 +273,13 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             painter.vline(x, bar_rect.bottom()..=bar_rect.bottom() + 3.0, tick_stroke);
             let galley = label(tick);
             let width = galley.size().x;
-            let left = (x - width * 0.5)
+            let mut left = (x - width * 0.5)
                 .min(bar_rect.right() - width)
                 .max(bar_rect.left());
+            // Keep the 90% label under its mark while leaving room for 100%.
+            if meso && i + 2 == ticks.len() && last_left - 3.0 >= x {
+                left = left.min(last_left - 3.0 - width);
+            }
             if left < next_left || (i + 1 < ticks.len() && left + width + 3.0 > last_left) {
                 continue;
             }
@@ -311,7 +299,7 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
     if let Some(hover_pos) = response.hover_pos() {
         let format_value = |value: f32| match strip {
             Strip::Radar(product, _) => format_product_value(product, value),
-            Strip::Meso(_) if unit.is_empty() => format!("{value:.2}"),
+            Strip::Meso(field) if field.unit().is_empty() => format!("{value:.2}"),
             Strip::Meso(_) => format!("{value:.1} {unit}"),
         };
         if bar_rect.contains(hover_pos) {
@@ -326,6 +314,8 @@ fn draw_strip(ui: &mut egui::Ui, strip: Strip, width: f32, height: f32) {
             );
             let tip = format!("{name} ({code}): {}", format_value(val));
             response.on_hover_text(tip);
+        } else if let Strip::Meso(field) = strip {
+            response.on_hover_text(format!("{}  [{lo} .. {hi}]\n{name}", meso_heading(field)));
         } else {
             response.on_hover_text(format!(
                 "{name} ({code})  [{} .. {}]",
@@ -381,7 +371,11 @@ pub fn draw_colorbar_vertical(ui: &mut egui::Ui, product: Product, width: f32, h
         let y0 = bar_rect.top() + (inv as f32) * step_h;
         let y1 = (y0 + step_h + 0.6).min(bar_rect.bottom());
         let seg = Rect::from_min_max(pos2(bar_rect.left(), y0), pos2(bar_rect.right(), y1));
-        painter.rect_filled(seg, 0.0, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+        painter.rect_filled(
+            seg,
+            0.0,
+            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+        );
     }
 
     // Reserve space for the bottom label when adjacent ticks are less than a line apart.
@@ -477,9 +471,53 @@ mod tests {
     }
 
     #[test]
+    fn frontier_headings_use_workstation_units() {
+        for (field, heading) in [
+            (MesoField::Ecape, "ECAPE (J/kg)"),
+            (MesoField::Srh05, "0-500m SRH (m2/s2)"),
+            (MesoField::EffectiveSrh, "EFF SRH (m2/s2)"),
+            (MesoField::StpEff, "STP-EFF"),
+            (MesoField::Scp, "SCP"),
+            (MesoField::Dcape, "DCAPE (J/kg)"),
+            (MesoField::Mfc, "MFC (g/kg/h)"),
+            (MesoField::Frontogenesis, "FRNT (K/100km/3h)"),
+            (MesoField::StreamwiseFrac, "STRMW %"),
+            (MesoField::Vppgf, "VPPGF (1e-2 m/s2)"),
+        ] {
+            assert_eq!(meso_heading(field), heading);
+            assert_eq!(meso_ticks(field).len(), 6);
+        }
+    }
+
+    #[test]
+    fn all_meso_fields_have_ordered_ticks_and_labeled_units() {
+        let mut seen = std::collections::HashSet::new();
+        for &field in MesoField::ALL {
+            assert!(seen.insert(field), "duplicate {field:?}");
+            let (code, units) = meso_labels(field);
+            assert!(
+                !code.trim().is_empty() && !units.trim().is_empty(),
+                "{field:?}"
+            );
+            let ticks = meso_ticks(field);
+            assert!(ticks.len() >= 2, "{field:?}");
+            assert!(
+                ticks.windows(2).all(|w| w[0].value < w[1].value),
+                "{field:?}"
+            );
+            let (lo, hi) = meso_range(field);
+            for tick in ticks {
+                assert!(tick.value.is_finite() && (lo..=hi).contains(&tick.value));
+                assert_eq!(tick.label.parse::<f32>(), Ok(tick.value), "{field:?}");
+            }
+        }
+        assert_eq!(seen.len(), 26);
+    }
+
+    #[test]
     fn meso_ramps_cover_the_display_range_at_full_opacity() {
         for &field in MesoField::ALL {
-            let (lo, hi) = field.range();
+            let (lo, hi) = meso_range(field);
             let ramp = meso_ramp(field);
             assert!(ramp.iter().all(|rgba| rgba[3] == 255), "{field:?}");
             for (index, value) in [(0, lo), (85, lo + (hi - lo) / 3.0), (255, hi)] {
@@ -506,12 +544,29 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                assert!(labels.contains(&field.code()), "{field:?}");
+                let (code, units) = meso_labels(field);
                 assert!(
-                    field.unit().is_empty() || labels.contains(&field.unit()),
+                    labels.contains(&code) && labels.contains(&units),
                     "{field:?}"
                 );
                 let ticks = meso_ticks(field);
+                let marks: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == TEXT_PRIMARY =>
+                        {
+                            Some(points[0].x)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(marks.len(), ticks.len(), "{field:?}");
+                assert!(
+                    marks.windows(2).all(|w| w[0] < w[1]),
+                    "{field:?} at {width}"
+                );
                 for (i, tick) in ticks.iter().enumerate() {
                     assert_eq!(tick.label, tick.value.to_string());
                     if width == 290.0 || i == 0 || i + 1 == ticks.len() {

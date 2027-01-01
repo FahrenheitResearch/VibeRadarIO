@@ -8,6 +8,8 @@ use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use rs_core::{MesoGrid2D, SoundingLevel, SoundingProfile, frame::next_frame_id};
 
+use crate::{BarnesSurfaceGrid, WrfFullState3D};
+
 /// Borrowed, destaggered WRF mass points on a square horizontal mesh.
 /// Surface fields use `[j][i]`, volumes use `[k][j][i]`, with i fastest, increasing
 /// AGL heights and decreasing pressure. Humidities are vapor mixing ratios.
@@ -38,7 +40,79 @@ pub struct ThermoColumnGrid<'a> {
     pub refl_dbz: &'a [f32],
 }
 
+/// Pass a decoded WRF state directly to avoid copying the diagnostic input
+/// arrays. Standalone column grids are also supported.
+pub struct MesoInput<'a> {
+    grid: ThermoColumnGrid<'a>,
+    wrf: Option<&'a WrfFullState3D>,
+}
+
+impl<'a> From<&'a WrfFullState3D> for MesoInput<'a> {
+    fn from(wrf: &'a WrfFullState3D) -> Self {
+        Self {
+            grid: wrf.as_thermo_view(),
+            wrf: Some(wrf),
+        }
+    }
+}
+
+impl<'a> From<&ThermoColumnGrid<'a>> for MesoInput<'a> {
+    fn from(grid: &ThermoColumnGrid<'a>) -> Self {
+        Self {
+            grid: *grid,
+            wrf: None,
+        }
+    }
+}
+
 impl ThermoColumnGrid<'_> {
+    // The SOTA solvers take owned-buffer WRF states. For a standalone view
+    // gather only the inputs they read, and only one column for a sounding.
+    fn sota_state(&self, column: Option<usize>) -> WrfFullState3D {
+        let (nx, ny) = if column.is_some() {
+            (1, 1)
+        } else {
+            (self.nx, self.ny)
+        };
+        let surface = |field: &[f32]| match column {
+            Some(i) => field.get(i).copied().into_iter().collect(),
+            None => field.to_vec(),
+        };
+        let volume = |field: &[f32]| match column {
+            Some(i) => self.indices(i).map(|j| field[j]).collect(),
+            None => field.to_vec(),
+        };
+        WrfFullState3D {
+            nx,
+            ny,
+            nz: self.nz,
+            dx_m: self.dx_m,
+            timestamp_utc: self.timestamp_utc,
+            source_label: self.source_label.to_owned(),
+            lats: surface(self.lats),
+            lons: surface(self.lons),
+            hgt_m: surface(self.hgt_m),
+            t2_k: surface(self.t2_k),
+            q2_kgkg: surface(self.q2_kgkg),
+            psfc_pa: surface(self.psfc_pa),
+            u10_mps: surface(self.u10_mps),
+            v10_mps: surface(self.v10_mps),
+            z_agl_m: volume(self.z_agl_m),
+            p_pa: volume(self.p_pa),
+            t_k: volume(self.t_k),
+            qv_kgkg: volume(self.qv_kgkg),
+            u_mps: volume(self.u_mps),
+            v_mps: volume(self.v_mps),
+            w_mps: volume(self.w_mps),
+            qr_kgkg: Vec::new(),
+            qg_kgkg: Vec::new(),
+            qh_kgkg: Vec::new(),
+            refl_dbz: Vec::new(),
+            zdr_db: None,
+            cc: None,
+        }
+    }
+
     fn valid_shape(&self) -> bool {
         let Some(n) = self.nx.checked_mul(self.ny) else {
             return false;
@@ -553,8 +627,14 @@ fn bounds(values: &[f32]) -> (f64, f64) {
 ///
 /// # Panics
 /// Panics for empty or inconsistent dimensions or invalid grid spacing.
-pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
+pub fn compute_meso_grid<'a>(input: impl Into<MesoInput<'a>>) -> MesoGrid2D {
+    let input = input.into();
+    let grid = &input.grid;
     assert!(grid.valid_shape(), "invalid thermodynamic grid geometry");
+    let sota = match input.wrf {
+        Some(wrf) => crate::meso_sota::compute_sota_meso(wrf),
+        None => crate::meso_sota::compute_sota_meso(&grid.sota_state(None)),
+    };
     let n = grid.nx * grid.ny;
     let (lat_min, lat_max) = bounds(grid.lats);
     let (lon_min, lon_max) = bounds(grid.lons);
@@ -592,6 +672,16 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
         mslp_hpa: vec![0.0; n],
         wind10_kt: vec![0.0; n],
         vort500: vec![0.0; n],
+        ecape: sota.ecape,
+        srh05: sota.srh05,
+        esrh: sota.esrh,
+        stp_eff: sota.stp_eff,
+        scp: sota.scp,
+        dcape: sota.dcape,
+        mfc: sota.mfc,
+        frontogenesis: sota.frontogenesis,
+        streamwise_frac: sota.streamwise_frac,
+        vppgf: sota.vppgf,
     };
     // Write directly into disjoint output slices, without a temporary grid
     // of parcels or a serial transpose. Reuse a 32-worker application pool.
@@ -666,6 +756,66 @@ pub fn compute_meso_grid(grid: &ThermoColumnGrid<'_>) -> MesoGrid2D {
     out
 }
 
+/// Build a live surface analysis without a model frame. Preserve gaps in the
+/// observation coverage as NaN and zero-fill unavailable model diagnostics.
+pub fn meso_grid_from_barnes(grid: &BarnesSurfaceGrid, valid_utc: DateTime<Utc>) -> MesoGrid2D {
+    let n = grid.nx * grid.ny;
+    let (lat_min, lat_max) = bounds(&grid.lats);
+    let (lon_min, lon_max) = bounds(&grid.lons);
+    // Convert kg/kg/s to g/kg/h and K/m/s to K per 100 km per 3 h.
+    let mfc = grid.mfc.iter().map(|v| v * 3_600_000.0).collect();
+    let frontogenesis = grid
+        .frontogenesis
+        .iter()
+        .map(|v| v * 1_080_000_000.0)
+        .collect();
+    MesoGrid2D {
+        id: next_frame_id(),
+        nx: grid.nx,
+        ny: grid.ny,
+        dx_m: grid.dx_m,
+        timestamp_utc: valid_utc,
+        source_label: format!("Barnes ASOS/METAR ({} stations)", grid.stations_used),
+        lats: grid.lats.clone(),
+        lons: grid.lons.clone(),
+        lat_min,
+        lat_max,
+        lon_min,
+        lon_max,
+        t2_f: grid.t2_f.clone(),
+        td2_f: grid.td2_f.clone(),
+        rh2m: grid.rh2m.clone(),
+        mslp_hpa: grid.mslp_hpa.clone(),
+        u10_mps: grid.u10_mps.clone(),
+        v10_mps: grid.v10_mps.clone(),
+        wind10_kt: grid.wind10_kt.clone(),
+        mfc,
+        frontogenesis,
+        u500_mps: vec![0.0; n],
+        v500_mps: vec![0.0; n],
+        refl_comp_dbz: vec![0.0; n],
+        sbcape: vec![0.0; n],
+        mlcape: vec![0.0; n],
+        cape03: vec![0.0; n],
+        sbcin: vec![0.0; n],
+        srh01: vec![0.0; n],
+        srh03: vec![0.0; n],
+        shear06_kt: vec![0.0; n],
+        stp: vec![0.0; n],
+        ehi: vec![0.0; n],
+        uh25: vec![0.0; n],
+        vort500: vec![0.0; n],
+        ecape: vec![0.0; n],
+        srh05: vec![0.0; n],
+        esrh: vec![0.0; n],
+        stp_eff: vec![0.0; n],
+        scp: vec![0.0; n],
+        dcape: vec![0.0; n],
+        streamwise_frac: vec![0.0; n],
+        vppgf: vec![0.0; n],
+    }
+}
+
 // Ray casting against the perimeter of a projected (possibly rotated) mesh.
 // Include points on an edge, even for a single row or column.
 fn contains(g: &ThermoColumnGrid<'_>, lat: f64, lon: f64) -> bool {
@@ -698,11 +848,13 @@ fn contains(g: &ThermoColumnGrid<'_>, lat: f64, lon: f64) -> bool {
 /// Extract all model levels at the closest mass point inside the grid
 /// perimeter. Heights of the LCL and LFC refer to the surface parcel.
 /// An absent LFC is NaN. Invalid grids and out-of-domain clicks return None.
-pub fn extract_sounding_at(
-    grid: &ThermoColumnGrid<'_>,
+pub fn extract_sounding_at_latlon<'a>(
+    input: impl Into<MesoInput<'a>>,
     target_lat: f64,
     target_lon: f64,
 ) -> Option<SoundingProfile> {
+    let input = input.into();
+    let grid = &input.grid;
     if !grid.valid_shape()
         || !target_lat.is_finite()
         || !target_lon.is_finite()
@@ -726,6 +878,10 @@ pub fn extract_sounding_at(
         }
     }
     let i = nearest?;
+    let sota = match input.wrf {
+        Some(wrf) => crate::meso_sota::compute_sota_point_diagnostics(wrf, i),
+        None => crate::meso_sota::compute_sota_point_diagnostics(&grid.sota_state(Some(i)), 0),
+    };
     let c = analyze(grid, i);
     let levels = grid
         .indices(i)
@@ -761,8 +917,18 @@ pub fn extract_sounding_at(
         t2_f: c.t2_f,
         td2_f: c.td2_f,
         bunkers_rm_uv: c.rm,
+        ecape: sota.ecape,
+        srh05: sota.srh05,
+        esrh: sota.esrh,
+        stp_eff: sota.stp_eff,
+        scp: sota.scp,
+        dcape: sota.dcape,
+        streamwise_frac: sota.streamwise_frac,
+        critical_angle_deg: sota.critical_angle_deg,
     })
 }
+
+pub use extract_sounding_at_latlon as extract_sounding_at;
 
 #[cfg(test)]
 mod tests {
@@ -843,6 +1009,105 @@ mod tests {
             v_mps: &v,
             w_mps: &w,
             refl_dbz: &dbz,
+        });
+    }
+
+    #[test]
+    fn barnes_surface_fields_use_display_units_and_preserve_gaps() {
+        let grid = BarnesSurfaceGrid {
+            nx: 2,
+            ny: 1,
+            dx_m: 9000.0,
+            lats: vec![35.0; 2],
+            lons: vec![-98.0, -97.9],
+            t2_f: vec![80.0, 75.0],
+            td2_f: vec![60.0, 62.0],
+            rh2m: vec![50.0, 64.0],
+            mslp_hpa: vec![1009.0, 1010.0],
+            u10_mps: vec![3.0, -4.0],
+            v10_mps: vec![4.0, 0.0],
+            wind10_kt: vec![5.0 * KT, 4.0 * KT],
+            theta_e_k: vec![340.0; 2],
+            mfc: vec![1e-6, f32::NAN],
+            frontogenesis: vec![-2e-9, f32::NAN],
+            stations_used: 4,
+            auto_kappa_km2: 900.0,
+            elapsed_ms: 0.0,
+        };
+        let valid = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let m = meso_grid_from_barnes(&grid, valid);
+        assert_eq!((m.nx, m.ny, m.dx_m), (2, 1, grid.dx_m));
+        assert_eq!(m.timestamp_utc, valid);
+        assert_eq!((m.lat_min, m.lat_max), (35.0, 35.0));
+        assert_eq!((m.lon_min, m.lon_max), (-98.0, grid.lons[1] as f64));
+        assert_eq!(m.lats, grid.lats);
+        assert_eq!(m.lons, grid.lons);
+        assert_eq!(m.t2_f, grid.t2_f);
+        assert_eq!(m.td2_f, grid.td2_f);
+        assert_eq!(m.rh2m, grid.rh2m);
+        assert_eq!(m.mslp_hpa, grid.mslp_hpa);
+        assert_eq!(m.u10_mps, grid.u10_mps);
+        assert_eq!(m.v10_mps, grid.v10_mps);
+        assert_eq!(m.wind10_kt, grid.wind10_kt);
+        close(m.mfc[0], 3.6, 1e-5);
+        close(m.frontogenesis[0], -2.16, 1e-5);
+        assert!(m.mfc[1].is_nan() && m.frontogenesis[1].is_nan());
+        for &field in MesoField::ALL {
+            match field {
+                MesoField::Temp2m
+                | MesoField::Dewpoint2m
+                | MesoField::Rh2m
+                | MesoField::Mslp
+                | MesoField::Wind10m
+                | MesoField::Mfc
+                | MesoField::Frontogenesis => {}
+                _ => assert_eq!(m.field_slice(field), &[0.0; 2], "{field:?}"),
+            }
+        }
+        for field in [&m.u500_mps, &m.v500_mps, &m.refl_comp_dbz] {
+            assert_eq!(field, &[0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn sota_grid_and_sounding_match_solvers_for_state_and_view() {
+        supercell(3, 3, 49, |grid| {
+            let mut wrf = grid.sota_state(None);
+            wrf.refl_dbz = grid.refl_dbz.to_vec();
+            // Give the surface stencils a temperature gradient and convergence.
+            wrf.t2_k[5] += 1.0;
+            wrf.u10_mps[5] = -2.0;
+            let view = wrf.as_thermo_view();
+            let expected = crate::compute_sota_meso(&wrf);
+            assert!(expected.ecape[4] > 0.0 && expected.dcape[4] > 0.0);
+            assert!(expected.mfc[4] > 0.0 && expected.frontogenesis[4] > 0.0);
+            for m in [compute_meso_grid(&wrf), compute_meso_grid(&view)] {
+                assert_eq!(m.ecape, expected.ecape);
+                assert_eq!(m.srh05, expected.srh05);
+                assert_eq!(m.esrh, expected.esrh);
+                assert_eq!(m.stp_eff, expected.stp_eff);
+                assert_eq!(m.scp, expected.scp);
+                assert_eq!(m.dcape, expected.dcape);
+                assert_eq!(m.mfc, expected.mfc);
+                assert_eq!(m.frontogenesis, expected.frontogenesis);
+                assert_eq!(m.streamwise_frac, expected.streamwise_frac);
+                assert_eq!(m.vppgf, expected.vppgf);
+            }
+            let (lat, lon) = (view.lats[5] as f64, view.lons[5] as f64);
+            let point = crate::compute_sota_point_diagnostics(&wrf, 5);
+            for s in [
+                extract_sounding_at_latlon(&wrf, lat, lon).unwrap(),
+                extract_sounding_at(&view, lat, lon).unwrap(),
+            ] {
+                assert_eq!(s.ecape, point.ecape);
+                assert_eq!(s.srh05, point.srh05);
+                assert_eq!(s.esrh, point.esrh);
+                assert_eq!(s.stp_eff, point.stp_eff);
+                assert_eq!(s.scp, point.scp);
+                assert_eq!(s.dcape, point.dcape);
+                assert_eq!(s.streamwise_frac, point.streamwise_frac);
+                assert_eq!(s.critical_angle_deg, point.critical_angle_deg);
+            }
         });
     }
 

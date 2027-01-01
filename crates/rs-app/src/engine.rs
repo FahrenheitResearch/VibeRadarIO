@@ -11,6 +11,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rs_arwen::barnes_oi::{BarnesConfig, SurfaceStationOb, run_barnes_surface_analysis};
+use rs_arwen::cleanup::{
+    CleanupPolicy, prune_ingested_wrfout, purge_run_dir, sweep_stale_arwen_runs,
+};
+use rs_arwen::flash_da_engine::{
+    DaGpuIncrements, FlashDaCycleOutput, FlashDaGpuAccelerator, run_flash_da_cycle,
+};
 use rs_arwen::{ArwenInstallTask, WrfFullState3D};
 use rs_core::{
     ArwenBootstrapStatus, ArwenLaunchMode, ArwenRunConfig, ArwenStatus, BackendTelemetry, Camera3D,
@@ -22,7 +29,7 @@ use rs_cuda::CudaEngine;
 use rs_ingest::{IngestError, SiteNetwork};
 use rs_map::{AlertManager, BasemapStyle, TileManager, VectorTileManager};
 
-use crate::state::{DataFeedMode, UiCommand, UiState};
+use crate::state::{DataFeedMode, UiAction, UiCommand, UiState};
 
 /// Maximum number of compact radar volumes held simultaneously in system RAM.
 pub const FRAME_RING_CAPACITY: usize = 6000;
@@ -37,6 +44,65 @@ const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const DEFAULT_SITE_ID: &str = "KTLX";
 const DEFAULT_SITE_LAT: f64 = 35.3331;
 const DEFAULT_SITE_LON: f64 = -97.2778;
+
+struct CudaFlashDaAdapter<'a>(&'a CudaEngine);
+
+impl FlashDaGpuAccelerator for CudaFlashDaAdapter<'_> {
+    fn cressman_3d(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        obs: &[rs_arwen::RadarSuperOb],
+        radius_h: f32,
+        radius_z: f32,
+    ) -> Result<DaGpuIncrements, String> {
+        let started = Instant::now();
+        let packed: Vec<_> = obs
+            .iter()
+            .map(|o| rs_cuda::GpuSuperOb {
+                ix: o.ix,
+                iy: o.iy,
+                iz: o.iz,
+                innov: o.innovation,
+                inv_err_var: o.obs_err_var.recip(),
+                beam_ux: o.beam_ux,
+                beam_uy: o.beam_uy,
+                kind: o.kind,
+            })
+            .collect();
+        let mut out = self
+            .0
+            .run_flash_da_cressman_3d(nx, ny, nz, &packed, radius_h, radius_z)
+            .map_err(|err| err.to_string())?;
+        Ok(DaGpuIncrements {
+            refl_inc: std::mem::take(&mut out.refl_inc),
+            u_inc: std::mem::take(&mut out.u_inc),
+            v_inc: std::mem::take(&mut out.v_inc),
+            clear_mask: std::mem::take(&mut out.clear_mask),
+            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+            peak_vram_mb: self.0.flash_da_peak_vram_mb(),
+        })
+    }
+
+    fn damp_divergence_3d(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx_m: f32,
+        dz_m: f32,
+        u_inc: &mut [f32],
+        v_inc: &mut [f32],
+        w_inc: &mut [f32],
+        iters: u32,
+    ) -> Result<f32, String> {
+        self.0
+            .damp_flash_da_divergence_3d(nx, ny, nz, dx_m, dz_m, u_inc, v_inc, w_inc, iters)
+            .map(|us| (us / 1000.0) as f32)
+            .map_err(|err| err.to_string())
+    }
+}
 
 /// Cache key uniquely identifying the rendered output of a single radar pane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +164,12 @@ enum EngineEvent {
         elapsed_ms: f32,
         standalone: bool,
     },
+    FlashDaStage(String),
+    FlashDaComplete {
+        output: Box<FlashDaCycleOutput>,
+        base: DateTime<Utc>,
+        standalone: bool,
+    },
     ArwenExported(usize),
     ArwenProgress(String, String),
     RadarDaProgress(rs_arwen::RadarDaProgress),
@@ -115,6 +187,8 @@ struct TrackKey {
 
 // These jobs are independent of feed changes and have their own event channel.
 enum BackgroundResult {
+    Reclaimed(u64),
+    Barnes(u64, Result<(Arc<MesoGrid2D>, String), String>),
     CudaReady(Result<Arc<CudaEngine>, String>),
     Tracks(TrackKey, Vec<RotationTrackPoint>),
     Probe(u64, Box<ArwenBootstrapStatus>),
@@ -240,12 +314,15 @@ pub struct RadarEngine {
     pub arwen_status: ArwenStatus,
     progress_tracker: rs_arwen::progress::SimProgressTracker,
     showing_nowcast: bool,
+    da_leads: HashSet<u64>,
     arwen_cancel: Option<Arc<AtomicBool>>,
     arwen_worker: Option<thread::JoinHandle<()>>,
     bootstrap_cancel: Option<Arc<AtomicBool>>,
     bootstrap_worker: Option<thread::JoinHandle<()>>,
     probe_generation: u64,
     pub current_meso_grid: Option<Arc<MesoGrid2D>>,
+    barnes_generation: u64,
+    barnes_active: bool,
     current_wrf_state: Option<Arc<WrfFullState3D>>,
     meso_texture: Option<egui::TextureHandle>,
     meso_cache_key: Option<MesoCacheKey>,
@@ -394,7 +471,7 @@ impl RadarEngine {
         let (tx_events, rx_events) = mpsc::channel();
 
         let bootstrap = rs_arwen::quick_probe_arwen_bootstrap(&state.arwen_config.geog_root);
-        let engine = Self {
+        let mut engine = Self {
             mping_manager: Arc::new(rs_map::MpingManager::new()),
             rotation_tracks: Vec::new(),
             track_key: None,
@@ -407,12 +484,15 @@ impl RadarEngine {
             },
             progress_tracker: Default::default(),
             showing_nowcast: false,
+            da_leads: HashSet::new(),
             arwen_cancel: None,
             arwen_worker: None,
             bootstrap_cancel: None,
             bootstrap_worker: None,
             probe_generation: 0,
             current_meso_grid: None,
+            barnes_generation: 0,
+            barnes_active: false,
             current_wrf_state: None,
             meso_texture: None,
             meso_cache_key: None,
@@ -455,6 +535,10 @@ impl RadarEngine {
             auto_play_armed: false,
             repaint_ctx,
         };
+        // Unit tests must never sweep the user's live cache or temporary runs.
+        if !cfg!(test) {
+            engine.sweep_arwen_cache(CleanupPolicy::default());
+        }
         engine.refresh_mping();
         engine
     }
@@ -604,6 +688,23 @@ impl RadarEngine {
             .as_ref()
             .map(|f| (sim.timestamp_utc - f.timestamp_utc).num_seconds() as f64 / 60.0);
         (obs, Some(sim), delta)
+    }
+
+    fn update_verification(&self, state: &mut UiState) {
+        if state.comparing()
+            && let (Some(obs), Some(sim), _) = self.compare_frame_pair(state)
+        {
+            if !state.verify_report.as_ref().is_some_and(|report| {
+                (report.obs_frame_id, report.sim_frame_id) == (obs.id, sim.id)
+            }) {
+                // Shared 384 km square at 2 km resolution.
+                state.verify_report = Some(rs_arwen::storm_verify::verify_obs_vs_sim_frames(
+                    &obs, &sim, 192, 192.0,
+                ));
+            }
+        } else {
+            state.verify_report = None;
+        }
     }
 
     /// Pane-specific actions (tilt, RHI, export) follow focus, independently
@@ -766,6 +867,65 @@ impl RadarEngine {
         self.sync_arwen_progress();
     }
 
+    fn install_nowcast(
+        &mut self,
+        state: &mut UiState,
+        frames: Vec<CompactFrame>,
+        base: DateTime<Utc>,
+        standalone: bool,
+    ) {
+        if standalone {
+            self.arwen_status.running = false;
+            self.arwen_cancel = None;
+        }
+        let Some(first) = frames.first() else {
+            self.arwen_progress(
+                state,
+                if standalone { "error" } else { "" },
+                "Nowcast needs radar reflectivity".into(),
+            );
+            return;
+        };
+        self.showing_nowcast = true;
+        state.camera.focus_site(first.site_lat, first.site_lon, 7.6);
+        // Preview leads must not advance the model's clock or skip fetch/prep.
+        let forecast = (!standalone).then(|| self.progress_tracker.clone());
+        for frame in frames {
+            let lead = (frame.timestamp_utc - base).num_seconds() as f32 / 60.0;
+            self.push_sim_frame(state, Arc::new(frame), lead);
+        }
+        if let Some(forecast) = forecast {
+            self.progress_tracker = forecast;
+        }
+        let elapsed_ms = self.arwen_status.da.total_da_ms;
+        self.arwen_progress(
+            state,
+            if standalone { "done" } else { "" },
+            format!("5-minute nowcast ready for OBS | SIM ({elapsed_ms:.1} ms)"),
+        );
+    }
+
+    // Retire extrapolated leads as HRRR reaches their valid times.
+    fn retire_da_leads(&mut self, model: &CompactFrame) {
+        if self.da_leads.is_empty() {
+            return;
+        }
+        let mut retained = Vec::with_capacity(self.sim_ring.len());
+        for frame in self.sim_ring.frames() {
+            if self.da_leads.contains(&frame.id)
+                && (frame.site_id != model.site_id || frame.timestamp_utc <= model.timestamp_utc)
+            {
+                self.da_leads.remove(&frame.id);
+            } else {
+                retained.push(frame.clone());
+            }
+        }
+        if retained.len() != self.sim_ring.len() {
+            self.ring.replace_all(retained.clone());
+            self.sim_ring.replace_all(retained);
+        }
+    }
+
     /// Drain background worker events without blocking the UI thread and schedule quiet
     /// 20-second LIVE chunk refreshes when `DataFeedMode::Live` is active.
     pub fn poll_events(&mut self, state: &mut UiState) {
@@ -798,11 +958,14 @@ impl RadarEngine {
                     // Switch clocks only once actual model output is available.
                     if self.showing_nowcast {
                         self.showing_nowcast = false;
-                        self.sim_ring.clear();
-                        self.ring.clear();
+                        if self.da_leads.is_empty() {
+                            self.sim_ring.clear();
+                            self.ring.clear();
+                        }
                         self.invalidate_render_caches();
                         state.camera.focus_site(frame.site_lat, frame.site_lon, 7.6);
                     }
+                    self.retire_da_leads(&frame);
                     let frame_id = frame.id;
                     self.push_sim_frame(state, frame, lead);
                     if let Some((grid, wrf)) = analysis {
@@ -812,6 +975,7 @@ impl RadarEngine {
                         }
                         self.arwen_status.meso_ready = true;
                         self.remember_grid(frame_id, grid.clone());
+                        self.barnes_active = false;
                         self.current_meso_grid = Some(grid);
                         self.current_wrf_state = Some(wrf);
                     }
@@ -825,39 +989,49 @@ impl RadarEngine {
                     let da = &mut self.arwen_status.da;
                     da.active = false;
                     da.total_da_ms = elapsed_ms;
-                    if standalone {
-                        self.arwen_status.running = false;
-                        self.arwen_cancel = None;
-                    }
                     if frames.is_empty() {
                         da.stage_label = "No radar reflectivity".into();
-                        self.arwen_progress(
-                            state,
-                            if standalone { "error" } else { "" },
-                            "Nowcast needs radar reflectivity".into(),
-                        );
-                        continue;
+                    } else {
+                        da.radar_sites_used = 1;
+                        da.stage_label = "5-minute nowcast ready".into();
                     }
-                    da.radar_sites_used = 1;
-                    da.stage_label = "5-minute nowcast ready".into();
-                    self.showing_nowcast = true;
-                    state
-                        .camera
-                        .focus_site(frames[0].site_lat, frames[0].site_lon, 7.6);
-                    // Preview leads must not advance the model's clock or skip fetch/prep.
-                    let forecast = (!standalone).then(|| self.progress_tracker.clone());
-                    for frame in frames {
-                        let lead = (frame.timestamp_utc - base).num_seconds() as f32 / 60.0;
-                        self.push_sim_frame(state, Arc::new(frame), lead);
+                    self.install_nowcast(state, frames, base, standalone);
+                }
+                EngineEvent::FlashDaStage(stage) => {
+                    self.arwen_status.da.active = true;
+                    self.arwen_status.da.stage_label = stage;
+                }
+                EngineEvent::FlashDaComplete {
+                    output,
+                    base,
+                    standalone,
+                } => {
+                    let FlashDaCycleOutput {
+                        analysis_state,
+                        increments_2d,
+                        telemetry,
+                        nowcast_frames,
+                    } = *output;
+                    self.arwen_status.da = telemetry;
+                    self.arwen_status.da.active = false;
+                    state.last_da_increments = Some(increments_2d);
+                    // HRRR may have overtaken a slow CPU cycle. Keep its newer model clock.
+                    if self.showing_nowcast || self.sim_ring.is_empty() {
+                        self.current_wrf_state = Some(Arc::new(analysis_state));
+                        self.da_leads = nowcast_frames.iter().map(|frame| frame.id).collect();
+                        self.install_nowcast(state, nowcast_frames, base, standalone);
+                    } else if let Some(model) = self.sim_ring.frames().last().cloned() {
+                        for frame in nowcast_frames {
+                            if frame.site_id == model.site_id
+                                && frame.timestamp_utc > model.timestamp_utc
+                            {
+                                self.da_leads.insert(frame.id);
+                                let frame = Arc::new(frame);
+                                self.sim_ring.push_chronological(frame.clone());
+                                self.ring.push_chronological(frame);
+                            }
+                        }
                     }
-                    if let Some(forecast) = forecast {
-                        self.progress_tracker = forecast;
-                    }
-                    self.arwen_progress(
-                        state,
-                        if standalone { "done" } else { "domain" },
-                        format!("5-minute nowcast ready for OBS | SIM ({elapsed_ms:.1} ms)"),
-                    );
                 }
                 EngineEvent::ArwenExported(count) => self.arwen_status.files_exported += count,
                 EngineEvent::ArwenProgress(stage, message) => {
@@ -875,6 +1049,7 @@ impl RadarEngine {
                     let stage = if result.is_ok() { "done" } else { "error" };
                     let message = result.err().unwrap_or_else(|| "ArWen run completed".into());
                     self.arwen_status.running = false;
+                    self.arwen_status.da.active = false;
                     self.arwen_cancel = None;
                     self.arwen_progress(state, stage, message);
                 }
@@ -955,9 +1130,48 @@ impl RadarEngine {
         state.current_frame_idx = state
             .current_frame_idx
             .min(self.timeline(state).len().saturating_sub(1));
+        self.update_verification(state);
 
         while let Ok(result) = self.background_rx.try_recv() {
             match result {
+                BackgroundResult::Reclaimed(bytes) => {
+                    state.disk_reclaimed_mb += bytes as f32 / (1024.0 * 1024.0);
+                }
+                BackgroundResult::Barnes(generation, result) => {
+                    if generation != self.barnes_generation {
+                        continue;
+                    }
+                    state.barnes_status = Some(match result {
+                        Ok((grid, status)) => {
+                            self.barnes_active = true;
+                            self.current_meso_grid = Some(grid);
+                            self.meso_cache_key = None;
+                            self.arwen_status.meso_ready = true;
+                            state.meso.enabled = true;
+                            state.meso_bar_open = true;
+                            let surface = |field: &MesoField| {
+                                matches!(
+                                    field,
+                                    MesoField::Temp2m
+                                        | MesoField::Dewpoint2m
+                                        | MesoField::Rh2m
+                                        | MesoField::Mslp
+                                        | MesoField::Wind10m
+                                        | MesoField::Mfc
+                                        | MesoField::Frontogenesis
+                                )
+                            };
+                            state.meso.fill_field = state
+                                .meso
+                                .fill_field
+                                .filter(surface)
+                                .or(Some(MesoField::Dewpoint2m));
+                            state.meso.contour_field = state.meso.contour_field.filter(surface);
+                            status
+                        }
+                        Err(err) => format!("BARNES SFC: {err}"),
+                    });
+                }
                 BackgroundResult::CudaReady(Err(err)) => self.cuda_init_error = Some(err),
                 BackgroundResult::CudaReady(Ok(cuda)) => {
                     self.cuda = Some(cuda.clone());
@@ -1052,6 +1266,22 @@ impl RadarEngine {
         match cmd {
             UiCommand::FetchMatchingObsForSim => self.fetch_matching_obs_for_sim(state),
             UiCommand::StartArwenSim => self.start_arwen(state),
+            UiAction::LaunchFlashDaNowcast => {
+                state.arwen_config.launch_mode = ArwenLaunchMode::FlashDaNowcast;
+                self.start_arwen(state);
+            }
+            UiAction::RefreshBarnesSurface => self.refresh_barnes_surface(state),
+            UiAction::PurgeArwenDiskCache => {
+                if self.arwen_cancel.is_some() {
+                    self.cancel_active_job();
+                }
+                self.sweep_arwen_cache(CleanupPolicy {
+                    max_prepared_bundles: 0,
+                    max_raw_cache_mb: 0,
+                    ..Default::default()
+                });
+                state.status_banner = "ArWen cache cleanup requested".into();
+            }
             UiCommand::StopArwenSim => {
                 if self.arwen_status.running {
                     self.cancel_active_job();
@@ -1549,11 +1779,30 @@ impl RadarEngine {
 
             UiCommand::JumpToFrame(idx) => {
                 state.current_frame_idx = idx.min(self.timeline(state).len().saturating_sub(1));
+                self.update_verification(state);
             }
         }
     }
 
+    fn refresh_barnes_surface(&mut self, state: &mut UiState) {
+        self.barnes_generation += 1;
+        let generation = self.barnes_generation;
+        let (lat, lon) = (state.camera.center_lat, state.camera.center_lon);
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        state.barnes_status = Some("BARNES SFC: Fetching ASOS observations".into());
+        thread::spawn(move || {
+            let result = fetch_barnes_grid(lat, lon);
+            let _ = tx.send(BackgroundResult::Barnes(generation, result));
+            ctx.request_repaint();
+        });
+    }
+
     fn clear_analysis(&mut self, state: &mut UiState) {
+        self.barnes_generation += 1;
+        self.barnes_active = false;
+        state.barnes_status = None;
+        state.last_da_increments = None;
         self.current_meso_grid = None;
         self.current_wrf_state = None;
         self.arwen_status.meso_ready = false;
@@ -1582,6 +1831,10 @@ impl RadarEngine {
     }
 
     pub fn grid_for_frame(&self, state: &UiState) -> Option<&Arc<MesoGrid2D>> {
+        // A live station analysis has its own valid time, independent of radar playback.
+        if self.barnes_active {
+            return self.current_meso_grid.as_ref();
+        }
         let frame = self.current_frame(state)?;
         self.sim_grids
             .iter()
@@ -1592,10 +1845,12 @@ impl RadarEngine {
 
     // Keep only the latest full 3D volume. Never pair it with a different valid time.
     pub fn analysis_matches_frame(&self, state: &UiState) -> bool {
-        self.current_meso_grid
-            .as_ref()
-            .zip(self.grid_for_frame(state))
-            .is_some_and(|(latest, selected)| latest.id == selected.id)
+        !self.barnes_active
+            && self
+                .current_meso_grid
+                .as_ref()
+                .zip(self.grid_for_frame(state))
+                .is_some_and(|(latest, selected)| latest.id == selected.id)
     }
 
     pub fn meso_fill(&self) -> Option<(egui::TextureId, ViewportBounds)> {
@@ -2183,6 +2438,26 @@ impl RadarEngine {
         self.clear_analysis(state);
     }
 
+    // Serialize sweeps with model launches. The previous worker reaps its process
+    // and purges its own run before a sweep can touch shared preparation data.
+    fn sweep_arwen_cache(&mut self, policy: CleanupPolicy) {
+        let previous = self.arwen_worker.take();
+        let tx = self.background_tx.clone();
+        let ctx = self.repaint_ctx.clone();
+        self.arwen_worker = Some(thread::spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            let cache_root = rs_ingest::default_cache_dir();
+            let report = sweep_stale_arwen_runs(&cache_root, None, &policy);
+            if report.bytes_reclaimed > 0 {
+                eprintln!("ArWen cache reclaimed {:.2} MB", report.reclaimed_mb());
+                let _ = tx.send(BackgroundResult::Reclaimed(report.bytes_reclaimed));
+                ctx.request_repaint();
+            }
+        }));
+    }
+
     fn start_arwen(&mut self, state: &mut UiState) {
         let mut cfg = state.arwen_config.clone();
         let flash = cfg.launch_mode == ArwenLaunchMode::FlashDaNowcast;
@@ -2219,11 +2494,26 @@ impl RadarEngine {
         if flash {
             cfg.init_source = rs_core::ArwenInitSource::Hrrr;
             cfg.dx_m = 1000;
+            cfg.flash_da.enabled = true;
+            cfg.flash_da.instant_5min_nowcast = true;
         }
+        // switch_feed drops the full sounding volume. Borrow its Arc for one
+        // cycle, or defer the cycle to the first decoded HRRR volume.
+        let job = nowcast.as_ref().filter(|_| flash).map(|(_, latest)| {
+            FlashDaJob::new(
+                &self.obs_ring,
+                latest,
+                &cfg.flash_da,
+                self.arwen_status.da.cycle_index.saturating_add(1),
+            )
+        });
+        let background = job.as_ref().and_then(|_| self.current_wrf_state.take());
         let motion = state.storm_motion;
         self.switch_feed(state);
         self.showing_nowcast = false;
+        self.da_leads.clear();
         self.sim_ring.clear();
+        state.verify_report = None;
         self.sim_grids.clear();
         state.loading_progress = None;
         state.playing = false;
@@ -2270,8 +2560,12 @@ impl RadarEngine {
         let worker = ArwenWorker {
             cancel,
             tx: self.tx_events.clone(),
+            background_tx: self.background_tx.clone(),
             ctx: self.repaint_ctx.clone(),
-            cuda: self.cuda.clone(),
+            cuda: self
+                .cuda
+                .clone()
+                .filter(|_| state.render_mode == RenderMode::CudaPtx),
             export_dir: cfg.export_radar_files.then(|| export_directory(&cfg)),
         };
         self.arwen_worker = Some(thread::spawn(move || {
@@ -2285,14 +2579,17 @@ impl RadarEngine {
                     prior.as_deref(),
                     &latest,
                     motion,
-                    &rs_arwen::NowcastFlowConfig::default(),
+                    &rs_arwen::NowcastFlowConfig {
+                        total_lead_minutes: cfg.flash_da.nowcast_lead_minutes,
+                        ..Default::default()
+                    },
                 );
                 if !worker.cancelled() {
                     worker.send(EngineEvent::ArwenNowcast {
                         frames,
                         base: latest.timestamp_utc,
                         elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                        standalone,
+                        standalone: standalone && background.is_none(),
                     });
                 }
             }
@@ -2300,11 +2597,34 @@ impl RadarEngine {
             if let Some(previous) = previous {
                 let _ = previous.join();
             }
-            if !standalone && !worker.cancelled() {
-                let result = worker.run(&cfg);
-                if !worker.cancelled() {
-                    worker.send(EngineEvent::ArwenStopped(result));
+            if worker.cancelled() {
+                return;
+            }
+            let result = thread::scope(|scope| {
+                // Never block the output poller on a CPU analysis. On cold
+                // starts it hands off just the first WRF Arc, then drops the
+                // sender. A failed/cancelled launch also closes the channel.
+                let mut first_wrf = None;
+                if let Some(cycle) = job
+                    && (background.is_some() || !standalone)
+                {
+                    let (tx, rx) = mpsc::channel();
+                    if background.is_none() {
+                        first_wrf = Some(tx);
+                    }
+                    let (worker, config) = (&worker, &cfg.flash_da);
+                    scope.spawn(move || {
+                        if let Some(wrf) = background.or_else(|| rx.recv().ok()) {
+                            worker.assimilate(cycle, &wrf, config, standalone);
+                        }
+                    });
                 }
+                (!standalone).then(|| worker.run(&cfg, first_wrf))
+            });
+            if let Some(result) = result
+                && !worker.cancelled()
+            {
+                worker.send(EngineEvent::ArwenStopped(result));
             }
         }));
     }
@@ -2472,9 +2792,67 @@ impl Drop for RadarEngine {
             let _ = worker.join();
         }
         if let Some(worker) = self.arwen_worker.take() {
+            // Wait for the worker's RunCleanup guard, including a pending Stop.
             let _ = worker.join();
         }
     }
+}
+
+fn fetch_barnes_grid(lat: f64, lon: f64) -> Result<(Arc<MesoGrid2D>, String), String> {
+    let raw = rs_ingest::surface_obs::fetch_live_surface_obs(
+        (lat - 3.5).max(-90.0),
+        (lon - 3.5).max(-180.0),
+        (lat + 3.5).min(90.0),
+        (lon + 3.5).min(180.0),
+    )?;
+    barnes_grid(raw, lat, lon)
+}
+
+fn barnes_grid(
+    raw: Vec<rs_ingest::surface_obs::RawSurfaceOb>,
+    lat: f64,
+    lon: f64,
+) -> Result<(Arc<MesoGrid2D>, String), String> {
+    let stations: Vec<_> = raw
+        .into_iter()
+        .map(|ob| SurfaceStationOb {
+            station_id: ob.station_id,
+            lat: ob.lat,
+            lon: ob.lon,
+            elev_m: ob.elev_m,
+            temp_f: ob.temp_f,
+            dewpoint_f: ob.dewpoint_f,
+            mslp_hpa: ob.mslp_hpa,
+            u10_mps: ob.u10_mps,
+            v10_mps: ob.v10_mps,
+            timestamp_utc: ob.timestamp_utc,
+        })
+        .collect();
+    let valid = stations
+        .iter()
+        .map(|ob| ob.timestamp_utc)
+        .max()
+        .ok_or("No ASOS observations in view")?;
+    let grid = run_barnes_surface_analysis(
+        &stations,
+        lat,
+        lon,
+        180,
+        180,
+        3500.0,
+        BarnesConfig::default(),
+    );
+    if grid.stations_used == 0 {
+        return Err("No usable ASOS observations in view".into());
+    }
+    let status = format!(
+        "BARNES SFC: {} ASOS | {:.1}ms",
+        grid.stations_used, grid.elapsed_ms
+    );
+    Ok((
+        Arc::new(rs_arwen::meso_compute::meso_grid_from_barnes(&grid, valid)),
+        status,
+    ))
 }
 
 fn export_directory(cfg: &ArwenRunConfig) -> PathBuf {
@@ -2491,15 +2869,89 @@ fn export_directory(cfg: &ArwenRunConfig) -> PathBuf {
     }
 }
 
+struct FlashDaJob {
+    base: DateTime<Utc>,
+    cycle_index: u32,
+    scans: Vec<(u32, Arc<CompactFrame>)>,
+}
+
+impl FlashDaJob {
+    fn new(
+        ring: &FrameRing,
+        latest: &CompactFrame,
+        cfg: &rs_core::FlashDaConfig,
+        cycle_index: u32,
+    ) -> Self {
+        let base = latest.timestamp_utc;
+        let mut sites = HashSet::from([latest.site_id.as_str()]);
+        let mut slots = HashSet::new();
+        let mut scans = Vec::new();
+        // The operator accepts four five-minute slots, oldest first. Keep
+        // the newest volume per site/slot even for rapid-update radars.
+        let window = chrono::Duration::minutes(cfg.da_window_minutes.min(15).into());
+        for frame in ring.frames().iter().rev() {
+            let age = base - frame.timestamp_utc;
+            if age > window {
+                break;
+            }
+            if age < chrono::Duration::zero() || frame.is_arwen_model() {
+                continue;
+            }
+            let site = frame.site_id.as_str();
+            if !sites.contains(site) && sites.len() >= cfg.max_radar_sites as usize {
+                continue;
+            }
+            let slot = 3 - ((age.num_seconds() + 150) / 300) as u32;
+            if slots.insert((site, slot)) {
+                sites.insert(site);
+                scans.push((slot, frame.clone()));
+            }
+        }
+        scans.reverse();
+        Self {
+            base,
+            cycle_index,
+            scans,
+        }
+    }
+}
+
 struct ArwenWorker {
     cancel: Arc<AtomicBool>,
     tx: Sender<EngineEvent>,
+    background_tx: Sender<BackgroundResult>,
     ctx: egui::Context,
     cuda: Option<Arc<CudaEngine>>,
     export_dir: Option<PathBuf>,
 }
 
+// Only app-created directories get a guard. The supervised child is dropped
+// first, including on cancellation, failed launches and errors in the poller.
+struct RunCleanup<'a> {
+    worker: &'a ArwenWorker,
+    dir: &'a Path,
+}
+
+impl Drop for RunCleanup<'_> {
+    fn drop(&mut self) {
+        self.worker
+            .record_reclaimed(purge_run_dir(self.dir).bytes_reclaimed);
+    }
+}
+
 impl ArwenWorker {
+    fn record_reclaimed(&self, bytes: u64) {
+        // Stop disconnects the feed channel before the worker can finish.
+        if bytes > 0
+            && self
+                .background_tx
+                .send(BackgroundResult::Reclaimed(bytes))
+                .is_ok()
+        {
+            self.ctx.request_repaint();
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
@@ -2552,7 +3004,49 @@ impl ArwenWorker {
         }
     }
 
-    fn run(&self, cfg: &ArwenRunConfig) -> Result<(), String> {
+    fn assimilate(
+        &self,
+        job: FlashDaJob,
+        wrf: &WrfFullState3D,
+        cfg: &rs_core::FlashDaConfig,
+        standalone: bool,
+    ) {
+        if self.cancelled() {
+            return;
+        }
+        let scans: Vec<_> = job
+            .scans
+            .iter()
+            .map(|(slot, frame)| (*slot, frame.as_ref()))
+            .collect();
+        let adapter = self.cuda.as_deref().map(CudaFlashDaAdapter);
+        // The engine retains one 3D volume. The solver synthesizes ensemble
+        // tendencies when no prior WRF trajectory is available.
+        let output = run_flash_da_cycle(
+            wrf,
+            &[],
+            &scans,
+            cfg,
+            job.cycle_index,
+            adapter
+                .as_ref()
+                .map(|gpu| gpu as &dyn FlashDaGpuAccelerator),
+            &mut |stage| self.send(EngineEvent::FlashDaStage(stage.into())),
+        );
+        if !self.cancelled() {
+            self.send(EngineEvent::FlashDaComplete {
+                output: Box::new(output),
+                base: job.base,
+                standalone,
+            });
+        }
+    }
+
+    fn run(
+        &self,
+        cfg: &ArwenRunConfig,
+        first_wrf: Option<Sender<Arc<WrfFullState3D>>>,
+    ) -> Result<(), String> {
         use ArwenLaunchMode::*;
         if cfg.launch_mode == WatchWrfoutDir {
             let dir = Path::new(cfg.arwen_python_or_dir.trim().trim_matches('"'));
@@ -2562,7 +3056,7 @@ impl ArwenWorker {
                     dir.display()
                 ));
             }
-            return self.watch(cfg, dir, None);
+            return self.watch(cfg, dir, None, None);
         }
         let env = rs_arwen::detect_arwen_environment(&cfg.arwen_python_or_dir);
         if self.cancelled() {
@@ -2576,6 +3070,10 @@ impl ArwenWorker {
             std::process::id(),
             Utc::now().format("%Y%m%dT%H%M%S%f")
         ));
+        let _cleanup = RunCleanup {
+            worker: self,
+            dir: &dir,
+        };
         if let Some(cuda) = &self.cuda {
             cuda.clear_vram_ring();
             cuda.invalidate_3d();
@@ -2592,7 +3090,7 @@ impl ArwenWorker {
             }
             WatchWrfoutDir => unreachable!("directory watch returned above"),
         };
-        self.watch(cfg, &dir, Some(run))
+        self.watch(cfg, &dir, Some(run), first_wrf)
     }
 
     fn watch(
@@ -2600,12 +3098,14 @@ impl ArwenWorker {
         cfg: &ArwenRunConfig,
         dir: &Path,
         mut run: Option<rs_arwen::ArwenSupervisedRun>,
+        mut first_wrf: Option<Sender<Arc<WrfFullState3D>>>,
     ) -> Result<(), String> {
         self.send(EngineEvent::ArwenProgress(
             "Watching".into(),
             format!("Watching {}", dir.display()),
         ));
         let radar_da = cfg.launch_mode == ArwenLaunchMode::RadarDaLetkf;
+        let mut hunt_pending = cfg.launch_mode == ArwenLaunchMode::HuntStorm;
         // Do not feed our own snapshots back into a watched folder.
         let export_to_watch = run.is_none()
             && self.export_dir.as_ref().is_some_and(|out| {
@@ -2628,6 +3128,9 @@ impl ArwenWorker {
                         .as_ref()
                         .and_then(|v| v["stage"].as_str())
                         .unwrap_or("");
+                    if matches!(stage, "done" | "completed") {
+                        hunt_pending = false;
+                    }
                     let message = event
                         .as_ref()
                         .and_then(|v| v["message"].as_str())
@@ -2673,6 +3176,17 @@ impl ArwenWorker {
                 }
                 match read_arwen_scan(&path, cfg) {
                     Ok((frame, analysis)) => {
+                        // Watched directories belong to the user. Only generated
+                        // history is disposable, after both decoders succeeded.
+                        if run.is_some() && analysis.is_some() && rs_arwen::is_wrfout_path(&path) {
+                            let keep_for_hunt = hunt_pending && exit.is_none();
+                            self.record_reclaimed(prune_ingested_wrfout(&path, keep_for_hunt));
+                        }
+                        if let Some((_, wrf)) = &analysis
+                            && let Some(tx) = first_wrf.take()
+                        {
+                            let _ = tx.send(wrf.clone());
+                        }
                         let first = *first_time.get_or_insert(frame.timestamp_utc);
                         let lead = (frame.timestamp_utc - first).num_seconds() as f32 / 60.0;
                         self.publish(
@@ -2908,6 +3422,171 @@ mod tests {
         assert_eq!(observed.unwrap().id, obs.id);
         assert_eq!(simulated.unwrap().id, engine.ring.get(11).unwrap().id);
         assert_eq!(delta, Some(60.0));
+        engine.poll_events(&mut state);
+        let report = state.verify_report.as_mut().unwrap();
+        assert_eq!(
+            (report.obs_frame_id, report.sim_frame_id),
+            (obs.id, engine.ring.get(11).unwrap().id)
+        );
+        report.elapsed_ms = -1.0;
+        state.compare_mode = crate::state::CompareMode::Swipe;
+        engine.poll_events(&mut state);
+        assert_eq!(state.verify_report.as_ref().unwrap().elapsed_ms, -1.0);
+        engine.execute_command(UiCommand::JumpToFrame(0), &mut state, &ctx);
+        assert_eq!(
+            state.verify_report.as_ref().unwrap().sim_frame_id,
+            engine.ring.get(0).unwrap().id
+        );
+        state.toggle_compare_mode();
+        assert!(state.verify_report.is_none());
+    }
+
+    #[test]
+    fn flash_cycle_uses_cached_wrf_and_replaces_preview_leads() {
+        let ctx = egui::Context::default();
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, ctx.clone());
+        engine.arwen_status.bootstrap = Default::default();
+        state.renderer_user_selected = true;
+        state.arwen_config.flash_da.nowcast_lead_minutes = 10;
+        let dir = std::env::temp_dir().join(format!("run-flash-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("wrfout_d01_test");
+        let data = wrfout_fixture::fixture(false, true, &["REFL_10CM", "T2", "U10", "V10"]);
+        std::fs::write(&path, &data).unwrap();
+        let wrf = rs_arwen::read_wrfout_full_state(&path, None).unwrap();
+        let base = wrf.timestamp_utc;
+        let wrf = Arc::new(wrf);
+        engine.current_wrf_state = Some(wrf.clone());
+        let worker = ArwenWorker {
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx: engine.tx_events.clone(),
+            background_tx: engine.background_tx.clone(),
+            ctx: ctx.clone(),
+            cuda: None,
+            export_dir: None,
+        };
+        {
+            let _cleanup = RunCleanup {
+                worker: &worker,
+                dir: &dir,
+            };
+            assert_eq!(prune_ingested_wrfout(&path, true), 0);
+            worker.record_reclaimed(prune_ingested_wrfout(&path, false));
+            assert!(!path.exists());
+            std::fs::write(dir.join("events.jsonl"), b"test").unwrap();
+        }
+        assert!(!dir.exists());
+        let mut latest = CompactFrame {
+            id: rs_core::frame::next_frame_id(),
+            site_id: DEFAULT_SITE_ID.into(),
+            site_lat: 36.5,
+            site_lon: -100.0,
+            site_elev_m: 400.0,
+            timestamp_utc: base,
+            source_label: "NEXRAD".into(),
+            vcp: Some(12),
+            sweeps: vec![rs_core::CompactSweep::from_f32_grid(
+                Product::Reflectivity,
+                0.5,
+                0.0,
+                0.0,
+                1000.0,
+                &[0.0, 90.0, 180.0, 270.0],
+                &[35.0; 4 * 120],
+                None,
+            )],
+        };
+        for lag in [20, 10, 5, 0] {
+            latest.id = rs_core::frame::next_frame_id();
+            latest.timestamp_utc = base - chrono::Duration::minutes(lag);
+            engine.obs_ring.push_chronological(Arc::new(latest.clone()));
+        }
+        let job = FlashDaJob::new(&engine.obs_ring, &latest, &state.arwen_config.flash_da, 1);
+        assert_eq!(
+            job.scans.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        engine.execute_command(UiAction::LaunchFlashDaNowcast, &mut state, &ctx);
+        engine.arwen_worker.take().unwrap().join().unwrap();
+        engine.poll_events(&mut state);
+        assert_eq!(state.disk_reclaimed_mb, (data.len() + 4) as f32 / 1048576.0);
+        let da = &engine.arwen_status.da;
+        assert!(!da.active && !da.used_cuda);
+        assert_eq!(da.cycle_index, 1);
+        assert!(
+            da.superobs_count > 0 && da.stage2_4denvar_ms > 0.0,
+            "{da:?}"
+        );
+        let inc = state.last_da_increments.as_ref().unwrap();
+        assert_eq!((inc.nx, inc.ny), (3, 2));
+        assert_eq!(engine.sim_ring.len(), 2);
+        assert_eq!(engine.arwen_status.frames_generated, 2);
+        await_cuda_init(&mut engine, &mut state);
+        if engine.cuda.is_some() {
+            state.render_mode = RenderMode::CudaPtx;
+            engine.current_wrf_state = Some(wrf);
+            let before = engine.telemetry(&state).ptx_kernel_launches;
+            engine.execute_command(UiAction::LaunchFlashDaNowcast, &mut state, &ctx);
+            engine.arwen_worker.take().unwrap().join().unwrap();
+            engine.poll_events(&mut state);
+            let da = &engine.arwen_status.da;
+            assert_eq!(da.cycle_index, 2);
+            assert!(da.used_cuda && da.peak_vram_mb > 0.0, "{da:?}");
+            // Two corrections, twelve Jacobi sweeps and the gradient update.
+            let launches = engine.telemetry(&state).ptx_kernel_launches - before;
+            eprintln!("FlashDA used {launches} PTX launches");
+            assert!(launches >= 15);
+        }
+        latest.timestamp_utc = base + chrono::Duration::minutes(5);
+        latest.id = rs_core::frame::next_frame_id();
+        latest.source_label = "ArWen WRF".into();
+        engine
+            .tx_events
+            .send(EngineEvent::ArwenScan {
+                frame: Arc::new(latest.clone()),
+                analysis: None,
+                lead: 5.0,
+            })
+            .unwrap();
+        engine.poll_events(&mut state);
+        assert_eq!(engine.sim_ring.len(), 2);
+        assert_eq!(engine.sim_ring.get(0).unwrap().id, latest.id);
+        assert_eq!(
+            engine.sim_ring.get(1).unwrap().timestamp_utc,
+            base + chrono::Duration::minutes(10)
+        );
+    }
+
+    #[test]
+    fn barnes_surface_installs_without_a_radar_volume() {
+        let mut state = UiState::default();
+        let mut engine = RadarEngine::new(&mut state, egui::Context::default());
+        engine.ring.clear();
+        let reports = rs_ingest::surface_obs::parse_awc_metar_json(
+            br#"[{"icaoId":"KOUN","lat":35,"lon":-97,"obsTime":1704067200,"temp":22,"dewp":14}]"#,
+        )
+        .unwrap();
+        let result = barnes_grid(reports, 35.0, -97.0);
+        engine
+            .background_tx
+            .send(BackgroundResult::Barnes(engine.barnes_generation, result))
+            .unwrap();
+        state.meso.fill_field = Some(MesoField::SbCape);
+        engine.poll_events(&mut state);
+        assert!(
+            state
+                .barnes_status
+                .as_deref()
+                .unwrap()
+                .starts_with("BARNES SFC: 1 ASOS | ")
+        );
+        let grid = engine.grid_for_frame(&state).unwrap();
+        assert_eq!((grid.nx, grid.ny, grid.dx_m), (180, 180, 3500.0));
+        assert!(grid.td2_f.iter().any(|v| v.is_finite()));
+        assert!(state.meso.enabled && state.meso_bar_open);
+        assert_eq!(state.meso.fill_field, Some(MesoField::Dewpoint2m));
+        assert!(!engine.analysis_matches_frame(&state));
     }
 
     #[test]
@@ -3319,6 +3998,7 @@ mod tests {
             e.arwen_status.files_exported == 2
         });
         engine.execute_command(UiCommand::StopArwenSim, &mut state, &ctx);
+        assert!(path.is_file(), "a watched input must survive Stop");
         assert!(!engine.arwen_status.running);
         assert_eq!(engine.arwen_status.sim_lead_minutes, 0.0);
         let original = engine.current_frame(&state).unwrap().clone();

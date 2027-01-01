@@ -23,7 +23,7 @@ use crate::arwen_modal::ArwenStudioAction;
 use crate::chrome::{ChromeContext, draw_bottom_transport, draw_right_drawer, draw_top_bar};
 use crate::engine::RadarEngine;
 use crate::modals::{draw_alert_inspector_modal, draw_archive_modal, draw_site_picker_modal};
-use crate::state::{PaneLayout, UiCommand, UiState, ViewMode};
+use crate::state::{PaneLayout, UiAction, UiCommand, UiState, ViewMode};
 use crate::viewport::{PaneRenderInput, PaneViewData, TileTextureCache, draw_multi_pane_viewport};
 
 struct RecastScopeApp {
@@ -148,6 +148,28 @@ impl RecastScopeApp {
         if pressed(egui::Key::M) {
             self.state
                 .toggle_meso(self.engine.grid_for_frame(&self.state).is_some());
+        }
+        // consume_key allows extra Shift/Alt. Only a fresh, bare B should fetch observations.
+        if ctx.input_mut(|i| {
+            let mut refresh = false;
+            i.events.retain(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::B,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                    && modifiers.is_none()
+                {
+                    refresh = true;
+                    return false;
+                }
+                true
+            });
+            refresh
+        }) {
+            self.commands.push(UiAction::RefreshBarnesSurface);
         }
         if pressed(egui::Key::S) {
             self.state
@@ -316,6 +338,7 @@ impl eframe::App for RecastScopeApp {
                     &mut self.state.meso,
                     grid,
                     self.state.active_sounding.is_some(),
+                    self.state.barnes_status.as_deref(),
                 );
                 if sounding != self.state.meso.sounding_click_mode {
                     self.state.set_sounding_mode(!sounding);
@@ -328,6 +351,9 @@ impl eframe::App for RecastScopeApp {
                 }
                 if action.clear_sounding {
                     self.commands.push(UiCommand::ClearSounding);
+                }
+                if action.refresh_barnes_surface {
+                    self.commands.push(UiAction::RefreshBarnesSurface);
                 }
             }
             draw_bottom_transport(ui, &mut self.state, &cctx, &mut self.commands);
@@ -535,7 +561,13 @@ impl eframe::App for RecastScopeApp {
                 ArwenStudioAction::CancelBootstrap => UiCommand::CancelArwenBootstrap,
                 ArwenStudioAction::StartSim => {
                     self.state.arwen_modal_open = false;
-                    UiCommand::StartArwenSim
+                    if self.state.arwen_config.launch_mode
+                        == rs_core::ArwenLaunchMode::FlashDaNowcast
+                    {
+                        UiAction::LaunchFlashDaNowcast
+                    } else {
+                        UiCommand::StartArwenSim
+                    }
                 }
                 ArwenStudioAction::StopSim => UiCommand::StopArwenSim,
                 ArwenStudioAction::SwitchToLiveRadar => {
@@ -605,24 +637,68 @@ mod tests {
     use eframe::App;
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 
-    #[test]
-    fn shortcuts_switch_views_and_rhi_drag_uses_the_second_pane() {
-        let ctx = egui::Context::default();
-        theme::apply_radarscope_theme(&ctx);
+    fn test_app(ctx: &egui::Context) -> RecastScopeApp {
+        theme::apply_radarscope_theme(ctx);
         let mut state = UiState::default();
-        let mut engine = RadarEngine::new(&mut state, ctx.clone());
-        engine::seed_test_scan(&mut engine);
+        let engine = RadarEngine::new(&mut state, ctx.clone());
         state.overlays.show_basemap = false;
         state.show_right_drawer = false;
-        state.layout = PaneLayout::Dual;
-        let mut app = RecastScopeApp {
+        RecastScopeApp {
             engine,
             state,
             tile_cache: TileTextureCache::new(),
             last_step_at: Instant::now(),
             sim_log_expanded: false,
             commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn barnes_shortcut_requires_unmodified_b_outside_text_input() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut press = |modifiers, typing| {
+            let input = egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| Event::Key {
+                        key: Key::B,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .into(),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if typing {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                }
+                app.handle_shortcuts(&ctx);
+            });
+            std::mem::take(&mut app.commands)
         };
+        for modifiers in [
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+            Modifiers::CTRL,
+            Modifiers::COMMAND,
+        ] {
+            assert!(press(modifiers, false).is_empty());
+        }
+        assert_eq!(
+            press(Modifiers::NONE, false),
+            [UiAction::RefreshBarnesSurface]
+        );
+        assert!(press(Modifiers::NONE, true).is_empty());
+    }
+
+    #[test]
+    fn shortcuts_switch_views_and_rhi_drag_uses_the_second_pane() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        engine::seed_test_scan(&mut app.engine);
+        app.state.layout = PaneLayout::Dual;
         let mut frame = eframe::Frame::_new_kittest();
         let mut tick = |app: &mut RecastScopeApp, events| {
             let input = egui::RawInput {

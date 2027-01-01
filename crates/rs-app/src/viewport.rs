@@ -27,13 +27,14 @@ use crate::overlays::{
 };
 use crate::state::{CompareMode, PaneLayout, UiCommand, UiState};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, BG_ACTIVE, BG_CANVAS, BG_PANEL, BG_SURFACE,
-    BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect,
+    ACCENT_AMBER, ACCENT_CYAN, ACCENT_PHOSPHOR, ACCENT_WARN_TOR, BG_ACTIVE, BG_CANVAS, BG_PANEL,
+    BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, draw_bevel_rect,
 };
 
 const MAX_GPU_TILE_TEXTURES: usize = 320;
 const PANE_DIVIDER_PX: f32 = 2.0;
 const SWIPE_GRIP_SIZE: Vec2 = vec2(108.0, 26.0);
+const COMPARE_HEADER_BOTTOM: f32 = 38.0;
 const UV_FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 /// Per-pane render payload supplied by the main application engine each frame.
@@ -522,6 +523,7 @@ pub fn draw_multi_pane_viewport(
     left.max.x = split_x;
     let mut right = total_rect;
     right.min.x = split_x;
+    let mut inspector_area = None;
 
     for (pane_idx, &pane_rect) in pane_rects.iter().enumerate() {
         let resp = &pane_responses[pane_idx];
@@ -835,16 +837,109 @@ pub fn draw_multi_pane_viewport(
         } else {
             is_active
         };
-        if inspect && let Some(ref probe) = active_probe {
-            let mut area = pane_rect;
-            if state.comparing() {
-                area.min.y += 40.0;
-            }
-            draw_cursor_inspector(&pane_painter, ui, area, probe);
+        if inspect {
+            inspector_area = Some(pane_rect);
         }
     }
 
+    // One shared readout across both panes, above the map and below both selectors.
+    let mut inspector_top = total_rect.top();
+    if state.comparing() {
+        inspector_top += COMPARE_HEADER_BOTTOM + 2.0;
+        if let Some(rep) = &state.verify_report {
+            let mut area = total_rect.shrink2(vec2(8.0, 0.0));
+            area.min.y = inspector_top + 2.0;
+            if swipe {
+                area.max.y = swipe_grip_rect(total_rect, split_x).top() - 4.0;
+            }
+            if compare_frames.iter().any(Option::is_none) {
+                // Missing-data buttons can sit immediately above the grip.
+                area.max.y = area
+                    .bottom()
+                    .min(total_rect.center().y - if swipe { 66.0 } else { 28.0 });
+            }
+            if let Some(strip) = draw_verification_strip(ui.painter(), area, rep) {
+                inspector_top = strip.bottom();
+            }
+        }
+    }
+    if let (Some(mut area), Some(probe)) = (inspector_area, active_probe.as_ref()) {
+        area.min.y = area.top().max(inspector_top);
+        draw_cursor_inspector(&ui.painter_at(area), ui, area, probe);
+    }
+
     pane_sizes(total_rect, state)
+}
+
+fn verification_color(score: f32) -> Color32 {
+    if score >= 0.50 {
+        ACCENT_PHOSPHOR
+    } else if score >= 0.25 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_WARN_TOR
+    }
+}
+
+fn draw_verification_strip(
+    painter: &egui::Painter,
+    area: Rect,
+    rep: &rs_arwen::storm_verify::PairVerificationReport,
+) -> Option<Rect> {
+    let scores = rep.scores_35dbz;
+    let fss25 = rep.fss_35dbz_25km.fss;
+    let layout = |separator: &str| {
+        let mut job = LayoutJob::default();
+        let mut append = |text: &str, color| {
+            job.append(
+                text,
+                0.0,
+                TextFormat::simple(FontId::monospace(11.0), color),
+            );
+        };
+        append("OBS | SIM VERIFY | ", ACCENT_CYAN);
+        append(
+            &format!("CSI35 {:.2}", scores.csi),
+            verification_color(scores.csi),
+        );
+        append(
+            &format!(" | POD {:.2} | FAR {:.2}", scores.pod, scores.far),
+            TEXT_PRIMARY,
+        );
+        append(separator, TEXT_MUTED);
+        append(
+            &format!("FSS 10/25/50km {:.2}/", rep.fss_35dbz_10km.fss),
+            TEXT_PRIMARY,
+        );
+        append(&format!("{fss25:.2}"), verification_color(fss25));
+        append(
+            &format!(
+                "/{:.2} | RMSE {:.1}dBZ | r {:.2} | Δt {:+.1}m",
+                rep.fss_35dbz_50km.fss, rep.dbz_rmse, rep.pearson_r, rep.delta_minutes
+            ),
+            TEXT_PRIMARY,
+        );
+        painter.layout_job(job)
+    };
+    let padding = vec2(12.0, 6.0);
+    let mut galley = layout(" | ");
+    if galley.size().x + padding.x > area.width() {
+        galley = layout("\n");
+    }
+    let size = galley.size() + padding;
+    if size.x > area.width() || size.y > area.height() {
+        return None;
+    }
+    let scale = painter.pixels_per_point();
+    let rect = Rect::from_min_size(area.center_top() - vec2(size.x * 0.5, 0.0), size)
+        .round_to_pixels(scale);
+    draw_bevel_rect(painter, rect, BG_CANVAS, true);
+    painter.galley(
+        (rect.min + padding * 0.5).round_to_pixels(scale),
+        galley,
+        TEXT_PRIMARY,
+    );
+    Some(rect)
 }
 
 fn swipe_grip_rect(area: Rect, split_x: f32) -> Rect {
@@ -973,7 +1068,10 @@ fn draw_compare_header(
     } else {
         area.left() + 8.0
     };
-    let rect = Rect::from_min_size(pos2(x, area.top() + 8.0), vec2(width, 30.0));
+    let rect = Rect::from_min_size(
+        pos2(x, area.top() + 8.0),
+        vec2(width, COMPARE_HEADER_BOTTOM - 8.0),
+    );
     ui.painter().rect_filled(rect, 0, BG_PANEL);
     draw_header_bevel(ui.painter(), rect, state.active_pane == side);
     let combo_rect = Rect::from_min_size(
@@ -1339,6 +1437,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verification_strip_fits_below_headers_and_highlights_independent_scores() {
+        use rs_arwen::storm_verify::{ContingencyScores, FssScore, PairVerificationReport};
+        let ctx = egui::Context::default();
+        let rep = PairVerificationReport {
+            scores_35dbz: ContingencyScores {
+                csi: 0.50,
+                pod: 0.75,
+                far: 0.10,
+                ..Default::default()
+            },
+            fss_35dbz_25km: FssScore {
+                fss: 0.25,
+                ..Default::default()
+            },
+            dbz_rmse: 3.2,
+            pearson_r: 0.84,
+            delta_minutes: -2.5,
+            ..Default::default()
+        };
+        assert_eq!(verification_color(0.24), ACCENT_WARN_TOR);
+        for width in [540.0, 960.0] {
+            let area = Rect::from_min_size(pos2(8.0, 42.0), vec2(width, 80.0));
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let strip = draw_verification_strip(ui.painter(), area, &rep).unwrap();
+                assert!(area.contains_rect(strip));
+                assert!((strip.center().x - area.center().x).abs() <= 0.5);
+            });
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(&t.galley),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(text.rows.len(), if width == 540.0 { 2 } else { 1 });
+            assert_eq!(
+                text.text().replace('\n', " | "),
+                "OBS | SIM VERIFY | CSI35 0.50 | POD 0.75 | FAR 0.10 | FSS 10/25/50km 0.00/0.25/0.00 | RMSE 3.2dBZ | r 0.84 | Δt -2.5m"
+            );
+            for (value, color) in [("CSI35 0.50", ACCENT_PHOSPHOR), ("0.25", ACCENT_AMBER)] {
+                assert!(
+                    text.job
+                        .sections
+                        .iter()
+                        .any(|section| &text.text()[section.byte_range.clone()] == value
+                            && section.format.color == color)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn swipe_divider_is_one_device_pixel_and_grip_stays_on_screen() {
         let ctx = egui::Context::default();
         let area = Rect::from_min_size(pos2(10.0, 12.0), vec2(400.0, 240.0));
@@ -1493,7 +1644,10 @@ mod tests {
             (sizes, clips, labels)
         };
         state.toggle_compare_mode();
+        state.verify_report = Some(Default::default());
         let (sizes, clips, labels) = tick(&mut state, vec![]);
+        let strip_count = |labels: &[String]| labels.iter().filter(|s| s.contains("CSI35")).count();
+        assert_eq!(strip_count(&labels), 1);
         assert_eq!(sizes, [(0, (479, 540)), (1, (479, 540))]);
         assert!(labels.iter().any(|s| s == "OBS · KTLX · 18:00Z"));
         assert!(labels.iter().any(|s| s == "SIM · ArWen · 18:02Z · Δ+2m"));
@@ -1501,7 +1655,8 @@ mod tests {
         assert_eq!(clips[1][0].left(), 481.);
         assert_eq!(clips[2], clips[1]);
         state.compare_mode = CompareMode::Swipe;
-        let (sizes, clips, _) = tick(&mut state, vec![]);
+        let (sizes, clips, labels) = tick(&mut state, vec![]);
+        assert_eq!(strip_count(&labels), 1);
         assert_eq!(sizes, [(0, (960, 540)), (1, (960, 540))]);
         assert_eq!(clips[0][0].right(), 480.);
         assert_eq!(clips[1][0].left(), 480.);
@@ -1545,7 +1700,9 @@ mod tests {
         state.toggle_compare_mode();
         assert_eq!(state.layout, PaneLayout::Quad);
         state.layout = PaneLayout::Single;
-        let (_, clips, _) = tick(&mut state, vec![]);
+        state.verify_report = Some(Default::default());
+        let (_, clips, labels) = tick(&mut state, vec![]);
+        assert_eq!(strip_count(&labels), 0);
         assert!(clips[0].is_empty());
         assert_eq!(clips[2], [screen]);
     }

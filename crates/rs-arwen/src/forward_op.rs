@@ -1,15 +1,14 @@
 //! Polar observation operator for a local east/north Cartesian atmosphere.
 
+use crate::DEFAULT_NEXRAD_TILTS as VCP12;
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use rs_core::{
     CompactFrame, CompactSweep, Product, beam_height_m_43, frame::next_frame_id,
     haversine_bearing_km,
 };
+use std::sync::{LazyLock, OnceLock};
 
-const VCP12: &[f32] = &[
-    0.5, 0.9, 1.3, 1.8, 2.4, 3.1, 4.0, 5.1, 6.4, 8.0, 10.0, 12.5, 15.6, 19.5,
-];
 const RAYS: usize = 360;
 const GATES: usize = 640;
 const SPACING: f32 = 250.0;
@@ -41,7 +40,32 @@ pub struct ForwardGridRef<'a> {
     pub cc: Option<&'a [f32]>,
 }
 
+static AZIMUTHS: LazyLock<[(f32, f32); RAYS]> =
+    LazyLock::new(|| std::array::from_fn(|ray| (ray as f32).to_radians().sin_cos()));
+
+struct BeamPoint {
+    ground_m: f64,
+    above_site_m: f64,
+}
+
+// Cache only the fixed scan. Custom tilt lists cannot grow this table.
+static STANDARD_BEAMS: [OnceLock<Box<[BeamPoint]>>; VCP12.len()] =
+    [const { OnceLock::new() }; VCP12.len()];
+
+fn beam_points(elevation: f32) -> impl Iterator<Item = BeamPoint> {
+    const EARTH43: f64 = 6_371_008.8 * 4.0 / 3.0;
+    let (sin, cos) = (elevation as f64).to_radians().sin_cos();
+    (0..GATES).map(move |i| {
+        let r = (i as f64 + 0.5) * SPACING as f64;
+        BeamPoint {
+            ground_m: EARTH43 * (r * cos).atan2(EARTH43 + r * sin),
+            above_site_m: beam_height_m_43(r, elevation as f64, 0.0).1,
+        }
+    })
+}
+
 struct Gate {
+    index: usize,
     ground_cells: f32,
     plane_offset: usize,
     fraction: f32,
@@ -49,23 +73,30 @@ struct Gate {
 
 // Vertical brackets and Earth curvature are independent of azimuth.
 fn beam(grid: &ForwardGridRef<'_>, elevation: f32, altitude: f32) -> Vec<Gate> {
-    const EARTH43: f64 = 6_371_008.8 * 4.0 / 3.0;
-    let (sin, cos) = (elevation as f64).to_radians().sin_cos();
     let levels = grid.z_levels_m;
-    (0..GATES)
-        .map(|i| {
-            let r = (i as f64 + 0.5) * SPACING as f64;
-            let z = beam_height_m_43(r, elevation as f64, altitude as f64).0 as f32;
-            let k = levels.partition_point(|&h| h < z).clamp(1, grid.nz - 1) - 1;
-            let fraction = (z - levels[k]) / (levels[k + 1] - levels[k]);
-            Gate {
-                ground_cells: (EARTH43 * (r * cos).atan2(EARTH43 + r * sin) / grid.dx_m as f64)
-                    as f32,
+    let mut gates = Vec::with_capacity(GATES);
+    let mut bracket = |(index, point): (usize, &BeamPoint)| {
+        let z = (point.above_site_m + altitude as f64) as f32;
+        let k = levels.partition_point(|&h| h < z).clamp(1, grid.nz - 1) - 1;
+        let fraction = (z - levels[k]) / (levels[k + 1] - levels[k]);
+        if (0.0..=1.0).contains(&fraction) {
+            gates.push(Gate {
+                index,
+                ground_cells: (point.ground_m / grid.dx_m as f64) as f32,
                 plane_offset: k * grid.nx * grid.ny,
                 fraction,
-            }
-        })
-        .collect()
+            });
+        }
+    };
+    if let Some(i) = VCP12.iter().position(|&el| el == elevation) {
+        let points = STANDARD_BEAMS[i].get_or_init(|| beam_points(elevation).collect());
+        points.iter().enumerate().for_each(bracket);
+    } else {
+        for (i, point) in beam_points(elevation).enumerate() {
+            bracket((i, &point));
+        }
+    }
+    gates
 }
 
 #[inline]
@@ -114,6 +145,7 @@ pub fn simulate_nexrad_volume(
         || !grid.dx_m.is_finite()
         || grid.dx_m <= 0.0
         || grid.z_levels_m.len() != nz
+        || !grid.z_levels_m.iter().all(|z| z.is_finite())
         || !grid.z_levels_m.windows(2).all(|z| z[0] < z[1])
         || [grid.refl_dbz, grid.u_mps, grid.v_mps, grid.w_mps]
             .iter()
@@ -130,6 +162,11 @@ pub fn simulate_nexrad_volume(
     let cells = km * 1000.0 / grid.dx_m as f64;
     let x0 = (nx - 1) as f32 * 0.5 + (cells * east) as f32;
     let y0 = (ny - 1) as f32 * 0.5 + (cells * north) as f32;
+    let inside =
+        |x, y| (0.0..=(nx - 1) as f32).contains(&x) && (0.0..=(ny - 1) as f32).contains(&y);
+    let starts_inside = inside(x0, y0);
+    let azimuths = &*AZIMUTHS;
+    let plane = nx * ny;
 
     let volumes: Vec<_> = tilts
         .par_iter()
@@ -159,17 +196,17 @@ pub fn simulate_nexrad_volume(
                 .enumerate()
                 .with_min_len(8)
                 .for_each(|(ray, (refl, vel, cc, zdr, sw))| {
-                    let (sa, ca) = (ray as f32).to_radians().sin_cos();
-                    for (i, gate) in gates.iter().enumerate() {
+                    let (sa, ca) = azimuths[ray];
+                    for gate in &gates {
+                        let i = gate.index;
                         let z = gate.fraction;
-                        if !(0.0..=1.0).contains(&z) {
-                            continue;
-                        }
                         let x = x0 + sa * gate.ground_cells;
                         let y = y0 + ca * gate.ground_cells;
-                        if !(0.0..=(nx - 1) as f32).contains(&x)
-                            || !(0.0..=(ny - 1) as f32).contains(&y)
-                        {
+                        if !inside(x, y) {
+                            // A ray from inside a rectangular grid exits only once.
+                            if starts_inside {
+                                break;
+                            }
                             continue;
                         }
                         let ix = (x as usize).min(nx - 2);
@@ -177,9 +214,12 @@ pub fn simulate_nexrad_volume(
                         let base = gate.plane_offset + iy * nx + ix;
                         let (fx, fy) = (x - ix as f32, y - iy as f32);
                         let sample = |a: &[f32]| {
-                            let row = |j| a[j] * (1.0 - fx) + a[j + 1] * fx;
+                            let row = |j: usize| {
+                                let [left, right] = *a[j..].first_chunk::<2>().unwrap();
+                                left * (1.0 - fx) + right * fx
+                            };
                             let level = |j| row(j) * (1.0 - fy) + row(j + nx) * fy;
-                            level(base) * (1.0 - z) + level(base + nx * ny) * z
+                            level(base) * (1.0 - z) + level(base + plane) * z
                         };
                         let dbz = sample(grid.refl_dbz);
                         if !dbz.is_finite() || dbz < Product::Reflectivity.value_range().0 {
@@ -208,7 +248,7 @@ pub fn simulate_nexrad_volume(
             sweeps
         })
         .collect();
-    frame.sweeps = volumes.into_iter().flatten().collect();
+    frame.sweeps = volumes.into_flattened();
     frame
 }
 
@@ -216,6 +256,71 @@ pub fn simulate_nexrad_volume(
 mod tests {
     use super::*;
     use rs_core::GateSample;
+
+    /// Run with cargo test --release -p rs-arwen --lib bench_vcp12 -- --ignored --nocapture
+    #[cfg(not(debug_assertions))]
+    #[test]
+    #[ignore = "release timing, run on an idle machine"]
+    fn bench_vcp12_240x240x49() {
+        use std::{
+            hash::{DefaultHasher, Hasher},
+            hint::black_box,
+            time::Instant,
+        };
+        let levels = std::array::from_fn::<_, 49, _>(|k| k as f32 * 400.0);
+        let field = |lo: f32, span: f32| {
+            (0..240 * 240 * levels.len())
+                .map(|i| lo + span * (i % 997) as f32 / 997.0)
+                .collect::<Vec<_>>()
+        };
+        // Dense echoes and six distinct input volumes exercise every moment.
+        let grid = ForwardGridRef {
+            nx: 240,
+            ny: 240,
+            nz: levels.len(),
+            center_lat: 35.,
+            center_lon: -97.,
+            dx_m: 1000.,
+            timestamp_utc: Utc::now(),
+            z_levels_m: &levels,
+            refl_dbz: &field(5., 60.),
+            u_mps: &field(-10., 35.),
+            v_mps: &field(20., -28.),
+            w_mps: &field(-5., 18.),
+            zdr_db: Some(&field(-1., 4.)),
+            cc: Some(&field(0.87, 0.13)),
+        };
+        let scan =
+            || simulate_nexrad_volume(black_box(&grid), "TEST", 35., -97., 300., &[], "bench");
+        let warm = scan();
+        assert_eq!(warm.sweeps.len(), 70);
+        assert!(
+            warm.sweeps
+                .iter()
+                .all(|s| s.gates.len() == RAYS * GATES && s.gates[0] >= 2)
+        );
+        let mut hash = DefaultHasher::new();
+        for s in &warm.sweeps {
+            hash.write(&s.gates);
+        }
+        eprintln!("gate hash {:x}", hash.finish());
+        drop(warm);
+        let mut ms = [0.0; 31];
+        for t in &mut ms {
+            let start = Instant::now();
+            let frame = black_box(scan());
+            *t = start.elapsed().as_secs_f64() * 1e3;
+            drop(frame);
+        }
+        ms.sort_unstable_by(f64::total_cmp);
+        eprintln!(
+            "VCP-12, {} threads, 31 volumes: min {:.3}, median {:.3}, p90 {:.3} ms (median target <15 ms)",
+            rayon::current_num_threads(),
+            ms[0],
+            ms[15],
+            ms[27]
+        );
+    }
 
     #[test]
     fn off_center_beam_interpolates_all_axes_and_projects_fall_speed() {
@@ -270,6 +375,35 @@ mod tests {
                 );
                 assert_eq!(s.sample_at(az, 3125.), GateSample::NoData);
             }
+        }
+    }
+
+    #[test]
+    fn radar_outside_grid_can_enter_after_missing_gates() {
+        let grid = ForwardGridRef {
+            nx: 2,
+            ny: 2,
+            nz: 2,
+            center_lat: 35.,
+            center_lon: -97.,
+            dx_m: 2000.,
+            timestamp_utc: Utc::now(),
+            z_levels_m: &[100., 2000.],
+            refl_dbz: &[43.1; 8],
+            u_mps: &[15.; 8],
+            v_mps: &[0.; 8],
+            w_mps: &[5.4; 8],
+            zdr_db: None,
+            cc: None,
+        };
+        let (lat, lon) = rs_core::destination_lat_lon(35., -97., 3., 270.);
+        for altitude in [0., 300.] {
+            let f = simulate_nexrad_volume(&grid, "TEST", lat, lon, altitude, &[2.4], "test");
+            let ray = &f.sweeps[0].gates[90 * GATES..91 * GATES];
+            assert_eq!(ray[0], 0);
+            assert_eq!(ray[8] != 0, altitude > 0.);
+            assert_eq!(ray[12], encode(Product::Reflectivity, 43.1));
+            assert_eq!(ray[17], 0);
         }
     }
 

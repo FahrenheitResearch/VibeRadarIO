@@ -5,6 +5,7 @@ pub mod convert;
 pub mod fetch;
 pub mod presets;
 pub mod sites;
+pub mod surface_obs;
 
 pub use convert::volume_to_compact_frame;
 pub use fetch::{
@@ -13,6 +14,10 @@ pub use fetch::{
 };
 pub use presets::{HISTORIC_STORM_PRESETS, StormPreset, historic_storm_presets};
 pub use sites::{SiteInfo, SiteNetwork, all_radar_sites, find_site, nearest_site, search_sites};
+pub use surface_obs::{
+    MetarFields, RawSurfaceOb, fetch_live_surface_obs, parse_awc_metar_json,
+    parse_raw_metar_temp_dewp_wind,
+};
 
 #[cfg(test)]
 mod tests {

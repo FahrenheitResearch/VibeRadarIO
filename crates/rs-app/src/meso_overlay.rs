@@ -39,6 +39,25 @@ fn contour_color(field: MesoField) -> Color32 {
         MesoField::Shear06 | MesoField::Wind10m => ACCENT_CYAN,
         MesoField::SbCin => Color32::from_rgb(132, 175, 255),
         MesoField::Uh25 | MesoField::Temp2m | MesoField::RelVort500 => RED,
+        MesoField::Ecape => Color32::from_rgb(255, 248, 74),
+        MesoField::Srh05 => AMBER,
+        MesoField::EffectiveSrh => PINK,
+        MesoField::StpEff => RED,
+        MesoField::Scp => Color32::from_rgb(203, 151, 255),
+        MesoField::Dcape => Color32::from_rgb(255, 143, 78),
+        MesoField::Mfc => GREEN,
+        MesoField::Frontogenesis => ACCENT_CYAN,
+        MesoField::StreamwiseFrac => Color32::from_rgb(94, 255, 201),
+        MesoField::Vppgf => Color32::from_rgb(255, 120, 248),
+    }
+}
+
+fn contour_label(field: MesoField, level: f32) -> String {
+    match field {
+        MesoField::Stp | MesoField::StpEff | MesoField::Scp => format!("{level:.1}"),
+        MesoField::Mfc | MesoField::Frontogenesis | MesoField::Vppgf => format!("{level:+.1}"),
+        MesoField::StreamwiseFrac => format!("{level:.0}%"),
+        _ => format!("{level:.0}"),
     }
 }
 
@@ -93,11 +112,7 @@ pub fn draw_meso_contours(
             let path = std::mem::take(path);
             let length: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
             if length >= 105.0 {
-                let text = if field == MesoField::Stp {
-                    format!("{:.1}", line.level)
-                } else {
-                    format!("{:.0}", line.level)
-                };
+                let text = contour_label(field, line.level);
                 let galley = painter.layout_no_wrap(text, FontId::monospace(12.0), color);
                 let size = galley.size() + vec2(10.0, 6.0);
                 let interval = length / (length / 280.0).round().max(1.0);
@@ -566,8 +581,28 @@ fn value(n: f32, digits: usize, unit: &str) -> String {
     }
 }
 
-const PARAMETER_HEIGHT: f32 = HEADER_HEIGHT + 7.0 * 23.0 + 10.0;
+const ROW_HEIGHT: f32 = 23.0;
+const PARAMETER_HEIGHT: f32 = HEADER_HEIGHT + 7.0 * ROW_HEIGHT + 10.0;
 const PARAMETER_WIDTH: f32 = 378.0;
+const MATRIX_WIDTH: f32 = 304.0;
+const CARD_GAP: f32 = 8.0;
+
+fn parameter_row(p: &Painter, rect: Rect, i: usize) -> Rect {
+    let row = Rect::from_min_size(
+        rect.min + vec2(5.0, HEADER_HEIGHT + 5.0 + i as f32 * ROW_HEIGHT),
+        vec2(rect.width() - 10.0, ROW_HEIGHT),
+    );
+    p.rect_filled(
+        row,
+        0,
+        if i.is_multiple_of(2) {
+            BG_SURFACE
+        } else {
+            BG_FAINT
+        },
+    );
+    row.shrink2(vec2(2.0, 1.0))
+}
 
 fn readout(p: &Painter, cell: Rect, code: &str, layer: &str, val: &str, color: Color32) {
     let (key, well) = cell.split_left_right_at_x(cell.right() - 92.0);
@@ -618,28 +653,6 @@ fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
         "SPC SEVERE PARAMETERS",
         &[("LAYERS IN km AGL", TEXT_MUTED)],
     );
-    let table = Rect::from_min_max(
-        rect.min + vec2(5.0, HEADER_HEIGHT + 5.0),
-        rect.max - vec2(5.0, 5.0),
-    );
-    let row = |i: usize| {
-        let height = table.height() / 7.0;
-        let r = Rect::from_min_size(
-            table.min + vec2(0.0, i as f32 * height),
-            vec2(table.width(), height),
-        );
-        p.rect_filled(
-            r,
-            0,
-            if i.is_multiple_of(2) {
-                BG_SURFACE
-            } else {
-                BG_FAINT
-            },
-        );
-        r.shrink2(vec2(2.0, 1.0))
-    };
-
     // Keep the layer descriptions beside their product codes. The two columns
     // share a fixed readout width so values stay aligned as the window resizes.
     let thermo = [
@@ -659,7 +672,7 @@ fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
     for (i, ((code, val, color), (other, layer, reading, accent))) in
         thermo.into_iter().zip(severe).enumerate()
     {
-        let r = row(i);
+        let r = parameter_row(p, rect, i);
         let (left, right) = r.split_left_right_at_x(r.left() + r.width() * 0.42);
         readout(p, left, code, "", &val, color);
         readout(p, right, other, layer, &reading, accent);
@@ -680,7 +693,7 @@ fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
             ("SPD", speed, AMBER),
         ),
     ] {
-        let r = row(i);
+        let r = parameter_row(p, rect, i);
         let (key, pair) = r.split_left_right_at_x(r.left() + 94.0);
         label(
             p,
@@ -693,6 +706,64 @@ fn parameters(p: &Painter, rect: Rect, s: &SoundingProfile) {
         readout(p, left, a.0, "", &a.1, a.2);
         readout(p, right, b.0, "", &b.1, b.2);
     }
+}
+
+fn severe_matrix(p: &Painter, rect: Rect, s: &SoundingProfile) {
+    card(
+        p,
+        rect,
+        "SOTA SEVERE MATRIX",
+        &[("POINT SOUNDING", ACCENT_CYAN)],
+    );
+    let ratio = if s.sbcape.is_finite() && s.sbcape > 0.0 {
+        value(s.ecape / s.sbcape * 100.0, 0, "% of SBCAPE")
+    } else {
+        "—".to_owned()
+    };
+    let srh_color = if s.srh05 >= 150.0 { RED } else { ACCENT_CYAN };
+    let angle_color = if (70.0..=110.0).contains(&s.critical_angle_deg) {
+        GREEN
+    } else {
+        TEXT_PRIMARY
+    };
+    for (i, code, layer, reading, color) in [
+        (
+            0,
+            "ECAPE",
+            ratio.as_str(),
+            value(s.ecape, 0, " J/kg"),
+            AMBER,
+        ),
+        (1, "0-500m SRH", "", value(s.srh05, 0, " m2/s2"), srh_color),
+        (
+            2,
+            "EFF SRH",
+            "Inflow layer",
+            value(s.esrh, 0, " m2/s2"),
+            PINK,
+        ),
+        (4, "DCAPE", "Downdraft", value(s.dcape, 0, " J/kg"), AMBER),
+        (
+            5,
+            "STRMW%",
+            "0-500m vorticity",
+            value(s.streamwise_frac, 0, "%"),
+            ACCENT_CYAN,
+        ),
+        (
+            6,
+            "CRIT ANG",
+            "",
+            value(s.critical_angle_deg, 0, " deg"),
+            angle_color,
+        ),
+    ] {
+        readout(p, parameter_row(p, rect, i), code, layer, &reading, color);
+    }
+    let row = parameter_row(p, rect, 3);
+    let (left, right) = row.split_left_right_at_x(row.left() + row.width() * 0.55);
+    readout(p, left, "STP-EFF", "", &value(s.stp_eff, 1, ""), RED);
+    readout(p, right, "SCP", "", &value(s.scp, 1, ""), PINK);
 }
 
 /// Floating live inspector. Hover a pressure or wind sample to inspect both charts.
@@ -709,11 +780,12 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
                 .corner_radius(1)
                 .stroke(Stroke::new(ctx.pixels_per_point().recip(), BORDER_SUBTLE)),
         )
-        .default_size(vec2(852.0, 576.0))
+        .default_size(vec2(852.0, 636.0))
         .min_size(vec2(330.0, 280.0))
         .scroll([true, true])
         .show(ctx, |ui| {
-            let size = ui.available_size().max(vec2(690.0, 470.0));
+            let min_width = MATRIX_WIDTH + CARD_GAP + PARAMETER_WIDTH;
+            let size = ui.available_size().max(vec2(min_width, 540.0));
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
             let p = &ui.painter_at(rect);
             let info = format!(
@@ -741,9 +813,11 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
             let body = rect.shrink2(vec2(0.0, 23.0));
             let (mut left, right) =
                 body.split_left_right_at_x(body.right() - (size.x * 0.42).max(PARAMETER_WIDTH));
-            left.max.x -= 8.0;
+            left.max.x -= CARD_GAP;
             let (mut top, bottom) = right.split_top_bottom_at_y(right.bottom() - PARAMETER_HEIGHT);
-            top.max.y -= 8.0;
+            let (mut left, matrix) = left.split_top_bottom_at_y(bottom.top());
+            top.max.y -= CARD_GAP;
+            left.max.y -= CARD_GAP;
             card(
                 p,
                 left,
@@ -760,6 +834,7 @@ pub fn draw_sounding_window(ctx: &egui::Context, open: &mut bool, profile: &Soun
             levels.sort_by(|a, b| a.z_agl_m.total_cmp(&b.z_agl_m));
             skew_grid(p, plot);
             draw_thermodynamics(p, plot, &levels, profile);
+            severe_matrix(p, matrix, profile);
             parameters(p, bottom, profile);
             let selected = hodograph(
                 p,
@@ -868,6 +943,16 @@ mod tests {
             (MesoField::SbCape, 2500.0, "2500"),
             (MesoField::Srh01, 300.0, "300"),
             (MesoField::Stp, 4.0, "4.0"),
+            (MesoField::Ecape, 1500.0, "1500"),
+            (MesoField::Srh05, 150.0, "150"),
+            (MesoField::EffectiveSrh, 250.0, "250"),
+            (MesoField::StpEff, 2.5, "2.5"),
+            (MesoField::Scp, 8.0, "8.0"),
+            (MesoField::Dcape, 800.0, "800"),
+            (MesoField::Mfc, -2.0, "-2.0"),
+            (MesoField::Frontogenesis, 1.5, "+1.5"),
+            (MesoField::StreamwiseFrac, 90.0, "90%"),
+            (MesoField::Vppgf, 4.0, "+4.0"),
         ] {
             let contours = [(level, line.clone()), (level, line.clone())];
             let shapes = frame(&ctx, None, |ui| {
@@ -1020,6 +1105,14 @@ mod tests {
             t2_f: 86.0,
             td2_f: 73.4,
             bunkers_rm_uv: (13.0, -2.0),
+            ecape: 1800.0,
+            srh05: 150.0,
+            esrh: 225.0,
+            stp_eff: 3.2,
+            scp: 9.5,
+            dcape: 960.0,
+            streamwise_frac: 85.0,
+            critical_angle_deg: 90.0,
         }
     }
 
@@ -1032,6 +1125,38 @@ mod tests {
     }
 
     #[test]
+    fn severe_matrix_handles_missing_cape_and_inclusive_highlights() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(MATRIX_WIDTH, PARAMETER_HEIGHT));
+        let mut profile = sounding();
+        for (cape, srh, srh_color, angle, angle_color) in [
+            (0.0, 149.0, ACCENT_CYAN, 69.0, TEXT_PRIMARY),
+            (f32::NAN, 150.0, RED, 70.0, GREEN),
+            (-1.0, 151.0, RED, 110.0, GREEN),
+            (f32::INFINITY, 250.0, RED, 111.0, TEXT_PRIMARY),
+        ] {
+            profile.sbcape = cape;
+            profile.srh05 = srh;
+            profile.critical_angle_deg = angle;
+            let shapes = frame(&ctx, None, |ui| severe_matrix(ui.painter(), rect, &profile));
+            let labels = texts(&shapes);
+            assert!(labels.contains(&"—"));
+            assert!(!labels.iter().any(|s| s.contains("of SBCAPE")));
+            for (text, color) in [
+                (format!("{srh:.0} m2/s2"), srh_color),
+                (format!("{angle:.0} deg"), angle_color),
+            ] {
+                assert!(
+                    shapes.iter().any(|shape| matches!(shape,
+                        Shape::Text(t) if t.galley.text() == text && t.fallback_color == color
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compact_table_keeps_labels_and_readings_separate() {
         let ctx = egui::Context::default();
         crate::theme::apply_radarscope_theme(&ctx);
@@ -1041,7 +1166,14 @@ mod tests {
         profile.lfc_m = f32::NAN;
         for scale in [1.0, 1.25, 2.0] {
             ctx.set_pixels_per_point(scale);
-            let shapes = frame(&ctx, None, |ui| parameters(ui.painter(), rect, &profile));
+            let matrix = Rect::from_min_size(
+                rect.right_top() + vec2(CARD_GAP, 0.0),
+                vec2(MATRIX_WIDTH, PARAMETER_HEIGHT),
+            );
+            let shapes = frame(&ctx, None, |ui| {
+                parameters(ui.painter(), rect, &profile);
+                severe_matrix(ui.painter(), matrix, &profile);
+            });
             let labels = texts(&shapes);
             for name in [
                 "SRH01",
@@ -1065,12 +1197,12 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(wells.len(), 14);
+            assert_eq!(wells.len(), 22);
             let mut bounds = Vec::new();
             for shape in &shapes {
                 if let Shape::Text(t) = shape {
                     let r = Rect::from_min_size(t.pos, t.galley.size());
-                    assert!(rect.contains_rect(r));
+                    assert!(rect.contains_rect(r) || matrix.contains_rect(r));
                     assert!(
                         bounds.iter().all(|prev| !r.intersects(*prev)),
                         "overlap at {}",
@@ -1135,6 +1267,24 @@ mod tests {
             "T2 / Td2",
             "2500 J/kg",
             "4.0",
+            "SOTA SEVERE MATRIX",
+            "ECAPE",
+            "1800 J/kg",
+            "72% of SBCAPE",
+            "0-500m SRH",
+            "150 m2/s2",
+            "EFF SRH",
+            "225 m2/s2",
+            "STP-EFF",
+            "3.2",
+            "SCP",
+            "9.5",
+            "DCAPE",
+            "960 J/kg",
+            "STRMW%",
+            "85%",
+            "CRIT ANG",
+            "90 deg",
         ] {
             assert!(labels.contains(&name), "missing {name} in {labels:?}");
         }

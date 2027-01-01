@@ -4,16 +4,38 @@ use chrono::{Timelike, Utc};
 use rs_core::{ArwenRunConfig, ArwenTileMode, ArwenTileStore, ArwenTileWriteMode};
 
 const GIB: f64 = 1073741824.0;
-const BASE: f64 = 2.6;
 const LEVELS: f64 = 49.0;
+const GIB_PER_COLUMN: f64 = LEVELS * 580.0 / GIB;
 // WRF time_step_sound = 4. Never override the dependency radius in TOML.
 const HALO: u32 = 10 + 3 * 4 / 2;
+
+// RTX 3080, gpuwm 3.1.5, 49 levels. Interpolate between the two resident
+// measurements. Outside that narrow band, retain the small-grid process
+// floor and the original per-cell scaling for larger grids. Extrapolating
+// the slope between the two samples would imply negative fixed overhead.
+fn resident_gib(columns: f64) -> f64 {
+    const SMALL: f64 = 240.0 * 240.0;
+    const LARGE: f64 = 290.0 * 232.0;
+    if columns <= SMALL {
+        2.6 + (4.5 - 2.6) * columns / SMALL
+    } else if columns < LARGE {
+        4.5 + (5.7 - 4.5) * (columns - SMALL) / (LARGE - SMALL)
+    } else {
+        5.7 + (columns - LARGE) * GIB_PER_COLUMN
+    }
+}
+
+// 600x600, host ring, one 128x128 interior including its halo in the
+// allocation. Scale only the buffer footprint, not the process overhead.
+const STREAM_LOW: f64 = 4.3;
+const STREAM_PEAK: f64 = 5.9;
+const REFERENCE_SIDE: f64 = (128 + 2 * HALO) as f64;
 
 #[derive(Debug, Clone)]
 pub struct TilePlanReport {
     pub will_stream: bool,
     pub resident_vram_gb: f32,
-    /// Estimated GiB for the recommended windows (including device store).
+    /// Estimated peak GiB for the selected windows (including device store).
     pub tile_vram_gb: f32,
     /// Full-domain pinned stores only. Ring scratch is reported separately.
     pub host_store_gb: f32,
@@ -31,11 +53,22 @@ fn saved_edge(n: u32, tile: u32) -> f64 {
     (saved as f64 / f64::from(n)).min(1.0)
 }
 
+// Pinning dimensions bypasses gpuwm's resident check even under "auto".
+// Keep the preview and the emitted table in agreement on manual overrides.
+fn pinned_window(cfg: &ArwenRunConfig) -> Option<(u32, u32, u8)> {
+    let t = cfg.tiles;
+    (t.mode == ArwenTileMode::On && t.tile_nx != 0 && t.tile_ny != 0).then_some((
+        t.tile_nx,
+        t.tile_ny,
+        t.nbuffers.max(1),
+    ))
+}
+
 pub fn plan_arwen_tiles(cfg: &ArwenRunConfig, gpu_vram_gb: f32) -> TilePlanReport {
     let t = cfg.tiles;
     let (nx, ny) = (cfg.domain_nx, cfg.domain_ny);
-    let cells = f64::from(nx) * f64::from(ny) * LEVELS;
-    let resident = BASE + cells * 580.0 / GIB;
+    let columns = f64::from(nx) * f64::from(ny);
+    let resident = resident_gib(columns);
     let budget = f64::from(gpu_vram_gb.max(0.0));
     let stream = match t.mode {
         ArwenTileMode::Off => false,
@@ -44,19 +77,24 @@ pub fn plan_arwen_tiles(cfg: &ArwenRunConfig, gpu_vram_gb: f32) -> TilePlanRepor
     };
     let host = t.store == ArwenTileStore::Host;
     let shadow = t.write_mode == ArwenTileWriteMode::Shadow;
-    let single = cells * 279.5 / GIB;
+    let single = columns * LEVELS * 279.5 / GIB;
     let store = if shadow { 2.0 * single } else { single };
+    let manual = pinned_window(cfg);
+    // Auto is an estimate for a single buffer. gpuwm chooses at run time.
+    let buffers = manual.map_or(1, |(_, _, count)| count);
+    let fits_domain = |x, y| x <= nx.saturating_sub(2 * HALO) && y <= ny.saturating_sub(2 * HALO);
     let price = |x: u32, y: u32| {
         let window =
             (f64::from(x) + 2.0 * f64::from(HALO)) * (f64::from(y) + 2.0 * f64::from(HALO));
-        let buffers = window * LEVELS * 580.0 * f64::from(t.nbuffers.max(1)) / GIB;
+        let extra =
+            (window * f64::from(buffers) - REFERENCE_SIDE * REFERENCE_SIDE) * GIB_PER_COLUMN;
         let scratch = if shadow || nx == 0 || ny == 0 {
             0.0
         } else {
             single * 1.05 * (1.0 - (1.0 - saved_edge(nx, x)) * (1.0 - saved_edge(ny, y)))
         };
         let device = if host { 0.0 } else { store + scratch };
-        (BASE + buffers + device, scratch, window)
+        (STREAM_PEAK + extra + device, scratch, window)
     };
 
     // Minimise total cells swept, including repeated halos and short final
@@ -64,7 +102,7 @@ pub fn plan_arwen_tiles(cfg: &ArwenRunConfig, gpu_vram_gb: f32) -> TilePlanRepor
     let mut best = None;
     for x in [128, 256, 512] {
         for y in [128, 256, 512] {
-            if x + 2 * HALO > nx || y + 2 * HALO > ny {
+            if !fits_domain(x, y) {
                 continue;
             }
             let (cost, _, window) = price(x, y);
@@ -74,16 +112,26 @@ pub fn plan_arwen_tiles(cfg: &ArwenRunConfig, gpu_vram_gb: f32) -> TilePlanRepor
             }
         }
     }
-    let (_, x, y) = best.unwrap_or((0.0, 128, 128));
+    let (x, y) = if let Some((x, y, _)) = manual {
+        (x, y)
+    } else {
+        best.map_or((128, 128), |(_, x, y)| (x, y))
+    };
     let (tile, scratch, _) = price(x, y);
     let pinned = if stream && host { store } else { 0.0 };
-    let mut summary = format!("Resident {resident:.2} GiB, GPU budget {budget:.2} GiB. ");
+    let mut summary = format!("Estimated resident {resident:.2} GiB, GPU budget {budget:.2} GiB. ");
     if stream {
-        if best.is_none() {
+        if manual.is_some() && (tile > budget || !fits_domain(x, y)) {
+            summary.push_str("Pinned tile exceeds the domain or VRAM budget. ");
+        } else if manual.is_none() && best.is_none() {
             summary.push_str("No supported tile fits the domain and VRAM budget. ");
-        } else {
+        }
+        summary.push_str(&format!(
+            "Streaming {x}x{y}, halo {HALO}, buffers {buffers}, estimated GPU peak {tile:.2} GiB. "
+        ));
+        if (nx, ny, x, y) == (600, 600, 128, 128) && host && !shadow && buffers == 1 {
             summary.push_str(&format!(
-                "Streaming {x}x{y}, halo {HALO}, {tile:.2} GiB GPU. "
+                "RTX 3080 measured {STREAM_LOW:.1}-{STREAM_PEAK:.1} GiB. "
             ));
         }
         if host {
@@ -92,13 +140,6 @@ pub fn plan_arwen_tiles(cfg: &ArwenRunConfig, gpu_vram_gb: f32) -> TilePlanRepor
             ));
         } else {
             summary.push_str("Device store uses VRAM.");
-        }
-        if t.mode == ArwenTileMode::On && (x, y) != (t.tile_nx, t.tile_ny) {
-            let actual = price(t.tile_nx.max(1), t.tile_ny.max(1)).0;
-            summary.push_str(&format!(
-                " Pinned {}x{} requests {actual:.2} GiB GPU.",
-                t.tile_nx, t.tile_ny
-            ));
         }
     } else if resident > budget {
         summary.push_str("Streaming disabled, resident domain exceeds VRAM.");
@@ -127,19 +168,15 @@ pub fn render_arwen_tiles_toml(cfg: &ArwenRunConfig) -> String {
     }
 }
 
-// Pinning dimensions bypasses gpuwm's resident check even under "auto".
 fn tiles_table(cfg: &ArwenRunConfig) -> String {
     let t = cfg.tiles;
     let mut text = format!("[tiles]\nmode = \"{}\"\n", t.mode.as_toml_str());
     if t.mode == ArwenTileMode::Off {
         return text;
     }
-    if t.mode == ArwenTileMode::On && t.tile_nx != 0 && t.tile_ny != 0 {
+    if let Some((x, y, buffers)) = pinned_window(cfg) {
         text.push_str(&format!(
-            "tile_nx = {}\ntile_ny = {}\nnbuffers = {}\n",
-            t.tile_nx,
-            t.tile_ny,
-            t.nbuffers.max(1)
+            "tile_nx = {x}\ntile_ny = {y}\nnbuffers = {buffers}\n"
         ));
     }
     text.push_str(&format!(
@@ -269,12 +306,13 @@ mod tests {
     #[test]
     fn mode_and_schema() {
         let mut cfg = ArwenRunConfig::default();
-        assert!(!plan_arwen_tiles(&cfg, 8.0).will_stream);
+        assert!(plan_arwen_tiles(&cfg, 8.0).will_stream);
+        assert!(!plan_arwen_tiles(&cfg, 24.0).will_stream);
         assert!(!render_arwen_tiles_toml(&cfg).contains("tile_nx"));
         cfg.tiles.mode = ArwenTileMode::On;
         assert!(plan_arwen_tiles(&cfg, 24.0).will_stream);
         let toml = render_arwen_tiles_toml(&cfg);
-        assert!(toml.contains("tile_nx = 256\ntile_ny = 256\nnbuffers = 2"));
+        assert!(toml.contains("tile_nx = 128\ntile_ny = 128\nnbuffers = 1"));
         assert!(!toml.contains("halo"));
         assert!(toml.contains("[experiment]") && toml.contains("[[domain]]"));
         cfg.tiles.mode = ArwenTileMode::Off;
@@ -282,7 +320,62 @@ mod tests {
             render_arwen_tiles_toml(&cfg).trim(),
             "[tiles]\nmode = \"off\""
         );
-        assert!(!plan_arwen_tiles(&cfg, 3.0).will_stream);
+        let off = plan_arwen_tiles(&cfg, 8.0);
+        assert!(!off.will_stream && off.summary.contains("exceeds VRAM"));
+    }
+
+    #[test]
+    fn consumer_gpu_estimates() {
+        for budget in [8.0, 10.0] {
+            for (domain_nx, domain_ny, gib) in [(240, 240, 4.5), (290, 232, 5.7)] {
+                let cfg = ArwenRunConfig {
+                    domain_nx,
+                    domain_ny,
+                    ..Default::default()
+                };
+                let plan = plan_arwen_tiles(&cfg, budget);
+                assert!(!plan.will_stream);
+                assert!((plan.resident_vram_gb - gib).abs() < 0.1);
+                assert_eq!(plan.host_store_gb, 0.0);
+            }
+            let plan = plan_arwen_tiles(&ArwenRunConfig::default(), budget);
+            assert!(plan.will_stream && plan.resident_vram_gb > budget);
+            assert_eq!(
+                (plan.recommended_tile_nx, plan.recommended_tile_ny),
+                (128, 128)
+            );
+            assert!((plan.tile_vram_gb - 5.9).abs() < 0.1);
+            assert!(plan.summary.contains("4.3-5.9 GiB"));
+            assert!((4.5..4.7).contains(&plan.host_store_gb));
+        }
+        let intermediate = ArwenRunConfig {
+            domain_nx: 420,
+            domain_ny: 420,
+            ..Default::default()
+        };
+        assert!(plan_arwen_tiles(&intermediate, 8.0).will_stream);
+        assert!(!plan_arwen_tiles(&intermediate, 10.0).will_stream);
+    }
+
+    #[test]
+    fn pinned_windows_are_priced_as_requested() {
+        let mut cfg = ArwenRunConfig::default();
+        cfg.tiles.mode = ArwenTileMode::On;
+        cfg.tiles.tile_nx = 256;
+        cfg.tiles.tile_ny = 256;
+        let single = plan_arwen_tiles(&cfg, 8.0);
+        assert!((5.9..8.0).contains(&single.tile_vram_gb));
+        cfg.tiles.nbuffers = 2;
+        let double = plan_arwen_tiles(&cfg, 8.0);
+        assert!(double.tile_vram_gb > 8.0 && double.summary.contains("Pinned tile exceeds"));
+        assert_eq!(double.host_store_gb, single.host_store_gb);
+        cfg.tiles.mode = ArwenTileMode::Auto;
+        let auto = plan_arwen_tiles(&cfg, 8.0);
+        assert_eq!(
+            auto.tile_vram_gb,
+            plan_arwen_tiles(&ArwenRunConfig::default(), 8.0).tile_vram_gb
+        );
+        assert!(!tiles_table(&cfg).contains("nbuffers"));
     }
 
     #[test]
@@ -293,7 +386,9 @@ mod tests {
             dx_m: 500,
             ..Default::default()
         };
-        for (budget, edge) in [(5., 128), (8., 256), (24., 512)] {
+        let tight = plan_arwen_tiles(&cfg, 5.);
+        assert!(tight.tile_vram_gb > 5. && tight.summary.contains("No supported tile"));
+        for (budget, edge) in [(6., 128), (8., 256), (24., 512)] {
             let plan = plan_arwen_tiles(&cfg, budget);
             assert!(plan.will_stream && plan.tile_vram_gb <= budget);
             assert_eq!(
@@ -301,7 +396,7 @@ mod tests {
                 (edge, edge)
             );
             assert_eq!(plan.halo_cells, 16);
-            assert_eq!(plan.resident_vram_gb, 2.6 + 580. * 49. / 256.);
+            assert!((114.0..116.0).contains(&plan.resident_vram_gb));
             assert_eq!(plan.host_store_gb, 279.5 * 49. / 256.);
         }
         cfg.tiles.write_mode = ArwenTileWriteMode::Shadow;

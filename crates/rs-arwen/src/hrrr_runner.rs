@@ -52,7 +52,10 @@ impl From<&ArwenRunConfig> for HrrrRunPlanSummary {
     fn from(cfg: &ArwenRunConfig) -> Self {
         Self {
             source: cfg.init_source.as_cli_str().into(),
-            cycle_utc: if cfg.launch_mode == ArwenLaunchMode::Hrrr1kmLive {
+            cycle_utc: if matches!(
+                cfg.launch_mode,
+                ArwenLaunchMode::Hrrr1kmLive | ArwenLaunchMode::FlashDaNowcast
+            ) {
                 "latest".into()
             } else {
                 cfg.reanalysis_cycle_utc.trim().into()
@@ -88,6 +91,14 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
     } else {
         absolute(Path::new(hint))
     };
+    // Apply the cadence before domain generation so the wizard's namelists
+    // and the final forecast use the same clock, including fractional scans.
+    let flash = cfg.launch_mode == ArwenLaunchMode::FlashDaNowcast;
+    let scan_minutes = if flash {
+        cfg.scan_interval_min.clamp(1.0, 5.0)
+    } else {
+        cfg.scan_interval_min
+    };
     let settings = json!({
         "root": absolute(work_dir),
         "plan": HrrrRunPlanSummary::from(cfg),
@@ -97,7 +108,8 @@ pub fn generate_hrrr_orchestrator_script(cfg: &ArwenRunConfig, work_dir: &Path) 
         "hunt": cfg.launch_mode == ArwenLaunchMode::HuntStorm,
         "hunt_minutes": cfg.hunt_minutes,
         "hunt_storms": cfg.hunt_storms,
-        "scan_minutes": cfg.scan_interval_min,
+        "scan_minutes": scan_minutes,
+        "flash": flash,
         "geog": geog,
         "tile_mode": cfg.tiles.mode.as_toml_str(),
         "tiles": format!("[tiles]{tiles}"),
@@ -138,6 +150,7 @@ WPS = ROOT / "namelist.wps"
 PLAN = CFG["plan"]
 SOURCE = PLAN["source"]
 CLI = [sys.executable, "-B", "-u", "-m", "gpuwm.cli"]
+PRODUCTS_FLAG = "--products" if CFG["flash"] else "--render-products"
 CYCLE_FORMAT = "%Y-%m-%d %H:00Z"
 
 
@@ -350,7 +363,7 @@ def native_run(geog):
     elif not wheel315:
         go_flags = [*stream] if declared_case_data else shared
         run("run", [*CLI, "go", FORECAST.name, "--outdir", ROOT / "run",
-                    *geo, *go_flags, "--render-products", "none"])
+                    *geo, *go_flags, PRODUCTS_FLAG, "none"])
 
 
 def domain(cycle, seconds, interval):
@@ -422,14 +435,14 @@ def run(stage, command):
             if process.returncode == 2 and unsupported:
                 retry = list(command)
                 for flag in ("--grid", "--tiles", "--transport", "--prepared-store", "--data-dir",
-                             "--no-soundings", "--history-compression", "--render-products"):
+                             "--no-soundings", "--history-compression", PRODUCTS_FLAG):
                     if flag not in unsupported or flag not in retry:
                         continue
                     i = retry.index(flag)
                     if flag == "--grid":
                         retry[i:i + 2] = point_extent_args()
-                    elif flag == "--render-products":
-                        retry[i] = "--products"
+                    elif flag == PRODUCTS_FLAG:
+                        retry[i] = "--render-products" if flag == "--products" else "--products"
                     else:
                         del retry[i:i + (1 if flag == "--no-soundings" else 2)]
                 if retry != command:
@@ -754,6 +767,7 @@ pub fn spawn_hrrr_or_reanalysis_run(
     if !matches!(
         cfg.launch_mode,
         ArwenLaunchMode::Hrrr1kmLive
+            | ArwenLaunchMode::FlashDaNowcast
             | ArwenLaunchMode::ReanalysisHistorical
             | ArwenLaunchMode::HuntStorm
     ) || !matches!(
@@ -763,7 +777,9 @@ pub fn spawn_hrrr_or_reanalysis_run(
             | ArwenInitSource::Gfs
             | ArwenInitSource::Era5
     ) {
-        return Err("Select live or historical HRRR, GFS or ERA5".into());
+        return Err(
+            "Select HRRR, HRRR-PRS, GFS or ERA5 for a live, FlashDA or historical run".into(),
+        );
     }
     if cfg.launch_mode == ArwenLaunchMode::HuntStorm && cfg.init_source == ArwenInitSource::Era5 {
         return Err("Hunt requires HRRR or GFS".into());
@@ -1217,6 +1233,113 @@ else:
         assert!(dir.join("run").is_dir());
     }
 
+    fn assert_run_succeeded(run: &mut ArwenSupervisedRun) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = run.try_wait().unwrap() {
+                break exit;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(
+            exit.success(),
+            "{}",
+            fs::read_to_string(&run.stderr_log).unwrap()
+        );
+    }
+
+    #[test]
+    fn flash_nowcast_uses_latest_cycle_and_fast_history_on_all_sources() {
+        let work = Work::new("flash");
+        let package = work.0.join("gpuwm");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("__init__.py"), "__version__ = '3.1.5'").unwrap();
+        fs::write(
+            package.join("fetch.py"),
+            r#"
+from datetime import datetime
+from pathlib import Path
+def resolve_latest_cycle(source, hours, now):
+    assert source == Path.cwd().name and hours == 3
+    return datetime(2024, 5, 21, 18)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("cli.py"),
+            r#"
+import json, sys, tomllib
+from pathlib import Path
+args = sys.argv[1:]
+source = Path.cwd().name
+interval = 150 if source == "hrrr-prs" else 300
+forecast = Path("forecast.toml")
+if args[0] == "domain":
+    assert args[args.index("--source")+1] == source
+    assert args[args.index("--cycle")+1] == "2024-05-21T18"
+    assert args[args.index("--grid")+1] == "600x600"
+    assert args[args.index("--tiles")+1] == "auto"
+    assert int(args[args.index("--history-interval")+1]) == interval
+    case = "[case_data]\n" if source == "era5" else ""
+    forecast.write_text(f"[shared]\n[[domain]]\n[fetch]\nsource = '{source}'\n{case}")
+else:
+    assert args[0] == "go"
+    data = tomllib.loads(forecast.read_text())
+    assert data["domain"][0]["history_interval_s"] == interval
+    assert data["tiles"]["mode"] == "auto"
+    assert "--no-soundings" in args
+    assert args[args.index("--history-compression")+1] == "none"
+    assert args[args.index("--products")+1] == "none"
+    out = Path(args[args.index("--outdir")+1])
+    if source == "era5":
+        assert "--prepare-only" not in args and "--data-dir" not in args
+        assert "--prepared-root" not in args
+    elif "--prepare-only" in args:
+        bundle = out / "run-stamp" / "bundle"
+        bundle.mkdir(parents=True)
+        (bundle.parent / "prepare-only.json").write_text(json.dumps({"prepared_root": str(bundle)}))
+        sys.exit(0)
+    else:
+        assert Path(args[args.index("--prepared-root")+1]).is_dir()
+    out.mkdir()
+"#,
+        )
+        .unwrap();
+        let runtime = ArwenEnvironment {
+            available: true,
+            python_exe: Some(python()),
+            arwen_repo: Some(work.0.clone()),
+            ..Default::default()
+        };
+        for init_source in [
+            ArwenInitSource::Hrrr,
+            ArwenInitSource::HrrrPrs,
+            ArwenInitSource::Gfs,
+            ArwenInitSource::Era5,
+        ] {
+            let cfg = ArwenRunConfig {
+                launch_mode: ArwenLaunchMode::FlashDaNowcast,
+                init_source,
+                reanalysis_cycle_utc: "ignored for nowcasts".into(),
+                scan_interval_min: if init_source == ArwenInitSource::HrrrPrs {
+                    2.5
+                } else {
+                    15.0
+                },
+                geog_root: work.0.display().to_string(),
+                ..Default::default()
+            };
+            let plan = HrrrRunPlanSummary::from(&cfg);
+            assert_eq!(plan.cycle_utc, "latest");
+            assert_eq!(plan.source, init_source.as_cli_str());
+            let dir = work.0.join("arwen").join(plan.source);
+            let mut run = spawn_hrrr_or_reanalysis_run(&runtime, &cfg, &dir).unwrap();
+            assert_run_succeeded(&mut run);
+            assert!(dir.join("run").is_dir());
+        }
+    }
+
     #[test]
     fn native_go_resolves_cycles_replaces_settings_and_accepts_the_wheel_flag() {
         for mode in [
@@ -1293,19 +1416,7 @@ else:
                 ..Default::default()
             };
             let mut run = spawn_hrrr_or_reanalysis_run(&runtime, &cfg, &work.0).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let exit = loop {
-                if let Some(exit) = run.try_wait().unwrap() {
-                    break exit;
-                }
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            assert!(
-                exit.success(),
-                "{}",
-                fs::read_to_string(&run.stderr_log).unwrap()
-            );
+            assert_run_succeeded(&mut run);
             assert_eq!(run.poll_outputs().len(), 1);
             assert!(run.poll_outputs().is_empty());
         }

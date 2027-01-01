@@ -156,6 +156,8 @@ pub fn wrfout_num_times(path: &Path) -> Result<usize, String> {
 
 /// Select a zero-based Time sample, defaulting to the last record. Missing
 /// surface diagnostics independently fall back to the lowest mass level.
+/// Damaged coordinates and thermodynamic samples use neighboring values on
+/// the same level. A wholly invalid required plane is a decode error.
 pub fn read_wrfout_full_state(
     path: &Path,
     time_index: Option<usize>,
@@ -192,7 +194,11 @@ fn hdf_times(file: &H5File<'_>) -> io::Result<usize> {
     let info = file
         .dataset_info("/Times")
         .map_err(|e| invalid(format!("Times: {e}")))?;
-    match info.dims.as_slice() {
+    time_count(&info.dims)
+}
+
+fn time_count(dims: &[usize]) -> io::Result<usize> {
+    match dims {
         &[n, 1..=128] | &[n] => Ok(n),
         _ => Err(invalid("expected Times[Time, DateStrLen]")),
     }
@@ -203,15 +209,15 @@ pub(crate) fn decode_hdf(
     path: &Path,
     index: Option<usize>,
 ) -> io::Result<WrfFullState3D> {
-    let times = hdf_times(file)?;
-    let frame = select_frame(times, index)?;
     let data = file
         .dataset("/Times")
         .map_err(|e| invalid(format!("Times: {e}")))?;
+    let times = time_count(&data.dims)?;
+    let frame = select_frame(times, index)?;
     let date = match data.values {
         Values::FixedStrings { bytes, .. } | Values::U8(bytes) => {
             let width = bytes.len() / times;
-            if !(1..=128).contains(&width) {
+            if !(1..=128).contains(&width) || bytes.len() % times != 0 {
                 return Err(invalid("invalid WRF Times"));
             }
             timestamp(&bytes[frame * width..(frame + 1) * width])?
@@ -227,25 +233,35 @@ pub(crate) fn decode_hdf(
     // unrelated diagnostics. Move single-frame f32 buffers directly into the state.
     let mut fields: HdfFields = crate::meso_history_vars()
         .par_iter()
-        .filter(|key| file.has_object(&format!("/{key}")))
-        .map(|&key| {
-            let data = file
-                .dataset(&format!("/{key}"))
-                .map_err(|e| invalid(format!("{key}: {e}")))?;
+        .filter_map(|&key| match file.dataset(&format!("/{key}")) {
+            Ok(data) => Some(Ok((key, data))),
+            Err(recast_radar_hdf5::Error::NotFound(_)) => None,
+            Err(e) => Some(Err(invalid(format!("{key}: {e}")))),
+        })
+        .map(|entry| {
+            let (key, data) = entry?;
             let rank = match key {
                 "XLAT" | "XLONG" | "HGT" | "T2" | "Q2" | "PSFC" | "U10" | "V10" => 2,
                 _ => 3,
             };
-            let (shape, i) = match data.dims.as_slice() {
-                shape if shape.len() == rank => (shape, 0),
-                [n, shape @ ..] if *n == times && shape.len() == rank => (shape, frame),
-                _ => return Err(invalid(format!("unexpected {key} shape {:?}", data.dims))),
+            let mut shape = data.dims;
+            let i = match shape.len() {
+                len if len == rank => 0,
+                len if len == rank + 1 && shape[0] == times => {
+                    shape.remove(0);
+                    frame
+                }
+                _ => return Err(invalid(format!("unexpected {key} shape {shape:?}"))),
             };
             let n = shape.iter().product::<usize>();
             let range = i * n..(i + 1) * n;
             let values = match data.values {
                 Values::F32(v) if v.len() == n => v,
-                Values::F32(v) => v[range].to_vec(),
+                // Release other time samples instead of retaining a multi-frame allocation.
+                Values::F32(v) => v
+                    .get(range)
+                    .ok_or_else(|| invalid(format!("incomplete {key}")))?
+                    .to_vec(),
                 v if v.is_numeric() => range
                     .map(|j| {
                         v.get_f64(j)
@@ -255,7 +271,7 @@ pub(crate) fn decode_hdf(
                     .collect::<io::Result<_>>()?,
                 _ => return Err(invalid(format!("expected a numeric {key} field"))),
             };
-            Ok((key, (shape.to_vec(), values)))
+            Ok((key, (shape, values)))
         })
         .collect::<io::Result<_>>()?;
     fields.decode(path, date, dx)
@@ -398,7 +414,7 @@ impl History {
             if rank > 32 {
                 return Err(invalid("excessive NetCDF variable rank"));
             }
-            let mut shape = Vec::new();
+            let mut shape = Vec::with_capacity(rank as usize);
             let mut timed = false;
             let mut record = false;
             for axis in 0..rank {
@@ -532,41 +548,62 @@ trait Fields {
     fn read(&mut self, key: &str, n: usize) -> io::Result<Vec<f32>>;
 
     fn field(&mut self, key: &str, shape: &[usize]) -> io::Result<Vec<f32>> {
-        let actual = self
-            .shape(key)
-            .ok_or_else(|| invalid(format!("missing {key}")))?;
-        if actual != shape {
-            return Err(invalid(format!(
-                "expected {key}{shape:?}, found {actual:?}"
-            )));
-        }
-        self.read(key, shape.iter().product())
+        self.optional(key, shape)?
+            .ok_or_else(|| invalid(format!("missing {key}")))
     }
 
     fn optional(&mut self, key: &str, shape: &[usize]) -> io::Result<Option<Vec<f32>>> {
-        self.shape(key)
-            .is_some()
-            .then(|| self.field(key, shape))
-            .transpose()
+        match self.shape(key) {
+            None => Ok(None),
+            Some(actual) if actual == shape => self.read(key, shape.iter().product()).map(Some),
+            Some(actual) => Err(invalid(format!(
+                "expected {key}{shape:?}, found {actual:?}"
+            ))),
+        }
     }
 
-    fn wind(&mut self, key: &str, shape: [usize; 3], axis: usize) -> io::Result<Vec<f32>> {
+    fn wind(
+        &mut self,
+        key: &str,
+        shape: [usize; 3],
+        axis: usize,
+        scratch: &mut Vec<f32>,
+    ) -> io::Result<Vec<f32>> {
         if self.shape(key) == Some(&shape) {
-            return self.field(key, &shape);
+            let mut data = self.read(key, shape.iter().product())?;
+            sanitize(&mut data, 0.0);
+            return Ok(data);
         }
         let mut faces = shape;
         faces[axis] += 1;
         let data = self.field(key, &faces)?;
         let step = shape[axis + 1..].iter().product::<usize>();
         let block = step * shape[axis];
-        // Each complete block in the output skips one trailing face.
-        Ok((0..shape.iter().product::<usize>())
-            .into_par_iter()
-            .map(|i| {
+        // Reuse PB, then each previous face buffer. A row never crosses a
+        // staggered block boundary, including for W (one full plane apart).
+        let nx = shape[2];
+        scratch.truncate(shape.iter().product());
+        scratch
+            .par_chunks_exact_mut(nx)
+            .with_min_len(16)
+            .enumerate()
+            .for_each(|(row, out)| {
+                let i = row * nx;
                 let face = i + (i / block) * step;
-                (data[face] + data[face + step]) * 0.5
-            })
-            .collect())
+                let a = &data[face..face + nx];
+                let b = &data[face + step..face + step + nx];
+                for ((v, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                    let mean = (a + b) * 0.5;
+                    *v = if mean.is_finite() {
+                        mean
+                    } else if a.is_finite() {
+                        a
+                    } else {
+                        finite_or(b, 0.0)
+                    };
+                }
+            });
+        Ok(std::mem::replace(scratch, data))
     }
 
     fn decode(
@@ -587,45 +624,78 @@ trait Fields {
         let shape = [nz, ny, nx];
         let surface = [ny, nx];
         let plane = nx * ny;
-        let lats = self.field("XLAT", &surface)?;
-        let lons = self.field("XLONG", &surface)?;
-        let hgt_m = self.field("HGT", &surface)?;
+        let mut lats = self.field("XLAT", &surface)?;
+        let mut lons = self.field("XLONG", &surface)?;
+        let mut hgt_m = self.field("HGT", &surface)?;
+        repair_level(&mut lats, nx, "XLAT", f32::is_finite)?;
+        repair_level(&mut lons, nx, "XLONG", f32::is_finite)?;
+        repair_level(&mut hgt_m, nx, "HGT", f32::is_finite)?;
 
         // Sum geopotentials at the interfaces before centering. AGL terrain
         // varies horizontally, so preserve the full volume for soundings.
         let interfaces = [nz + 1, ny, nx];
         let mut phi = self.field("PH", &interfaces)?;
-        add(&mut phi, self.field("PHB", &interfaces)?);
-        let z_agl_m = (0..nz * plane)
-            .into_par_iter()
-            .map(|i| (phi[i] + phi[i + plane]) * 0.5 / 9.81 - hgt_m[i % plane])
-            .collect();
+        let mut z_agl_m = self.field("PHB", &interfaces)?;
+        add(&mut phi, &z_agl_m);
+        z_agl_m.truncate(nz * plane);
+        z_agl_m
+            .par_chunks_exact_mut(plane)
+            .enumerate()
+            .try_for_each(|(k, level)| {
+                let lower = &phi[k * plane..(k + 1) * plane];
+                let upper = &phi[(k + 1) * plane..(k + 2) * plane];
+                for i in 0..plane {
+                    level[i] = (lower[i] + upper[i]) * 0.5 / 9.81 - hgt_m[i];
+                }
+                repair_level(level, nx, "AGL height", f32::is_finite)
+            })?;
         drop(phi);
 
         let mut p_pa = self.field("P", &shape)?;
-        add(&mut p_pa, self.field("PB", &shape)?);
+        let mut scratch = self.field("PB", &shape)?;
+        add(&mut p_pa, &scratch);
         let mut t_k = self.field("T", &shape)?;
         let mut qv_kgkg = self.field("QVAPOR", &shape)?;
-        (t_k.par_iter_mut(), &p_pa, qv_kgkg.par_iter_mut())
+        let positive = |x: f32| x.is_finite() && x > 0.0;
+        (
+            t_k.par_chunks_exact_mut(plane),
+            p_pa.par_chunks_exact_mut(plane),
+            qv_kgkg.par_chunks_exact_mut(plane),
+        )
             .into_par_iter()
-            .for_each(|(theta, &p, qv)| {
-                *theta = (*theta + 300.0) * (p / 100_000.0).powf(0.2854);
-                *qv = qv.max(0.0);
-            });
-        let u_mps = self.wind("U", shape, 2)?;
-        let v_mps = self.wind("V", shape, 1)?;
-        let w_mps = self.wind("W", shape, 0)?;
-        let refl_dbz = self.optional("REFL_10CM", &shape)?;
+            .try_for_each(|(theta, p, qv)| {
+                repair_level(p, nx, "pressure", positive)?;
+                for ((t, &p), q) in theta.iter_mut().zip(p.iter()).zip(qv) {
+                    *t = (*t + 300.0) * (p / 100_000.0).powf(0.2854);
+                    *q = finite_or(*q, 0.0).max(0.0);
+                }
+                repair_level(theta, nx, "temperature", positive)
+            })?;
+        let u_mps = self.wind("U", shape, 2, &mut scratch)?;
+        let v_mps = self.wind("V", shape, 1, &mut scratch)?;
+        let w_mps = self.wind("W", shape, 0, &mut scratch)?;
+        drop(scratch);
+        let mut refl_dbz = self.optional("REFL_10CM", &shape)?;
         let derive_z = refl_dbz.is_none();
         let rain = self.optional("QRAIN", &shape)?;
         let graupel = self.optional("QGRAUP", &shape)?;
         let hail = self.optional("QHAIL", &shape)?;
         let has_hydrometeors = rain.is_some() || graupel.is_some() || hail.is_some();
+        if !has_hydrometeors && let Some(refl) = &mut refl_dbz {
+            sanitize(refl, -40.0);
+        }
         let zeros = || vec![0.0; nz * plane];
         let mut near_surface = |key: &str, volume: &[f32]| -> io::Result<Vec<f32>> {
-            Ok(self
-                .optional(key, &surface)?
-                .unwrap_or_else(|| volume[..plane].to_vec()))
+            let Some(mut values) = self.optional(key, &surface)? else {
+                return Ok(volume[..plane].to_vec());
+            };
+            let require_positive = matches!(key, "T2" | "PSFC");
+            for (v, &fallback) in values.iter_mut().zip(volume) {
+                if !v.is_finite() || (require_positive && *v <= 0.0) {
+                    *v = fallback;
+                }
+            }
+            Ok(values)
         };
         let mut state = WrfFullState3D {
             nx,
@@ -678,23 +748,47 @@ impl WrfFullState3D {
         let n = self.refl_dbz.len();
         let mut zdr = vec![0.0; n];
         let mut cc = vec![1.0; n];
-        (&mut self.refl_dbz, &mut zdr, &mut cc)
+        (
+            &mut self.refl_dbz,
+            &mut zdr,
+            &mut cc,
+            &mut self.qr_kgkg,
+            &mut self.qg_kgkg,
+            &mut self.qh_kgkg,
+        )
             .into_par_iter()
+            .with_min_len(4096)
             .enumerate()
-            .for_each(|(i, (dbz, zdr, cc))| {
-                // Clamp only for radar calculations, preserving the original fields.
-                let qr = self.qr_kgkg[i].max(0.0);
-                let qg = self.qg_kgkg[i].max(0.0);
-                let qh = self.qh_kgkg[i].max(0.0);
+            .for_each(|(i, (dbz, zdr, cc, qr, qg, qh))| {
+                if !dbz.is_finite() {
+                    *dbz = -40.0;
+                }
+                // Preserve finite native mixing ratios, including small negatives.
+                let [qr, qg, qh] = [qr, qg, qh].map(|q| {
+                    if !q.is_finite() {
+                        *q = 0.0;
+                    }
+                    q.max(0.0)
+                });
                 if qr + qg + qh == 0.0 {
                     return;
                 }
                 // WRF mixing ratios are per unit dry-air mass.
                 let rho_d = self.p_pa[i] / (287.05 * self.t_k[i] * (1.0 + self.qv_kgkg[i] / 0.622));
-                let zr = rain_factor * (rho_d * qr).powf(1.75);
-                let zg = graupel_factor * (rho_d * qg).powf(1.75);
-                let zh = hail_factor * (rho_d * qh).powf(1.75);
+                let power = |q: f32, factor: f32| {
+                    if q == 0.0 {
+                        0.0
+                    } else {
+                        factor * (rho_d * q).powf(1.75)
+                    }
+                };
+                let zr = power(qr, rain_factor);
+                let zg = power(qg, graupel_factor);
+                let zh = power(qh, hail_factor);
                 let horizontal = zr + zg + zh;
+                if !horizontal.is_finite() {
+                    return;
+                }
                 if derive_z {
                     *dbz = 10.0 * horizontal.max(1e-4).log10();
                 }
@@ -727,8 +821,59 @@ fn smith_factor(n0: f32, density: f32, dielectric: f32) -> f32 {
     720.0e18 * dielectric / ((std::f32::consts::PI * density).powf(1.75) * n0.powf(0.75))
 }
 
-fn add(data: &mut [f32], base: Vec<f32>) {
-    data.par_iter_mut().zip(base).for_each(|(v, b)| *v += b);
+fn add(data: &mut [f32], base: &[f32]) {
+    data.par_iter_mut()
+        .zip(base)
+        .with_min_len(8192)
+        .for_each(|(v, &b)| *v += b);
+}
+
+#[inline]
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+fn sanitize(values: &mut [f32], fallback: f32) {
+    values
+        .par_iter_mut()
+        .with_min_len(8192)
+        .for_each(|v| *v = finite_or(*v, fallback));
+}
+
+// Extend valid samples across damaged boundaries within the same level.
+// Reject a completely missing plane instead of inventing coordinates or a sounding.
+fn repair_level(
+    values: &mut [f32],
+    nx: usize,
+    key: &str,
+    valid: impl Fn(f32) -> bool,
+) -> io::Result<()> {
+    if values.iter().all(|&v| valid(v)) {
+        return Ok(());
+    }
+    let first = values
+        .iter()
+        .position(|&v| valid(v))
+        .ok_or_else(|| invalid(format!("no valid {key} samples in level")))?
+        / nx;
+    for start in (first * nx..values.len()).step_by(nx) {
+        let row = &mut values[start..start + nx];
+        if let Some(mut last) = row.iter().copied().find(|&v| valid(v)) {
+            for v in row {
+                if valid(*v) {
+                    last = *v;
+                } else {
+                    *v = last;
+                }
+            }
+        } else {
+            values.copy_within(start - nx..start, start);
+        }
+    }
+    for j in 0..first {
+        values.copy_within(first * nx..(first + 1) * nx, j * nx);
+    }
+    Ok(())
 }
 
 // Convert directly into the destination volume with bounded scratch space.
@@ -836,6 +981,75 @@ mod tests {
                 .unwrap();
         }
         writer.finish().unwrap()
+    }
+
+    #[test]
+    fn damaged_boundary_cells_are_local_to_one_frame() {
+        let mut bytes = fixture(
+            true,
+            true,
+            &[
+                "T2",
+                "Q2",
+                "PSFC",
+                "U10",
+                "V10",
+                "REFL_10CM",
+                "QRAIN",
+                "QGRAUP",
+                "QHAIL",
+            ],
+        );
+        let TempFile(ref path) = TempFile::new("boundary", &bytes);
+        let clean = read_wrfout_full_state(path, Some(0)).unwrap();
+        let h = History::open(File::open(path).unwrap()).unwrap();
+        for (i, &key) in crate::meso_history_vars().iter().enumerate() {
+            let var = h.variable(key).unwrap();
+            let start = var.begin as usize;
+            let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3];
+            if var.ty == 6 {
+                bytes[start..start + 8].copy_from_slice(&f64::from(bad).to_be_bytes());
+            } else {
+                bytes[start..start + 4].copy_from_slice(&bad.to_be_bytes());
+            }
+        }
+        drop(h);
+        fs::write(path, bytes).unwrap();
+        let s = read_wrfout_full_state(path, Some(0)).unwrap();
+        assert_eq!(s.lats[0], clean.lats[1]);
+        assert_eq!(s.lons[0], clean.lons[1]);
+        assert_eq!(s.hgt_m[0], clean.hgt_m[1]);
+        assert_eq!(s.z_agl_m[0], clean.z_agl_m[1]);
+        assert_eq!(s.p_pa[0], clean.p_pa[1]);
+        assert_eq!(s.t_k[0], clean.t_k[1]);
+        assert_eq!(s.t2_k[0], s.t_k[0]);
+        assert_eq!(s.psfc_pa[0], s.p_pa[0]);
+        assert_eq!(s.u10_mps[0], s.u_mps[0]);
+        assert_eq!(s.v10_mps[0], s.v_mps[0]);
+        assert_eq!((s.u_mps[0], s.v_mps[0], s.w_mps[0]), (2., -24., 2.));
+        for field in [&s.qv_kgkg, &s.q2_kgkg, &s.qr_kgkg, &s.qg_kgkg, &s.qh_kgkg] {
+            assert_eq!(field[0], 0.);
+        }
+        assert_eq!(s.refl_dbz[0], -40.);
+        assert_eq!(&s.refl_dbz[1..], &clean.refl_dbz[1..]);
+        assert!(
+            s.to_radar_model_grid()
+                .z_levels_m
+                .iter()
+                .all(|z| z.is_finite())
+        );
+        fs::write(path, as_hdf(path)).unwrap();
+        assert_eq!(read_wrfout_full_state(path, Some(0)).unwrap(), s);
+    }
+
+    #[test]
+    fn repair_preserves_rows_and_rejects_an_empty_level() {
+        let mut values = [f32::NAN; 9];
+        assert!(repair_level(&mut values, 3, "height", f32::is_finite).is_err());
+        values[3] = 20.;
+        values[4] = 30.;
+        repair_level(&mut values, 3, "height", f32::is_finite).unwrap();
+        assert_eq!(values, [20., 30., 30.].repeat(3).as_slice());
     }
 
     #[test]

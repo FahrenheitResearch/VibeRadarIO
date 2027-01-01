@@ -1,4 +1,5 @@
 //! Radar workstation modals:
+//! - About and keyboard shortcuts (`F1`)
 //! - Global 467-site radar picker (`Ctrl+K`)
 //! - Historical AWS NEXRAD Level II archive & iconic severe storm presets bulk loader
 //! - NWS active warning bulletin viewer
@@ -25,6 +26,138 @@ const NETWORK_RIGHT: f32 = 186.0;
 
 const MAX_FRAME_PRESETS: &[usize] = &[20, 60, 120, 240];
 
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("F", "Launch 7s FlashDA + 4DEnVar Nowcast"),
+    ("B", "Live Keyless Barnes Surface Mesoanalysis"),
+    ("C", "OBS | SIM Split/Swipe Compare"),
+    ("A", "ArWen / FlashDA Studio"),
+    ("M", "SOTA Mesoanalysis"),
+    ("S", "Point Sounding Inspector"),
+    ("R", "RHI Cross-Section"),
+    ("3", "3D Volumetric View"),
+    ("Ctrl+K", "Select Radar Site"),
+];
+
+fn draw_about_modal(ctx: &egui::Context, state: &UiState) {
+    let id = Id::new("viberadario_about");
+    let was_open = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let toggle = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1));
+    if !was_open && !toggle {
+        return;
+    }
+    // The global shortcut handler may already have consumed Escape this frame.
+    let escape = ctx.input(|i| {
+        i.raw.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    if (was_open && toggle)
+        || escape
+        || state.site_picker.open
+        || state.archive_modal.open
+        || state.arwen_modal_open
+        || state.selected_alert_id.is_some()
+    {
+        ctx.data_mut(|d| d.remove::<bool>(id));
+        return;
+    }
+
+    let modal = egui::Modal::new(id)
+        .frame(modal_window_frame())
+        .show(ctx, |ui| {
+            ui.set_width(410.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    mono_readout("ABOUT  VibeRadarIO", TEXT_PRIMARY)
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.label(mono_readout(
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    ACCENT_CYAN,
+                ));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = ui.add(close_icon_button()).on_hover_text("Close (Esc)");
+                    if !was_open {
+                        close.request_focus();
+                    }
+                    if close.clicked() {
+                        ui.close();
+                    }
+                    ui.label(mono_readout("F1 / Esc", TEXT_MUTED));
+                });
+            });
+            ui.label(mono_readout(
+                "Radar analysis and nowcasting workstation",
+                TEXT_MUTED,
+            ));
+            ui.add_space(6.0);
+            let (header, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 23.0), Sense::hover());
+            draw_bevel_rect(ui.painter(), header, BG_SURFACE, false);
+            ui.painter().text(
+                header.left_center() + vec2(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                "KEYBOARD SHORTCUTS",
+                FontId::monospace(12.0),
+                ACCENT_CYAN,
+            );
+            let table = Frame::new().fill(BG_CANVAS).inner_margin(4).show(ui, |ui| {
+                for (i, &(key, action)) in SHORTCUTS.iter().enumerate() {
+                    let (row, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(
+                        row,
+                        0,
+                        if i.is_multiple_of(2) {
+                            BG_FAINT
+                        } else {
+                            BG_PANEL
+                        },
+                    );
+                    let (cap, description) = row.split_left_right_at_x(row.left() + 62.0);
+                    draw_bevel_rect(p, cap, BG_ACTIVE, false);
+                    p.text(
+                        cap.center(),
+                        Align2::CENTER_CENTER,
+                        key,
+                        FontId::monospace(13.0),
+                        ACCENT_CYAN,
+                    );
+                    p.text(
+                        description.left_center() + vec2(10.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        action,
+                        FontId::monospace(12.0),
+                        TEXT_PRIMARY,
+                    );
+                }
+            });
+            draw_bevel_rect(
+                ui.painter(),
+                table.response.rect,
+                Color32::TRANSPARENT,
+                true,
+            );
+        });
+    draw_bevel_rect(
+        &ctx.layer_painter(modal.response.layer_id),
+        modal.response.rect,
+        Color32::TRANSPARENT,
+        false,
+    );
+    let open = !modal.should_close();
+    ctx.data_mut(|d| d.insert_temp(id, open));
+}
+
 /// Render the centered floating global radar site search modal (`Ctrl+K` to open, `Esc` to close).
 /// Searches all 467 WSR-88D, TDWR, Research, and International sites with network filter tabs.
 pub fn draw_site_picker_modal(
@@ -36,6 +169,9 @@ pub fn draw_site_picker_modal(
     if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
         state.site_picker.open = true;
     }
+
+    // This is the global modal entry point, called even when the picker is closed.
+    draw_about_modal(ctx, state);
 
     let focus_flag_id = Id::new("recast_site_picker_was_open");
     let was_open = ctx.data_mut(|d| d.get_temp::<bool>(focus_flag_id).unwrap_or(false));
@@ -379,11 +515,7 @@ fn draw_site_row(ui: &mut Ui, site: &SiteInfo, idx: usize, row_h: f32, is_curren
 
 /// Render the Historical AWS NEXRAD Level II Archive bulk loader modal with 1-click
 /// iconic severe storm presets and custom 32-stream parallel S3 archive downloader.
-pub fn draw_archive_modal(
-    ctx: &egui::Context,
-    state: &mut UiState,
-    commands: &mut Vec<UiCommand>,
-) {
+pub fn draw_archive_modal(ctx: &egui::Context, state: &mut UiState, commands: &mut Vec<UiCommand>) {
     if !state.archive_modal.open {
         return;
     }
@@ -1135,13 +1267,63 @@ mod tests {
     }
 
     #[test]
+    fn f1_shows_version_and_shortcuts_until_escape() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_radarscope_theme(&ctx);
+        let mut state = UiState::default();
+        let mut commands = Vec::new();
+        let mut frame = |key: Option<Key>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(ctx.input(|i| i.time) + 0.5),
+                events: key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                // Mirror the global handler, which processes Escape before the modals.
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+                draw_site_picker_modal(ui.ctx(), &mut state, &mut commands);
+            });
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(frame(None).is_empty());
+        frame(Some(Key::F1));
+        let labels = frame(None);
+        assert!(
+            labels
+                .iter()
+                .any(|s| s == concat!("v", env!("CARGO_PKG_VERSION")))
+        );
+        for &(key, action) in SHORTCUTS {
+            assert!(labels.iter().any(|s| s == key), "{key}");
+            assert!(labels.iter().any(|s| s == action), "{action}");
+        }
+        assert!(frame(Some(Key::Escape)).is_empty());
+        assert!(!state.site_picker.open);
+        assert!(commands.is_empty());
+    }
+
+    #[test]
     fn modals_render_edge_cases_and_shortcuts_cleanly() {
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(1440.0, 900.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
             ..Default::default()
         };
 

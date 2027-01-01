@@ -696,7 +696,9 @@ mod tests {
         assert!(toml.contains("history_interval_s = 300"));
         assert!(toml.contains("[tiles]\nmode = \"auto\""));
         assert!(toml.contains("REFL_10CM"));
-        assert!(wps.contains("e_we = 241"));
+        assert!(toml.contains("nx = 600\nny = 600\n"));
+        // WPS includes the extra staggered point on each axis.
+        assert!(wps.contains("e_we = 601,\n e_sn = 601,"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&plan).unwrap()["config"]["path"],
             CONFIG

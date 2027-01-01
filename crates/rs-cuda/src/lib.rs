@@ -19,6 +19,7 @@ pub mod derived;
 pub mod driver;
 pub mod flash_da;
 pub mod meso;
+pub mod sota_meso;
 pub mod volume3d;
 pub mod vram_ring;
 
@@ -37,6 +38,7 @@ use rs_core::lut_for_product;
 
 pub use driver::CudaError;
 pub use flash_da::{FlashDaGpu, FlashDaGpuIncrements, GpuSuperOb};
+pub use sota_meso::{BarnesGrid, BarnesStation, SotaMesoGpu};
 pub use vram_ring::{ResidentSweepView, SweepKey, VramRing};
 
 use driver::{
@@ -65,12 +67,23 @@ const _: () = assert!(std::mem::size_of::<GpuCandidate>() == 28);
 /// Thread-safe handle to RecastScope's dynamic CUDA PTX acceleration engine.
 pub struct CudaEngine {
     inner: Mutex<CudaEngineInner>,
+    sota_meso: Mutex<Option<SotaMesoGpu>>,
 }
 
-// `CudaEngineInner` is exclusively accessed through `parking_lot::Mutex` and explicitly calls
-// `cuCtxSetCurrent` before every CUDA driver operation.
+// Driver operations hold the engine lock and bind the context before using
+// GPU handles. Always acquire inner before the optional workspace lock.
 unsafe impl Send for CudaEngine {}
 unsafe impl Sync for CudaEngine {}
+
+impl Drop for CudaEngine {
+    fn drop(&mut self) {
+        // destroy binds the owning context. On failure the workspace's Drop
+        // retries before CudaEngineInner tears down the driver and context.
+        if let Some(mut gpu) = self.sota_meso.get_mut().take() {
+            let _ = gpu.destroy(&self.inner.get_mut().driver);
+        }
+    }
+}
 
 // The engine mutex already provides exclusive access. Cache failed JITs
 // as well, so a missing optional module never retries on every paint.
@@ -530,6 +543,7 @@ impl CudaEngine {
         };
 
         Ok(Self {
+            sota_meso: Mutex::new(None),
             inner: Mutex::new(CudaEngineInner {
                 driver,
                 ctx,
@@ -1281,22 +1295,13 @@ impl CudaEngine {
 }
 
 impl CudaEngine {
-    fn with_flash_da<T>(
+    fn with_analysis<T>(
         &self,
         launches: u64,
-        run: impl FnOnce(&mut FlashDaGpu, &CudaDriver) -> Result<T, CudaError>,
+        run: impl FnOnce(&mut CudaEngineInner) -> Result<T, CudaError>,
     ) -> Result<T, CudaError> {
         let mut inner = self.inner.lock();
-        let result = inner.bind_ctx().and_then(|()| {
-            let CudaEngineInner {
-                driver, flash_da, ..
-            } = &mut *inner;
-            let gpu = match flash_da {
-                Some(gpu) => gpu,
-                None => flash_da.insert(FlashDaGpu::new(driver)?),
-            };
-            run(gpu, driver)
-        });
+        let result = inner.bind_ctx().and_then(|()| run(&mut inner));
         match &result {
             Ok(_) => {
                 inner.ptx_kernel_launches = inner.ptx_kernel_launches.saturating_add(launches);
@@ -1305,6 +1310,85 @@ impl CudaEngine {
             Err(e) => inner.last_error = Some(e.to_string()),
         }
         result
+    }
+
+    fn with_sota_meso<T>(
+        &self,
+        launches: u64,
+        run: impl FnOnce(&mut SotaMesoGpu, &CudaDriver) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        self.with_analysis(launches, |inner| {
+            let mut workspace = self.sota_meso.lock();
+            let gpu = match &mut *workspace {
+                Some(gpu) => gpu,
+                None => workspace.insert(SotaMesoGpu::new(&inner.driver)?),
+            };
+            run(gpu, &inner.driver)
+        })
+    }
+
+    /// Compute peak upward dynamic acceleration (0.01 m/s²) from 500 to 3000 m AGL.
+    /// Supply collocated `[z][y][x]` winds and density in SI units and spacings in
+    /// metres. Returns the `[y][x]` grid and elapsed microseconds including transfers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_vppgf_3d(
+        &self,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        u: &[f32],
+        v: &[f32],
+        w: &[f32],
+        rho: &[f32],
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        iterations: u32,
+    ) -> Result<(Vec<f32>, f64), CudaError> {
+        // RHS, one red and one black sweep per iteration, then extraction.
+        self.with_sota_meso(2 + 2 * u64::from(iterations), |gpu, driver| {
+            gpu.compute_vppgf_3d(driver, nx, ny, nz, u, v, w, rho, dx, dy, dz, iterations)
+        })
+    }
+
+    /// Run both Barnes passes. Returns the `[y][x]` analysis and elapsed
+    /// microseconds including transfers. Cells beyond station coverage are NaN.
+    pub fn barnes_pass_2d(
+        &self,
+        nx: usize,
+        ny: usize,
+        obs: &[BarnesStation],
+        terrain_m: &[f32],
+        grid: BarnesGrid,
+    ) -> Result<(Vec<f32>, f64), CudaError> {
+        self.with_sota_meso(2, |gpu, driver| {
+            gpu.barnes_pass_2d(driver, nx, ny, obs, terrain_m, grid)
+        })
+    }
+
+    /// Peak shared pressure and Barnes workspace in decimal MB, zero before first use.
+    pub fn sota_meso_peak_vram_mb(&self) -> f32 {
+        self.sota_meso
+            .lock()
+            .as_ref()
+            .map_or(0.0, SotaMesoGpu::peak_vram_mb)
+    }
+
+    fn with_flash_da<T>(
+        &self,
+        launches: u64,
+        run: impl FnOnce(&mut FlashDaGpu, &CudaDriver) -> Result<T, CudaError>,
+    ) -> Result<T, CudaError> {
+        self.with_analysis(launches, |inner| {
+            let CudaEngineInner {
+                driver, flash_da, ..
+            } = inner;
+            let gpu = match flash_da {
+                Some(gpu) => gpu,
+                None => flash_da.insert(FlashDaGpu::new(driver)?),
+            };
+            run(gpu, driver)
+        })
     }
 
     /// Localize super-observations using horizontal and vertical half-support
@@ -1416,6 +1500,8 @@ mod tests {
         let engine = CudaEngine::try_init().expect("CUDA PTX engine must initialize on RTX 3080");
         engine.invalidate_3d();
         assert_eq!(engine.flash_da_peak_vram_mb(), 0.0);
+        assert_eq!(engine.sota_meso_peak_vram_mb(), 0.0);
+        assert!(engine.sota_meso.lock().is_none());
         {
             let inner = engine.inner.lock();
             assert!(inner.flash_da.is_none());
@@ -1437,6 +1523,56 @@ mod tests {
         assert!(!t.cuda_device_name.is_empty());
         assert!(t.vram_total_mb >= 4096);
         assert!(t.vram_max_sweeps_est >= 1000);
+    }
+
+    #[test]
+    fn sota_meso_engine_shares_workspace_across_threads() -> Result<(), CudaError> {
+        let engine = CudaEngine::try_init()?;
+        let (acceleration, _) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let wind = [0.0; 12];
+                    engine.compute_vppgf_3d(
+                        2, 2, 3, &wind, &wind, &wind, &[1.0; 12], 1000.0, 1000.0, 500.0, 2,
+                    )
+                })
+                .join()
+                .unwrap()
+        })?;
+        assert_eq!(acceleration, [0.0; 4]);
+        let peak = engine.sota_meso_peak_vram_mb();
+        assert!(peak > 0.0);
+        let grid = BarnesGrid {
+            origin_km: [0.0; 2],
+            spacing_km: [1.0; 2],
+            kappa_km2: 4.0,
+            gamma: 0.5,
+            max_radius_km: 10.0,
+            flow_stretch: 1.0,
+            terrain_scale_m: 500.0,
+        };
+        let station = BarnesStation {
+            ox: 0.0,
+            oy: 0.0,
+            oz_elev: 0.0,
+            value: 15.0,
+            ux_flow: 0.0,
+            uy_flow: 0.0,
+        };
+        assert!(engine.barnes_pass_2d(2, 2, &[], &[0.0; 4], grid).is_err());
+        assert!(engine.telemetry().last_error.is_some());
+        let (analysis, _) = engine.barnes_pass_2d(2, 2, &[station], &[0.0; 4], grid)?;
+        assert_eq!(analysis.len(), 4);
+        // Normalizing a weighted sum can round by one f32 step.
+        let expected = station.value.next_down()..=station.value.next_up();
+        for value in analysis {
+            assert!(expected.contains(&value), "{value}");
+        }
+        assert_eq!(engine.sota_meso_peak_vram_mb(), peak);
+        let telemetry = engine.telemetry();
+        assert_eq!(telemetry.ptx_kernel_launches, 8);
+        assert_eq!(telemetry.last_error, None);
+        Ok(())
     }
 
     #[test]

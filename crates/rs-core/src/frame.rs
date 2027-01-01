@@ -46,6 +46,7 @@ pub struct CompactSweep {
 
 impl CompactSweep {
     /// Pack a row-major `f32` polar grid into a `CompactSweep`, sorting radials by ascending azimuth.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_f32_grid(
         product: Product,
         elevation_deg: f32,
@@ -59,7 +60,11 @@ impl CompactSweep {
         let nr = azimuths_deg.len();
         let ng = if nr > 0 { values.len() / nr } else { 0 };
         let (scale, offset) = product.quantization();
-        let inv_scale = if scale.abs() > 1e-12 { 1.0 / scale } else { 1.0 };
+        let inv_scale = if scale.abs() > 1e-12 {
+            1.0 / scale
+        } else {
+            1.0
+        };
 
         let mut order: Vec<(f32, usize)> = azimuths_deg
             .iter()
@@ -127,7 +132,9 @@ impl CompactSweep {
         if !value.is_finite() {
             0
         } else {
-            ((value - self.offset) / self.scale).round().clamp(2.0, 255.0) as u8
+            ((value - self.offset) / self.scale)
+                .round()
+                .clamp(2.0, 255.0) as u8
         }
     }
 
@@ -147,11 +154,7 @@ impl CompactSweep {
         let best = if d_lo <= d_hi { r_lo } else { r_hi };
         let best_d = d_lo.min(d_hi);
         // Reject large sector gaps (> 3.0 deg).
-        if best_d > 3.0 {
-            None
-        } else {
-            Some(best)
-        }
+        if best_d > 3.0 { None } else { Some(best) }
     }
 
     /// Sample physical value at `(az_deg, slant_range_m)`.
@@ -492,8 +495,7 @@ pub fn nms_markers(
         let distance = |other: &DetectionMarker| {
             haversine_bearing_km(cand.lat, cand.lon, other.lat, other.lon).0
         };
-        if kept.iter().any(|m| distance(m) < radius_km)
-            || debris.iter().any(|m| distance(m) < 18.0)
+        if kept.iter().any(|m| distance(m) < radius_km) || debris.iter().any(|m| distance(m) < 18.0)
         {
             continue;
         }

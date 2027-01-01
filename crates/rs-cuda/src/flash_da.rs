@@ -36,7 +36,7 @@ const _: () = assert!(size_of::<GpuSuperOb>() == 32);
 
 type Readback = Mutex<Option<[Vec<f32>; 4]>>;
 
-/// Contiguous [level][row][column] fields. Clear-air confidence is in [0,1].
+/// Contiguous `[level][row][column]` fields. Clear-air confidence is in `[0, 1]`.
 /// Dropping a result recycles one set of host buffers. Use std::mem::take
 /// to transfer individual vectors without copying.
 #[derive(Debug)]

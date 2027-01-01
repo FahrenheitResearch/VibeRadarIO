@@ -23,6 +23,16 @@ pub enum MesoField {
     Mslp,
     Wind10m,
     RelVort500,
+    Ecape,
+    Srh05,
+    EffectiveSrh,
+    StpEff,
+    Scp,
+    Dcape,
+    Mfc,
+    Frontogenesis,
+    StreamwiseFrac,
+    Vppgf,
 }
 
 impl MesoField {
@@ -43,6 +53,16 @@ impl MesoField {
         Self::Ehi,
         Self::Uh25,
         Self::RelVort500,
+        Self::Ecape,
+        Self::Srh05,
+        Self::EffectiveSrh,
+        Self::StpEff,
+        Self::Scp,
+        Self::Dcape,
+        Self::Mfc,
+        Self::Frontogenesis,
+        Self::StreamwiseFrac,
+        Self::Vppgf,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -63,6 +83,16 @@ impl MesoField {
             Self::Mslp => "MSLP",
             Self::Wind10m => "WND10",
             Self::RelVort500 => "VORT5",
+            Self::Ecape => "ECAPE",
+            Self::Srh05 => "SRH500",
+            Self::EffectiveSrh => "ESRH",
+            Self::StpEff => "STPE",
+            Self::Scp => "SCP",
+            Self::Dcape => "DCAPE",
+            Self::Mfc => "MFC",
+            Self::Frontogenesis => "FRNT",
+            Self::StreamwiseFrac => "STRMW",
+            Self::Vppgf => "VPPGF",
         }
     }
 
@@ -84,19 +114,37 @@ impl MesoField {
             Self::Mslp => "Mean Sea-Level Pressure",
             Self::Wind10m => "10m Wind Speed (WOOF)",
             Self::RelVort500 => "500 hPa Relative Vorticity (WOOF)",
+            Self::Ecape => "Entraining CAPE (Peters 2023)",
+            Self::Srh05 => "0-500 m Storm-Relative Helicity",
+            Self::EffectiveSrh => "Effective-Layer SRH (EIL)",
+            Self::StpEff => "Effective-Layer STP",
+            Self::Scp => "Supercell Composite Parameter",
+            Self::Dcape => "Downdraft CAPE (Wet-Bulb)",
+            Self::Mfc => "Surface Moisture Flux Conv.",
+            Self::Frontogenesis => "Petterssen 2D Frontogenesis",
+            Self::StreamwiseFrac => "0-500m Streamwise Vorticity %",
+            Self::Vppgf => "3D Dynamic Suction (VPPGF)",
         }
     }
 
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::SbCape | Self::MlCape | Self::Cape03 | Self::SbCin => "J/kg",
-            Self::Srh01 | Self::Srh03 | Self::Uh25 => "m²/s²",
+            Self::SbCape
+            | Self::MlCape
+            | Self::Cape03
+            | Self::SbCin
+            | Self::Ecape
+            | Self::Dcape => "J/kg",
+            Self::Srh01 | Self::Srh03 | Self::Srh05 | Self::EffectiveSrh | Self::Uh25 => "m²/s²",
             Self::Shear06 | Self::Wind10m => "kt",
-            Self::Stp | Self::Ehi => "",
+            Self::Stp | Self::StpEff | Self::Ehi | Self::Scp => "",
             Self::Temp2m | Self::Dewpoint2m => "°F",
-            Self::Rh2m => "%",
+            Self::Rh2m | Self::StreamwiseFrac => "%",
             Self::Mslp => "hPa",
             Self::RelVort500 => "1e-5/s",
+            Self::Mfc => "g/kg/hr",
+            Self::Frontogenesis => "K/100km/3h",
+            Self::Vppgf => "1e-2 m/s²",
         }
     }
 
@@ -104,9 +152,9 @@ impl MesoField {
     pub const fn range(self) -> (f32, f32) {
         match self {
             Self::SbCape | Self::MlCape => (250.0, 5000.0),
-            Self::Cape03 => (25.0, 400.0),
+            Self::Cape03 | Self::Srh05 => (25.0, 400.0),
             Self::SbCin => (-300.0, -10.0),
-            Self::Srh01 => (50.0, 500.0),
+            Self::Srh01 | Self::EffectiveSrh => (50.0, 500.0),
             Self::Srh03 => (100.0, 700.0),
             Self::Shear06 => (20.0, 85.0),
             Self::Stp => (0.5, 10.0),
@@ -114,10 +162,17 @@ impl MesoField {
             Self::Uh25 => (25.0, 250.0),
             Self::Temp2m => (-20.0, 110.0),
             Self::Dewpoint2m => (-10.0, 85.0),
-            Self::Rh2m => (0.0, 100.0),
+            Self::Rh2m | Self::StreamwiseFrac => (0.0, 100.0),
             Self::Mslp => (980.0, 1036.0),
             Self::Wind10m => (10.0, 65.0),
             Self::RelVort500 => (-40.0, 60.0),
+            Self::Ecape => (100.0, 4500.0),
+            Self::StpEff => (0.5, 12.0),
+            Self::Scp => (1.0, 25.0),
+            Self::Dcape => (200.0, 1800.0),
+            Self::Mfc => (-4.0, 12.0),
+            Self::Frontogenesis => (-2.0, 10.0),
+            Self::Vppgf => (-5.0, 15.0),
         }
     }
 
@@ -126,24 +181,33 @@ impl MesoField {
     pub const fn saturates_both_ends(self) -> bool {
         matches!(
             self,
-            Self::Temp2m | Self::Dewpoint2m | Self::Rh2m | Self::Mslp | Self::RelVort500
+            Self::Temp2m
+                | Self::Dewpoint2m
+                | Self::Rh2m
+                | Self::Mslp
+                | Self::RelVort500
+                | Self::Mfc
+                | Self::Frontogenesis
+                | Self::StreamwiseFrac
+                | Self::Vppgf
         )
     }
 
     /// Default isoline contour interval for this field.
     pub const fn default_contour_step(self) -> f32 {
         match self {
-            Self::SbCape | Self::MlCape => 500.0,
-            Self::Cape03 => 50.0,
-            Self::SbCin => 50.0,
-            Self::Srh01 | Self::Srh03 => 100.0,
-            Self::Shear06 | Self::Wind10m => 10.0,
-            Self::Stp | Self::Ehi => 1.0,
-            Self::Uh25 => 50.0,
+            Self::SbCape | Self::MlCape | Self::Ecape => 500.0,
+            Self::Dcape => 200.0,
+            Self::Srh01 | Self::Srh03 | Self::EffectiveSrh => 100.0,
+            Self::Cape03 | Self::SbCin | Self::Srh05 | Self::Uh25 => 50.0,
+            Self::Shear06
+            | Self::Wind10m
+            | Self::Rh2m
+            | Self::RelVort500
+            | Self::StreamwiseFrac => 10.0,
             Self::Temp2m | Self::Dewpoint2m => 5.0,
-            Self::Rh2m => 10.0,
-            Self::Mslp => 2.0,
-            Self::RelVort500 => 10.0,
+            Self::Mslp | Self::Scp | Self::Mfc | Self::Frontogenesis | Self::Vppgf => 2.0,
+            Self::Stp | Self::StpEff | Self::Ehi => 1.0,
         }
     }
 }
@@ -162,6 +226,10 @@ pub enum MesoPreset {
     EhiSevere,
     Vorticity500,
     RadarOnly,
+    EntrainingCape,
+    TornadoLowLevel,
+    DynamicSuction,
+    BoundaryInitiation,
 }
 
 impl MesoPreset {
@@ -176,6 +244,10 @@ impl MesoPreset {
         Self::UpdraftHelicity,
         Self::EhiSevere,
         Self::Vorticity500,
+        Self::EntrainingCape,
+        Self::TornadoLowLevel,
+        Self::DynamicSuction,
+        Self::BoundaryInitiation,
         Self::RadarOnly,
     ];
 
@@ -192,6 +264,10 @@ impl MesoPreset {
             Self::EhiSevere => "Energy-Helicity (EHI + 3CAPE)",
             Self::Vorticity500 => "500 hPa Vorticity (VORT + MSLP)",
             Self::RadarOnly => "Radar Only",
+            Self::EntrainingCape => "ECAPE + MFC",
+            Self::TornadoLowLevel => "500m SRH + STP-E",
+            Self::DynamicSuction => "3D VPPGF + FRNT",
+            Self::BoundaryInitiation => "MFC + FRNT",
         }
     }
 
@@ -272,6 +348,32 @@ impl MesoPreset {
                 settings.show_wind_barbs = false;
                 settings.opacity = 0.86;
             }
+            Self::EntrainingCape => {
+                settings.enabled = true;
+                settings.plot_only = false;
+                settings.fill_field = Some(MesoField::Ecape);
+                settings.contour_field = Some(MesoField::Mfc);
+                settings.show_wind_barbs = true;
+            }
+            Self::TornadoLowLevel => {
+                settings.enabled = true;
+                settings.plot_only = false;
+                settings.fill_field = Some(MesoField::Srh05);
+                settings.contour_field = Some(MesoField::StpEff);
+                settings.show_wind_barbs = true;
+            }
+            Self::DynamicSuction | Self::BoundaryInitiation => {
+                settings.enabled = true;
+                settings.plot_only = true;
+                settings.fill_field = Some(if self == Self::DynamicSuction {
+                    MesoField::Vppgf
+                } else {
+                    MesoField::Mfc
+                });
+                settings.contour_field = Some(MesoField::Frontogenesis);
+                settings.show_wind_barbs = true;
+                settings.opacity = 0.85;
+            }
             Self::RadarOnly => {
                 settings.enabled = false;
                 settings.plot_only = false;
@@ -345,6 +447,18 @@ pub struct MesoGrid2D {
     pub mslp_hpa: Vec<f32>,
     pub wind10_kt: Vec<f32>,
     pub vort500: Vec<f32>,
+    pub ecape: Vec<f32>,
+    pub srh05: Vec<f32>,
+    pub esrh: Vec<f32>,
+    pub stp_eff: Vec<f32>,
+    pub scp: Vec<f32>,
+    pub dcape: Vec<f32>,
+    pub mfc: Vec<f32>,
+    pub frontogenesis: Vec<f32>,
+    /// Streamwise fraction in percent (0–100).
+    pub streamwise_frac: Vec<f32>,
+    /// Vertical pressure-gradient acceleration in 1e-2 m/s², positive upward.
+    pub vppgf: Vec<f32>,
 }
 
 impl MesoGrid2D {
@@ -366,6 +480,16 @@ impl MesoGrid2D {
             MesoField::Mslp => &self.mslp_hpa,
             MesoField::Wind10m => &self.wind10_kt,
             MesoField::RelVort500 => &self.vort500,
+            MesoField::Ecape => &self.ecape,
+            MesoField::Srh05 => &self.srh05,
+            MesoField::EffectiveSrh => &self.esrh,
+            MesoField::StpEff => &self.stp_eff,
+            MesoField::Scp => &self.scp,
+            MesoField::Dcape => &self.dcape,
+            MesoField::Mfc => &self.mfc,
+            MesoField::Frontogenesis => &self.frontogenesis,
+            MesoField::StreamwiseFrac => &self.streamwise_frac,
+            MesoField::Vppgf => &self.vppgf,
         }
     }
 
@@ -419,6 +543,22 @@ pub struct SoundingProfile {
     pub t2_f: f32,
     pub td2_f: f32,
     pub bunkers_rm_uv: (f32, f32),
+    #[serde(default)]
+    pub ecape: f32,
+    #[serde(default)]
+    pub srh05: f32,
+    #[serde(default)]
+    pub esrh: f32,
+    #[serde(default)]
+    pub stp_eff: f32,
+    #[serde(default)]
+    pub scp: f32,
+    #[serde(default)]
+    pub dcape: f32,
+    #[serde(default)]
+    pub streamwise_frac: f32,
+    #[serde(default)]
+    pub critical_angle_deg: f32,
 }
 
 fn lerp_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
@@ -448,41 +588,36 @@ fn lerp_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
     stops[stops.len() - 1].1
 }
 
-/// Sample authentic SPC Mesoanalysis RGBA color for any `MesoField` value.
-/// Sample official ArWen / WOOF (rustwx-render / Solarpower07) RGBA color for any `MesoField`.
+/// Sample a WOOF / ArWen-style RGBA ramp in the field's display units.
 pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
     if !value.is_finite() {
         return [0, 0, 0, 0];
     }
     let (lo, hi) = field.range();
+    // CIN is negative and masks weak inhibition at the upper end instead.
+    if value < lo && !field.saturates_both_ends() && field != MesoField::SbCin {
+        return [0, 0, 0, 0];
+    }
     match field {
         // ArWen / WOOF composite severe CAPE ramp (COMP_SEG0..COMP_SEG5)
-        MesoField::SbCape | MesoField::MlCape => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
-            lerp_stops(
-                &[
-                    (250.0, [232, 236, 240, 130]),  // COMP_SEG0 start (#ffffff tinted)
-                    (900.0, [105, 105, 105, 160]),  // #696969
-                    (1300.0, [55, 83, 106, 178]),   // COMP_SEG1 #37536a
-                    (1950.0, [167, 200, 206, 194]), // #a7c8ce
-                    (2350.0, [233, 221, 150, 208]), // COMP_SEG2 #e9dd96
-                    (3000.0, [225, 111, 2, 222]),   // #e16f02
-                    (3350.0, [220, 65, 16, 232]),   // COMP_SEG3 #dc4110
-                    (3800.0, [139, 9, 80, 240]),    // #8b0950
-                    (4050.0, [115, 8, 138, 245]),   // COMP_SEG4 #73088a
-                    (4550.0, [218, 153, 231, 248]), // #da99e7
-                    (5000.0, [178, 68, 90, 252]),   // COMP_SEG5 #b2445a
-                ],
-                value,
-            )
-        }
-        // ArWen / WOOF 0-3 km CAPE composite ramp (rustwx-render::colormaps::three_cape)
-        MesoField::Cape03 => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
+        MesoField::SbCape | MesoField::MlCape => lerp_stops(
+            &[
+                (250.0, [232, 236, 240, 130]),  // COMP_SEG0 start (#ffffff tinted)
+                (900.0, [105, 105, 105, 160]),  // #696969
+                (1300.0, [55, 83, 106, 178]),   // COMP_SEG1 #37536a
+                (1950.0, [167, 200, 206, 194]), // #a7c8ce
+                (2350.0, [233, 221, 150, 208]), // COMP_SEG2 #e9dd96
+                (3000.0, [225, 111, 2, 222]),   // #e16f02
+                (3350.0, [220, 65, 16, 232]),   // COMP_SEG3 #dc4110
+                (3800.0, [139, 9, 80, 240]),    // #8b0950
+                (4050.0, [115, 8, 138, 245]),   // COMP_SEG4 #73088a
+                (4550.0, [218, 153, 231, 248]), // #da99e7
+                (5000.0, [178, 68, 90, 252]),   // COMP_SEG5 #b2445a
+            ],
+            value,
+        ),
+        // Scale the composite severe ramp to each field's physical range.
+        MesoField::Cape03 | MesoField::Ecape | MesoField::Scp => {
             let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
             lerp_stops(
                 &[
@@ -516,10 +651,11 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
             )
         }
         // ArWen / WOOF composite severe SRH & EHI ramps (COMP_SEG0..6 + charcoal-to-cyan extreme)
-        MesoField::Srh01 | MesoField::Srh03 | MesoField::Ehi => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
+        MesoField::Srh01
+        | MesoField::Srh03
+        | MesoField::Srh05
+        | MesoField::EffectiveSrh
+        | MesoField::Ehi => {
             let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
             lerp_stops(
                 &[
@@ -544,9 +680,6 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
         }
         // ArWen / WOOF WINDS palette (13 exact anchors)
         MesoField::Shear06 | MesoField::Wind10m => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
             let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
             lerp_stops(
                 &[
@@ -568,10 +701,7 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
             )
         }
         // ArWen / WOOF STP composite palette (rustwx-render::colormaps::stp)
-        MesoField::Stp => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
+        MesoField::Stp | MesoField::StpEff => {
             lerp_stops(
                 &[
                     (0.50, [230, 232, 236, 130]),
@@ -580,26 +710,23 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
                     (1.99, [167, 200, 206, 196]),
                     (2.00, [233, 221, 150, 212]), // 2-3 COMP_SEG2
                     (2.99, [225, 111, 2, 224]),
-                    (3.00, [220, 65, 16, 234]),   // 3-4 COMP_SEG3
+                    (3.00, [220, 65, 16, 234]), // 3-4 COMP_SEG3
                     (3.99, [139, 9, 80, 242]),
-                    (4.00, [115, 8, 138, 246]),   // 4-5 purple -> blush
+                    (4.00, [115, 8, 138, 246]), // 4-5 purple -> blush
                     (4.99, [233, 190, 195, 248]),
                     (5.00, [233, 190, 195, 250]), // 5-6 rose
                     (5.99, [169, 93, 105, 250]),
-                    (6.00, [169, 93, 105, 252]),  // 6-8 mauve -> slate
+                    (6.00, [169, 93, 105, 252]), // 6-8 mauve -> slate
                     (7.99, [128, 106, 112, 252]),
-                    (8.00, [83, 80, 87, 254]),    // 8-10 charcoal -> cyan
-                    (9.00, [49, 83, 90, 254]),
-                    (10.0, [131, 237, 242, 255]), // #83edf2
+                    (8.00, [83, 80, 87, 254]), // Charcoal to cyan at 10 (STP) or 12 (STP-E).
+                    ((8.0 + hi) * 0.5, [49, 83, 90, 254]),
+                    (hi, [131, 237, 242, 255]), // #83edf2
                 ],
                 value,
             )
         }
         // ArWen / WOOF Updraft Helicity composite palette (COMP_SEG0..5)
         MesoField::Uh25 => {
-            if value < lo {
-                return [0, 0, 0, 0];
-            }
             let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
             lerp_stops(
                 &[
@@ -619,6 +746,77 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
                 t,
             )
         }
+        // Outflow energy in J/kg, from dry earth through amber to crimson and purple.
+        MesoField::Dcape => lerp_stops(
+            &[
+                (200.0, [221, 209, 195, 130]),
+                (400.0, [153, 111, 79, 165]),
+                (600.0, [190, 140, 40, 190]),
+                (800.0, [253, 210, 68, 210]),
+                (1000.0, [254, 160, 0, 224]),
+                (1200.0, [220, 65, 16, 234]),
+                (1400.0, [200, 0, 40, 242]),
+                (1600.0, [139, 9, 80, 248]),
+                (1800.0, [115, 8, 138, 255]),
+            ],
+            value,
+        ),
+        // Use physical zero for the neutral stop on asymmetric diverging scales.
+        MesoField::Mfc => lerp_stops(
+            &[
+                (-4.0, [153, 111, 79, 235]),
+                (-2.0, [83, 80, 87, 195]),
+                (0.0, [232, 236, 240, 130]),
+                (2.0, [49, 163, 84, 205]),
+                (4.0, [0, 121, 104, 225]),
+                (6.0, [85, 163, 170, 235]),
+                (8.0, [131, 237, 242, 245]),
+                (10.0, [158, 63, 186, 250]),
+                (12.0, [255, 0, 200, 255]),
+            ],
+            value,
+        ),
+        MesoField::Frontogenesis => lerp_stops(
+            &[
+                (-2.0, [29, 85, 177, 240]),
+                (-1.0, [79, 133, 178, 210]),
+                (0.0, [83, 80, 87, 150]),
+                (2.0, [253, 210, 68, 210]),
+                (4.0, [254, 160, 0, 224]),
+                (6.0, [218, 36, 34, 238]),
+                (8.0, [171, 2, 155, 246]),
+                (10.0, [68, 0, 139, 255]),
+            ],
+            value,
+        ),
+        MesoField::StreamwiseFrac => lerp_stops(
+            &[
+                (0.0, [29, 85, 177, 215]),
+                (25.0, [79, 133, 178, 195]),
+                (50.0, [83, 80, 87, 165]),
+                (70.0, [253, 210, 68, 210]),
+                (85.0, [241, 103, 2, 232]),
+                (90.0, [218, 36, 34, 242]),
+                (95.0, [200, 0, 100, 250]),
+                (100.0, [255, 0, 200, 255]),
+            ],
+            value,
+        ),
+        MesoField::Vppgf => lerp_stops(
+            &[
+                (-5.0, [36, 68, 136, 240]),
+                (-2.0, [79, 133, 178, 210]),
+                (0.0, [83, 80, 87, 145]),
+                (2.0, [253, 210, 68, 210]),
+                (4.0, [254, 160, 0, 224]),
+                (6.0, [218, 36, 34, 238]),
+                (8.0, [139, 9, 80, 245]),
+                (10.0, [255, 0, 200, 250]),
+                (12.0, [158, 63, 186, 252]),
+                (15.0, [131, 237, 242, 255]),
+            ],
+            value,
+        ),
         // ArWen / WOOF 2m Temperature palette (Solarpower07 sfc_F exact °F stops, full -20..110 °F)
         MesoField::Temp2m => lerp_stops(
             &[
@@ -645,34 +843,34 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
         // ArWen / WOOF 2m Dewpoint palette (full dryline: dry brown -10..40 °F + 5 moist blocks 40..85 °F)
         MesoField::Dewpoint2m => lerp_stops(
             &[
-                (-10.0, [153, 111, 79, 220]),  // #996f4f dry brown
-                (10.0, [77, 66, 54, 225]),     // #4d4236 dark dry earth
-                (39.5, [242, 242, 216, 225]),  // #f2f2d8 dryline pale sand
-                (40.0, [227, 243, 230, 228]),  // #e3f3e6 moist edge
-                (49.5, [100, 196, 97, 234]),   // #64c461
-                (50.0, [50, 174, 50, 236]),    // #32ae32
-                (59.5, [8, 77, 6, 240]),       // #084d06
-                (60.0, [102, 163, 173, 240]),  // #66a3ad
-                (69.5, [18, 41, 42, 244]),     // #12292a
-                (70.0, [102, 103, 157, 246]),  // #66679d
-                (79.5, [43, 30, 99, 248]),     // #2b1e63
-                (80.0, [113, 66, 112, 250]),   // #714270
-                (85.0, [162, 115, 130, 252]),  // #a27382
+                (-10.0, [153, 111, 79, 220]), // #996f4f dry brown
+                (10.0, [77, 66, 54, 225]),    // #4d4236 dark dry earth
+                (39.5, [242, 242, 216, 225]), // #f2f2d8 dryline pale sand
+                (40.0, [227, 243, 230, 228]), // #e3f3e6 moist edge
+                (49.5, [100, 196, 97, 234]),  // #64c461
+                (50.0, [50, 174, 50, 236]),   // #32ae32
+                (59.5, [8, 77, 6, 240]),      // #084d06
+                (60.0, [102, 163, 173, 240]), // #66a3ad
+                (69.5, [18, 41, 42, 244]),    // #12292a
+                (70.0, [102, 103, 157, 246]), // #66679d
+                (79.5, [43, 30, 99, 248]),    // #2b1e63
+                (80.0, [113, 66, 112, 250]),  // #714270
+                (85.0, [162, 115, 130, 252]), // #a27382
             ],
             value,
         ),
         // ArWen / WOOF 2m Relative Humidity palette (rustwx-render::colormaps::rh)
         MesoField::Rh2m => lerp_stops(
             &[
-                (0.0, [165, 115, 77, 225]),    // #a5734d
-                (10.0, [56, 47, 40, 228]),     // #382f28
-                (20.0, [110, 101, 89, 230]),   // #6e6559
-                (30.0, [165, 155, 142, 230]),  // #a59b8e
-                (39.5, [221, 209, 195, 230]),  // #ddd1c3
-                (40.0, [200, 215, 192, 232]),  // #c8d7c0
-                (89.5, [0, 74, 47, 242]),      // #004a2f
-                (90.0, [0, 65, 35, 244]),      // #004123
-                (100.0, [40, 88, 140, 248]),   // #28588c
+                (0.0, [165, 115, 77, 225]),   // #a5734d
+                (10.0, [56, 47, 40, 228]),    // #382f28
+                (20.0, [110, 101, 89, 230]),  // #6e6559
+                (30.0, [165, 155, 142, 230]), // #a59b8e
+                (39.5, [221, 209, 195, 230]), // #ddd1c3
+                (40.0, [200, 215, 192, 232]), // #c8d7c0
+                (89.5, [0, 74, 47, 242]),     // #004a2f
+                (90.0, [0, 65, 35, 244]),     // #004123
+                (100.0, [40, 88, 140, 248]),  // #28588c
             ],
             value,
         ),
@@ -722,10 +920,93 @@ pub fn sample_meso_color(field: MesoField, value: f32) -> [u8; 4] {
 pub fn spc_lut_256(field: MesoField) -> [[u8; 4]; 256] {
     let mut lut = [[0u8; 4]; 256];
     let (lo, hi) = field.range();
-    for i in 1..256 {
-        let t = (i - 1) as f32 / 254.0;
+    for (idx, slot) in lut.iter_mut().enumerate().skip(1) {
+        let t = (idx - 1) as f32 / 254.0;
         let v = lo + (hi - lo) * t;
-        lut[i] = sample_meso_color(field, v);
+        *slot = sample_meso_color(field, v);
     }
     lut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use MesoField::*;
+
+    #[test]
+    fn new_fields_apply_display_limits_and_reserve_lut_zero() {
+        for (field, lo, hi, step, saturates) in [
+            (Ecape, 100.0, 4500.0, 500.0, false),
+            (Srh05, 25.0, 400.0, 50.0, false),
+            (EffectiveSrh, 50.0, 500.0, 100.0, false),
+            (StpEff, 0.5, 12.0, 1.0, false),
+            (Scp, 1.0, 25.0, 2.0, false),
+            (Dcape, 200.0, 1800.0, 200.0, false),
+            (Mfc, -4.0, 12.0, 2.0, true),
+            (Frontogenesis, -2.0, 10.0, 2.0, true),
+            (StreamwiseFrac, 0.0, 100.0, 10.0, true),
+            (Vppgf, -5.0, 15.0, 2.0, true),
+        ] {
+            assert!(MesoField::ALL.contains(&field));
+            assert_eq!(field.range(), (lo, hi));
+            assert_eq!(field.default_contour_step(), step);
+            assert_eq!(field.saturates_both_ends(), saturates);
+
+            let lut = spc_lut_256(field);
+            assert_eq!(lut[0], [0; 4]);
+            assert!(lut[1..].iter().all(|color| color[3] > 0), "{field:?}");
+            assert_eq!(lut[1], sample_meso_color(field, lo));
+            assert_eq!(lut[255], sample_meso_color(field, hi));
+            assert_eq!(
+                sample_meso_color(field, lo.next_down()),
+                if saturates { lut[1] } else { lut[0] }
+            );
+            assert_eq!(sample_meso_color(field, hi + 1.0), lut[255]);
+            for missing in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+                assert_eq!(sample_meso_color(field, missing), lut[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn physical_color_stops_survive_range_scaling() {
+        assert_eq!(sample_meso_color(Mfc, 0.0), [232, 236, 240, 130]);
+        assert_eq!(sample_meso_color(Frontogenesis, 0.0), [83, 80, 87, 150]);
+        assert_eq!(sample_meso_color(Vppgf, 0.0), [83, 80, 87, 145]);
+        assert_eq!(sample_meso_color(StreamwiseFrac, 70.0), [253, 210, 68, 210]);
+        assert_eq!(sample_meso_color(Srh05, 400.0), [131, 237, 242, 255]);
+        assert_eq!(sample_meso_color(StpEff, 3.0), sample_meso_color(Stp, 3.0));
+        assert_ne!(
+            sample_meso_color(StpEff, 10.0),
+            sample_meso_color(StpEff, 12.0)
+        );
+        // Negative CIN stays visible beyond the lower display limit.
+        assert_eq!(sample_meso_color(SbCin, -500.0), [29, 53, 87, 215]);
+        assert_eq!(sample_meso_color(SbCin, -10.0), [0; 4]);
+    }
+
+    #[test]
+    fn new_presets_set_layers_and_preserve_overlay_opacity() {
+        use MesoPreset::*;
+        for (preset, fill, contour, plot_only) in [
+            (EntrainingCape, Ecape, Mfc, false),
+            (TornadoLowLevel, Srh05, StpEff, false),
+            (DynamicSuction, Vppgf, Frontogenesis, true),
+            (BoundaryInitiation, Mfc, Frontogenesis, true),
+        ] {
+            assert!(MesoPreset::ALL.contains(&preset));
+            let mut settings = MesoOverlaySettings {
+                plot_only: !plot_only,
+                show_wind_barbs: false,
+                opacity: 0.42,
+                ..Default::default()
+            };
+            preset.apply(&mut settings);
+            assert!(settings.enabled && settings.show_wind_barbs);
+            assert_eq!(settings.plot_only, plot_only);
+            assert_eq!(settings.fill_field, Some(fill));
+            assert_eq!(settings.contour_field, Some(contour));
+            assert_eq!(settings.opacity, if plot_only { 0.85 } else { 0.42 });
+        }
+    }
 }

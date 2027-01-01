@@ -932,12 +932,150 @@ fn tiles_toml(tiles: &ArwenTileConfig) -> String {
     toml
 }
 
+struct GpuPreset {
+    label: &'static str,
+    edge_km: u32,
+    source: Option<ArwenInitSource>,
+    min_gb: Option<u32>,
+}
+
+const GPU_PRESETS: [GpuPreset; 4] = [
+    GpuPreset {
+        label: "8GB Fast 5m",
+        edge_km: 200,
+        source: Some(ArwenInitSource::HrrrPrs),
+        min_gb: Some(8),
+    },
+    GpuPreset {
+        label: "10GB RTX3080 5m",
+        edge_km: 260,
+        source: Some(ArwenInitSource::HrrrPrs),
+        min_gb: Some(10),
+    },
+    GpuPreset {
+        label: "16GB+ 5m",
+        edge_km: 380,
+        source: Some(ArwenInitSource::Hrrr),
+        min_gb: Some(16),
+    },
+    // Coverage only. Keep the selected forecast source, including archived data.
+    GpuPreset {
+        label: "600km Tiled",
+        edge_km: 600,
+        source: None,
+        min_gb: None,
+    },
+];
+
+impl GpuPreset {
+    fn apply(&self, cfg: &mut ArwenRunConfig) {
+        cfg.dx_m = 1000;
+        cfg.domain_nx = self.edge_km;
+        cfg.domain_ny = self.edge_km;
+        cfg.scan_interval_min = 5.0;
+        cfg.init_source = self.source.unwrap_or(cfg.init_source);
+        // Auto still passes store and write mode to the runner. Clear any device override.
+        cfg.tiles = ArwenTileConfig::default();
+    }
+
+    fn matches(&self, cfg: &ArwenRunConfig) -> bool {
+        cfg.dx_m == 1000
+            && cfg.domain_nx == self.edge_km
+            && cfg.domain_ny == self.edge_km
+            && cfg.scan_interval_min == 5.0
+            && self.source.is_none_or(|source| source == cfg.init_source)
+            && cfg.tiles.mode == ArwenTileMode::Auto
+            && cfg.tiles.store == ArwenTileStore::Host
+            && cfg.tiles.write_mode == ArwenTileWriteMode::Ring
+    }
+}
+
+fn gpu_preset_strip(ui: &mut Ui, cfg: &mut ArwenRunConfig) {
+    section_header(ui, "CONSUMER GPU  /  5-MIN PRESETS");
+    let count = GPU_PRESETS.len() as f32;
+    let width = (ui.available_width() - (count - 1.0) * ui.spacing().item_spacing.x) / count;
+    ui.horizontal(|ui| {
+        for preset in &GPU_PRESETS {
+            let selected = preset.matches(cfg);
+            let response = ui.add_sized([width, 24.0], choice(preset.label, selected));
+            draw_bevel_rect(ui.painter(), response.rect, Color32::TRANSPARENT, selected);
+            if response.clicked() {
+                preset.apply(cfg);
+            }
+            response.on_hover_ui(|ui| {
+                let km = preset.edge_km;
+                ui.monospace(format!("{km} × {km} km · 1 km grid · 5 min · Auto tiles"));
+                ui.label(match preset.source {
+                    Some(ArwenInitSource::HrrrPrs) => "HRRR-PRS · 5× smaller download",
+                    Some(_) => "HRRR · Full model levels",
+                    None => "Keeps the current source. Streams from host RAM if needed.",
+                });
+            });
+        }
+    });
+}
+
+fn gpu_recommendation(ui: &mut Ui, cfg: &ArwenRunConfig, gb: f32, plan: &rs_arwen::TilePlanReport) {
+    let known = gb.is_finite() && gb > 0.0;
+    let recommendation = if known {
+        let label = GPU_PRESETS
+            .iter()
+            .rev()
+            .find(|p| p.min_gb.is_some_and(|min| gb.round() >= min as f32))
+            .map_or("Auto tiles", |p| p.label);
+        format!("Recommended for your GPU · {gb:.1} GB · {label}")
+    } else {
+        "Recommended for your GPU · VRAM unknown".into()
+    };
+    let (mode, color) = if !known && cfg.tiles.mode != ArwenTileMode::On {
+        ("PLAN UNKNOWN", TEXT_MUTED)
+    } else if known && plan.will_stream && plan.tile_vram_gb > gb {
+        ("TILES EXCEED VRAM", ACCENT_WARN_SMW)
+    } else if plan.will_stream {
+        match cfg.tiles.store {
+            ArwenTileStore::Host => ("HOST-TILED (LARGE REGIONAL)", ACCENT_CYAN),
+            ArwenTileStore::Device => ("DEVICE-TILED", ACCENT_CYAN),
+        }
+    } else if plan.resident_vram_gb > gb {
+        ("EXCEEDS VRAM · TILES OFF", ACCENT_WARN_SMW)
+    } else if cfg.scan_interval_min == 5.0 {
+        ("RESIDENT (FAST 5m)", ACCENT_PHOSPHOR)
+    } else {
+        ("RESIDENT", ACCENT_PHOSPHOR)
+    };
+    ui.horizontal_wrapped(|ui| {
+        pill_badge(ui, &recommendation, BG_CANVAS, TEXT_PRIMARY);
+        ui.label(mono_readout("PREVIEW", TEXT_MUTED).size(11.0));
+        pill_badge(ui, mode, BG_CANVAS, color);
+    })
+    .response
+    .on_hover_ui(|ui| {
+        if known {
+            ui.label(&plan.summary);
+        } else {
+            ui.label("GPU memory could not be detected.");
+        }
+    });
+}
+
 fn tile_controls(
     ui: &mut Ui,
     cfg: &mut ArwenRunConfig,
     status: &ArwenStatus,
     gpu_vram_gb: f32,
 ) -> bool {
+    // Hunt manages nested domains and dedicated FlashDA forces full HRRR at launch.
+    let presets = matches!(
+        cfg.launch_mode,
+        ArwenLaunchMode::Hrrr1kmLive | ArwenLaunchMode::ReanalysisHistorical
+    );
+    if presets {
+        gpu_preset_strip(ui, cfg);
+    }
+    let plan = rs_arwen::plan_arwen_tiles(cfg, gpu_vram_gb);
+    if presets {
+        gpu_recommendation(ui, cfg, gpu_vram_gb, &plan);
+    }
     section_header(ui, "TILE STREAMING");
     studio_card(ui, |ui| {
         let tiles = &mut cfg.tiles;
@@ -993,17 +1131,19 @@ fn tile_controls(
         })
         .response
         .on_disabled_hover_text("Choose Force On to set manual tile options.");
-        vram_readout(ui, cfg, status, gpu_vram_gb);
+        vram_readout(ui, cfg, status, gpu_vram_gb, &plan);
         copy
     })
 }
 
-fn resident_gb(nx: u32, ny: u32) -> f32 {
-    2.6 + nx as f32 * ny as f32 * 49.0 * 580.0 / 1e9
-}
-
-fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, available: f32) {
-    let resident = resident_gb(cfg.domain_nx, cfg.domain_ny);
+fn vram_readout(
+    ui: &mut Ui,
+    cfg: &ArwenRunConfig,
+    status: &ArwenStatus,
+    available: f32,
+    plan: &rs_arwen::TilePlanReport,
+) {
+    let resident = plan.resident_vram_gb;
     let known = available.is_finite() && available > 0.0;
     let live = status.running && cfg.backend == ArwenSimBackend::ExternalArwenGpuwm;
     let (label, color) = if live {
@@ -1030,7 +1170,7 @@ fn vram_readout(ui: &mut Ui, cfg: &ArwenRunConfig, status: &ArwenStatus, availab
             "unknown".to_owned()
         };
         ui.label(
-            RichText::new(format!("Resident ~{resident:.2} GB · GPU {budget}"))
+            RichText::new(format!("Resident ~{resident:.2} GiB · GPU {budget}"))
                 .monospace()
                 .small()
                 .color(TEXT_MUTED),
@@ -1336,7 +1476,13 @@ mod tests {
             tiles_toml(&tiles),
             "[tiles]\nmode = \"on\"\ntile_nx = 128\ntile_ny = 128\nnbuffers = 1\nstore = \"host\"\nwrite_mode = \"ring\"\n"
         );
-        assert!((resident_gb(1000, 500) - 16.81).abs() < 0.001);
+        let mut app = Studio::new();
+        app.cfg.domain_nx = 1000;
+        app.cfg.domain_ny = 500;
+        let plan = rs_arwen::plan_arwen_tiles(&app.cfg, app.gpu_vram_gb);
+        let text = app.text();
+        assert!(text.contains(&format!("Resident ~{:.2} GiB", plan.resident_vram_gb)));
+        assert_eq!(text.contains("Auto · Will stream tiles"), plan.will_stream);
     }
 
     #[derive(Default)]
@@ -1345,12 +1491,14 @@ mod tests {
         open: bool,
         cfg: ArwenRunConfig,
         status: ArwenStatus,
+        gpu_vram_gb: f32,
     }
 
     impl Studio {
         fn new() -> Self {
             let mut app = Self {
                 open: true,
+                gpu_vram_gb: 8.0,
                 ..Default::default()
             };
             crate::theme::apply_radarscope_theme(&app.ctx);
@@ -1371,7 +1519,7 @@ mod tests {
                     &mut self.open,
                     &mut self.cfg,
                     &self.status,
-                    8.0,
+                    self.gpu_vram_gb,
                 );
             });
             (out, action)
@@ -1686,6 +1834,86 @@ mod tests {
         app.status.eta_secs = None;
         let completed = app.text();
         assert!(completed.contains("ETA --") && completed.contains("Peak VRAM 7410 MB"));
+    }
+
+    #[test]
+    fn consumer_gpu_presets_apply_in_one_click() {
+        use ArwenInitSource::{Hrrr, HrrrPrs};
+        let mut app = Studio::new();
+        app.click("Enable FlashDA + 4DEnVar");
+        app.click("10 GB");
+        for (label, gb, edge, initial, source) in [
+            ("8GB Fast 5m", 8.0, 200, Hrrr, HrrrPrs),
+            ("10GB RTX3080 5m", 10.0, 260, Hrrr, HrrrPrs),
+            ("16GB+ 5m", 16.0, 380, HrrrPrs, Hrrr),
+            ("600km Tiled", 10.0, 600, HrrrPrs, HrrrPrs),
+        ] {
+            app.gpu_vram_gb = gb;
+            app.cfg.dx_m = 500;
+            app.cfg.domain_nx = 123;
+            app.cfg.domain_ny = 456;
+            app.cfg.scan_interval_min = 12.0;
+            app.cfg.init_source = initial;
+            app.cfg.tiles.mode = ArwenTileMode::On;
+            app.cfg.tiles.store = ArwenTileStore::Device;
+            app.cfg.tiles.write_mode = ArwenTileWriteMode::Shadow;
+            assert_eq!(app.click(label), None);
+            let text = app.text();
+            let cfg = &app.cfg;
+            assert_eq!((cfg.dx_m, cfg.domain_nx, cfg.domain_ny), (1000, edge, edge));
+            assert_eq!(cfg.scan_interval_min, 5.0);
+            assert_eq!(cfg.init_source, source);
+            assert_eq!(cfg.tiles.mode, ArwenTileMode::Auto);
+            assert_eq!(cfg.tiles.store, ArwenTileStore::Host);
+            assert_eq!(cfg.tiles.write_mode, ArwenTileWriteMode::Ring);
+            assert!(cfg.flash_da.enabled);
+            assert_eq!(cfg.flash_da.target_vram_gb, 10.0);
+            if edge == 600 {
+                assert!(text.contains("HOST-TILED (LARGE REGIONAL)"));
+            } else {
+                assert!(text.contains("RESIDENT (FAST 5m)"));
+                assert!(text.contains(&format!("Recommended for your GPU · {gb:.1} GB · {label}")));
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_preview_tracks_domain_cadence_and_tile_overrides() {
+        let mut app = Studio::new();
+        assert!(app.text().contains("HOST-TILED (LARGE REGIONAL)"));
+        app.gpu_vram_gb = 16.0;
+        assert!(app.text().contains("RESIDENT (FAST 5m)"));
+        app.cfg.scan_interval_min = 10.0;
+        assert!(!app.text().contains("FAST 5m"));
+        app.click("Force On");
+        assert!(app.text().contains("HOST-TILED (LARGE REGIONAL)"));
+        app.click("Device VRAM");
+        assert!(app.text().contains("DEVICE-TILED"));
+        app.click("Off");
+        app.gpu_vram_gb = 8.0;
+        assert!(app.text().contains("EXCEEDS VRAM · TILES OFF"));
+        app.click("Auto (Default)");
+        app.gpu_vram_gb = 2.0;
+        assert!(app.text().contains("TILES EXCEED VRAM"));
+        app.gpu_vram_gb = f32::NAN;
+        let text = app.text();
+        assert!(text.contains("VRAM unknown") && text.contains("PLAN UNKNOWN"));
+    }
+
+    #[test]
+    fn regional_gpu_preset_preserves_archived_inputs() {
+        let mut app = Studio::new();
+        app.click("Reanalysis");
+        app.click("Moore");
+        app.click("500 m");
+        app.click("Off");
+        app.click("600km Tiled");
+        assert_eq!(app.cfg.init_source, ArwenInitSource::Era5);
+        assert_eq!(app.cfg.reanalysis_cycle_utc, "2013-05-20 18:00Z");
+        assert_eq!(app.cfg.site_id, "KTLX");
+        assert_eq!(app.cfg.dx_m, 1000);
+        assert_eq!(app.cfg.tiles.mode, ArwenTileMode::Auto);
+        assert!(app.text().contains("HOST-TILED (LARGE REGIONAL)"));
     }
 
     #[test]

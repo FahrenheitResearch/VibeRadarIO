@@ -1,0 +1,517 @@
+// Cell-centred, x-fastest mass grid. Pressure and forcing use two contiguous
+// checkerboards, each with ceil(nx/2) entries per row (one pad for odd nx).
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry sota_dyn_pressure_rhs_3d(
+    .param .u64 U, .param .u64 V, .param .u64 W, .param .u64 Rho,
+    .param .u64 Rhs, .param .u64 Total,
+    .param .u32 Nx, .param .u32 Ny, .param .u32 Nz,
+    .param .f32 Idx, .param .f32 Idy, .param .f32 Idz
+)
+{
+    .reg .u32 x,y,z,nx,ny,nz,row,plane,t,q,ix,iy,iz,px,py,pz;
+    .reg .u64 u,v,w,rho,rhs,total,a,b,off,dm,dp;
+    .reg .f32 dx,dy,dz,den,um,up,vm,vp,wm,wp;
+    .reg .f32 ux,uy,uz,vx,vy,vz,wx,wy,wz,s,h;
+    .reg .f64 sum;
+    .reg .pred low,high,bad;
+    mov.u32 x,%ctaid.x;
+    mov.u32 t,%ntid.x;
+    mov.u32 q,%tid.x;
+    mad.lo.u32 x,x,t,q;
+    mov.u32 y,%ctaid.y;
+    mov.u32 z,%ctaid.z;
+    ld.param.u32 nx,[Nx];
+    ld.param.u32 ny,[Ny];
+    ld.param.u32 nz,[Nz];
+    ld.param.u64 total,[Total];
+    mov.f32 s,0.0;
+    setp.ge.u32 bad,x,nx;
+    @bad bra REDUCE;
+
+    mad.lo.u32 row,z,ny,y;
+    mad.lo.u32 t,row,nx,x;
+    mul.wide.u32 off,t,4;
+    ld.param.u64 u,[U];
+    ld.param.u64 v,[V];
+    ld.param.u64 w,[W];
+    ld.param.u64 rho,[Rho];
+    add.u64 u,u,off;
+    add.u64 v,v,off;
+    add.u64 w,w,off;
+    add.u64 rho,rho,off;
+    ld.global.f32 den,[rho];
+
+    // Centred derivatives in the interior, one-sided at the outer cells.
+    ld.param.f32 dx,[Idx];
+    ld.param.f32 dy,[Idy];
+    ld.param.f32 dz,[Idz];
+    mul.lo.u32 plane,nx,ny;
+    setp.eq.u32 low,x,0;
+    add.u32 t,x,1;
+    setp.eq.u32 high,t,nx;
+    selp.u32 ix,0,1,low;
+    selp.u32 px,0,1,high;
+    or.pred low,low,high;
+    @!low mul.f32 dx,dx,0.5;
+    setp.eq.u32 low,y,0;
+    add.u32 t,y,1;
+    setp.eq.u32 high,t,ny;
+    selp.u32 iy,0,nx,low;
+    selp.u32 py,0,nx,high;
+    or.pred low,low,high;
+    @!low mul.f32 dy,dy,0.5;
+    setp.eq.u32 low,z,0;
+    add.u32 t,z,1;
+    setp.eq.u32 high,t,nz;
+    selp.u32 iz,0,plane,low;
+    selp.u32 pz,0,plane,high;
+    or.pred low,low,high;
+    @!low mul.f32 dz,dz,0.5;
+
+    mul.wide.u32 dm,ix,4;
+    mul.wide.u32 dp,px,4;
+    sub.u64 a,u,dm;
+    add.u64 b,u,dp;
+    ld.global.f32 um,[a];
+    ld.global.f32 up,[b];
+    sub.u64 a,v,dm;
+    add.u64 b,v,dp;
+    ld.global.f32 vm,[a];
+    ld.global.f32 vp,[b];
+    sub.u64 a,w,dm;
+    add.u64 b,w,dp;
+    ld.global.f32 wm,[a];
+    ld.global.f32 wp,[b];
+    sub.f32 ux,up,um;
+    sub.f32 vx,vp,vm;
+    sub.f32 wx,wp,wm;
+    mul.f32 ux,ux,dx;
+    mul.f32 vx,vx,dx;
+    mul.f32 wx,wx,dx;
+
+    mul.wide.u32 dm,iy,4;
+    mul.wide.u32 dp,py,4;
+    sub.u64 a,u,dm;
+    add.u64 b,u,dp;
+    ld.global.f32 um,[a];
+    ld.global.f32 up,[b];
+    sub.u64 a,v,dm;
+    add.u64 b,v,dp;
+    ld.global.f32 vm,[a];
+    ld.global.f32 vp,[b];
+    sub.u64 a,w,dm;
+    add.u64 b,w,dp;
+    ld.global.f32 wm,[a];
+    ld.global.f32 wp,[b];
+    sub.f32 uy,up,um;
+    sub.f32 vy,vp,vm;
+    sub.f32 wy,wp,wm;
+    mul.f32 uy,uy,dy;
+    mul.f32 vy,vy,dy;
+    mul.f32 wy,wy,dy;
+
+    mul.wide.u32 dm,iz,4;
+    mul.wide.u32 dp,pz,4;
+    sub.u64 a,u,dm;
+    add.u64 b,u,dp;
+    ld.global.f32 um,[a];
+    ld.global.f32 up,[b];
+    sub.u64 a,v,dm;
+    add.u64 b,v,dp;
+    ld.global.f32 vm,[a];
+    ld.global.f32 vp,[b];
+    sub.u64 a,w,dm;
+    add.u64 b,w,dp;
+    ld.global.f32 wm,[a];
+    ld.global.f32 wp,[b];
+    sub.f32 uz,up,um;
+    sub.f32 vz,vp,vm;
+    sub.f32 wz,wp,wm;
+    mul.f32 uz,uz,dz;
+    mul.f32 vz,vz,dz;
+    mul.f32 wz,wz,dz;
+
+    mul.f32 s,uy,vx;
+    fma.rn.f32 s,uz,wx,s;
+    fma.rn.f32 s,vz,wy,s;
+    add.f32 s,s,s;
+    fma.rn.f32 s,ux,ux,s;
+    fma.rn.f32 s,vy,vy,s;
+    fma.rn.f32 s,wz,wz,s;
+    neg.f32 s,s;
+    mul.f32 s,s,den;
+    // Poison the compatibility correction for invalid density anywhere.
+    setp.leu.f32 bad,den,0.0;
+    @bad mov.f32 s,0f7fc00000;
+
+    xor.b32 t,x,y;
+    xor.b32 t,t,z;
+    and.b32 t,t,1;
+    mul.lo.u32 q,ny,nz;
+    mad.lo.u32 row,t,q,row;
+    add.u32 t,nx,1;
+    shr.u32 t,t,1;
+    shr.u32 q,x,1;
+    mad.lo.u32 t,row,t,q;
+    ld.param.u64 rhs,[Rhs];
+    mad.wide.u32 rhs,t,4,rhs;
+    st.global.f32 [rhs],s;
+
+REDUCE:
+    // Whole warps including padding participate. One double atomic per warp.
+    shfl.sync.bfly.b32 h,s,16,31,0xffffffff;
+    add.f32 s,s,h;
+    shfl.sync.bfly.b32 h,s,8,31,0xffffffff;
+    add.f32 s,s,h;
+    shfl.sync.bfly.b32 h,s,4,31,0xffffffff;
+    add.f32 s,s,h;
+    shfl.sync.bfly.b32 h,s,2,31,0xffffffff;
+    add.f32 s,s,h;
+    shfl.sync.bfly.b32 h,s,1,31,0xffffffff;
+    add.f32 s,s,h;
+    mov.u32 t,%laneid;
+    setp.ne.u32 bad,t,0;
+    @bad ret;
+    cvt.f64.f32 sum,s;
+    red.global.add.f64 [total],sum;
+    ret;
+}
+
+// P and B point at this colour, Other at its opposite. Every neighbour
+// has opposite colour. Omit missing faces from both numerator and diagonal
+// (zero normal flux), including at edges and corners.
+.visible .entry sota_poisson_rb_3d(
+    .param .u64 P, .param .u64 Other, .param .u64 B, .param .u64 Total,
+    .param .u32 Nx, .param .u32 Ny, .param .u32 Nz, .param .u32 Color,
+    .param .f32 Ax, .param .f32 Ay, .param .f32 Az, .param .f32 InvN
+)
+{
+    .reg .u32 x,y,z,i,nx,ny,nz,c,t,r,pitch,plane;
+    .reg .u64 p,o,b,a,total,d;
+    .reg .f64 sum;
+    .reg .f32 ax,ay,az,diag,mean,rhs,old,s,m,l,h;
+    .reg .pred endp,lo,hi;
+    ld.param.u32 nx,[Nx];
+    ld.param.u32 ny,[Ny];
+    ld.param.u32 nz,[Nz];
+    ld.param.u32 c,[Color];
+    mov.u32 i,%ctaid.x;
+    mov.u32 t,%ntid.x;
+    mov.u32 r,%tid.x;
+    mad.lo.u32 i,i,t,r;
+    mov.u32 y,%ctaid.y;
+    mov.u32 z,%ctaid.z;
+    xor.b32 c,c,y;
+    xor.b32 c,c,z;
+    and.b32 c,c,1;
+    mad.lo.u32 x,i,2,c;
+    setp.ge.u32 endp,x,nx;
+    @endp ret;
+
+    ld.param.u64 p,[P];
+    ld.param.u64 o,[Other];
+    ld.param.u64 b,[B];
+    ld.param.u64 total,[Total];
+    ld.global.f64 sum,[total];
+    ld.param.f32 ax,[Ax];
+    ld.param.f32 ay,[Ay];
+    ld.param.f32 az,[Az];
+    ld.param.f32 m,[InvN];
+    cvt.rn.f32.f64 mean,sum;
+    add.u32 pitch,nx,1;
+    shr.u32 pitch,pitch,1;
+    mul.lo.u32 plane,pitch,ny;
+    mad.lo.u32 r,z,ny,y;
+    mad.lo.u32 r,r,pitch,i;
+    mad.wide.u32 p,r,4,p;
+    mad.wide.u32 b,r,4,b;
+    mad.wide.u32 o,r,4,o;
+    ld.global.f32 old,[p];
+    ld.global.f32 rhs,[b];
+    mul.f32 s,mean,m;
+    sub.f32 s,s,rhs;
+
+    // The x pair begins at i-1 for even x and i for odd x.
+    mad.wide.u32 a,c,4,o;
+    sub.u64 d,a,4;
+    setp.eq.u32 lo,x,0;
+    add.u32 t,x,1;
+    setp.eq.u32 hi,t,nx;
+    mov.f32 l,0.0;
+    mov.f32 h,0.0;
+    @!lo ld.global.f32 l,[d];
+    @!hi ld.global.f32 h,[a];
+    or.pred lo,lo,hi;
+    mov.f32 diag,ax;
+    @!lo add.f32 diag,diag,ax;
+    add.f32 l,l,h;
+    fma.rn.f32 s,l,ax,s;
+
+    mul.wide.u32 d,pitch,4;
+    setp.eq.u32 lo,y,0;
+    add.u32 t,y,1;
+    setp.eq.u32 hi,t,ny;
+    mov.f32 l,0.0;
+    mov.f32 h,0.0;
+    sub.u64 a,o,d;
+    @!lo ld.global.f32 l,[a];
+    add.u64 a,o,d;
+    @!hi ld.global.f32 h,[a];
+    or.pred lo,lo,hi;
+    add.f32 diag,diag,ay;
+    @!lo add.f32 diag,diag,ay;
+    add.f32 l,l,h;
+    fma.rn.f32 s,l,ay,s;
+
+    mul.wide.u32 d,plane,4;
+    setp.eq.u32 lo,z,0;
+    add.u32 t,z,1;
+    setp.eq.u32 hi,t,nz;
+    mov.f32 l,0.0;
+    mov.f32 h,0.0;
+    sub.u64 a,o,d;
+    @!lo ld.global.f32 l,[a];
+    add.u64 a,o,d;
+    @!hi ld.global.f32 h,[a];
+    or.pred lo,lo,hi;
+    add.f32 diag,diag,az;
+    @!lo add.f32 diag,diag,az;
+    add.f32 l,l,h;
+    fma.rn.f32 s,l,az,s;
+
+    rcp.approx.f32 diag,diag;
+    mul.f32 s,s,diag;
+    sub.f32 s,s,old;
+    fma.rn.f32 s,s,1.65,old;
+    st.global.f32 [p],s;
+    ret;
+}
+
+// Both neighbours in the centred difference have the same colour. At
+// the lid use the cell itself as the ghost value (zero face flux).
+.visible .entry sota_extract_vppgf_2d(
+    .param .u64 P, .param .u64 Rho, .param .u64 Out,
+    .param .u32 Nx, .param .u32 Ny, .param .u32 Nz,
+    .param .u32 First, .param .u32 Last, .param .f32 Scale
+)
+{
+    .reg .u32 x,y,nx,ny,nz,k,last,pitch,plane,span,area,cell,i,t,c,j;
+    .reg .u64 p,rho,out,a;
+    .reg .f32 scale,peak,l,h,den,v;
+    .reg .pred done,lid;
+    ld.param.u32 nx,[Nx];
+    ld.param.u32 ny,[Ny];
+    ld.param.u32 nz,[Nz];
+    ld.param.u32 k,[First];
+    ld.param.u32 last,[Last];
+    ld.param.f32 scale,[Scale];
+    mov.u32 x,%ctaid.x;
+    mov.u32 t,%ntid.x;
+    mov.u32 i,%tid.x;
+    mad.lo.u32 x,x,t,i;
+    setp.ge.u32 done,x,nx;
+    @done ret;
+    mov.u32 y,%ctaid.y;
+    ld.param.u64 p,[P];
+    ld.param.u64 rho,[Rho];
+    ld.param.u64 out,[Out];
+    mad.lo.u32 cell,y,nx,x;
+    mad.wide.u32 out,cell,4,out;
+    mul.lo.u32 area,nx,ny;
+    add.u32 pitch,nx,1;
+    shr.u32 pitch,pitch,1;
+    mul.lo.u32 plane,pitch,ny;
+    mul.lo.u32 span,plane,nz;
+    shr.u32 i,x,1;
+    mad.lo.u32 i,y,pitch,i;
+    xor.b32 c,x,y;
+    mov.f32 peak,0fff800000;
+LEVEL:
+    sub.u32 t,k,1;
+    xor.b32 j,c,t;
+    and.b32 j,j,1;
+    mad.lo.u32 t,t,plane,i;
+    mad.lo.u32 t,j,span,t;
+    mad.wide.u32 a,t,4,p;
+    ld.global.f32 l,[a];
+    add.u32 t,k,1;
+    setp.eq.u32 lid,t,nz;
+    @lid mov.u32 t,k;
+    @lid xor.b32 j,j,1;
+    mad.lo.u32 t,t,plane,i;
+    mad.lo.u32 t,j,span,t;
+    mad.wide.u32 a,t,4,p;
+    ld.global.f32 h,[a];
+    mad.lo.u32 t,k,area,cell;
+    mad.wide.u32 a,t,4,rho;
+    ld.global.f32 den,[a];
+    sub.f32 v,l,h;
+    mul.f32 v,v,scale;
+    div.full.f32 v,v,den;
+    setp.nan.f32 done,peak,v;
+    @!done max.f32 peak,peak,v;
+    @done mov.f32 peak,0f7fc00000;
+    add.u32 k,k,1;
+    setp.le.u32 done,k,last;
+    @done bra LEVEL;
+    st.global.f32 [out],peak;
+    ret;
+}
+
+// Stage 0 evaluates the broad analysis at the sites, writing innovations
+// to a separate array. Stage 1 fuses the two normalized grid sums. This
+// preserves sub-cell and off-grid site positions without grid readback.
+.visible .entry sota_barnes_pass_2d(
+    .param .u64 Obs, .param .u64 Residual, .param .u64 Terrain, .param .u64 Field,
+    .param .u32 Nx, .param .u32 Count, .param .u32 Stage,
+    .param .f32 X0, .param .f32 Y0, .param .f32 Dx, .param .f32 Dy,
+    .param .f32 InvK, .param .f32 InvGamma, .param .f32 Radius2, .param .f32 InvHeight
+)
+{
+    .reg .u32 x,y,i,t,n,nx,left,stage;
+    .reg .u64 obs,res,rec,err,grid,out,a;
+    .reg .f32 gx,gy,gz,gv,ox,oy,oz,value,ax,ay,dx,dy,dz,innovation;
+    .reg .f32 along,ik,ig,ih,r2,d,h,c1,c2,min1,min2,shift1,shift2;
+    .reg .f32 w1,w2,sum1,sum2,ws1,ws2,wc1,wc2,vc1,vc2,tmp,term;
+    .reg .pred testp,site,retry;
+    ld.param.u32 nx,[Nx];
+    ld.param.u32 n,[Count];
+    ld.param.u32 stage,[Stage];
+    ld.param.u64 obs,[Obs];
+    ld.param.u64 res,[Residual];
+    ld.param.f32 ih,[InvHeight];
+    ld.param.f32 ik,[InvK];
+    ld.param.f32 ig,[InvGamma];
+    ld.param.f32 r2,[Radius2];
+    mov.u32 x,%ctaid.x;
+    mov.u32 t,%ntid.x;
+    mov.u32 i,%tid.x;
+    mad.lo.u32 x,x,t,i;
+    setp.eq.u32 site,stage,0;
+    selp.u32 t,n,nx,site;
+    setp.ge.u32 testp,x,t;
+    @testp ret;
+    @!site bra GRID_POINT;
+    mul.wide.u32 a,x,24;
+    add.u64 a,obs,a;
+    ld.global.f32 gx,[a];
+    ld.global.f32 gy,[a+4];
+    ld.global.f32 gz,[a+8];
+    ld.global.f32 gv,[a+12];
+    mad.wide.u32 out,x,4,res;
+    bra QUERY;
+GRID_POINT:
+    mov.u32 y,%ctaid.y;
+    mad.lo.u32 i,y,nx,x;
+    ld.param.u64 grid,[Terrain];
+    ld.param.u64 out,[Field];
+    mad.wide.u32 grid,i,4,grid;
+    mad.wide.u32 out,i,4,out;
+    ld.global.f32 gz,[grid];
+    cvt.rn.f32.u32 gx,x;
+    cvt.rn.f32.u32 gy,y;
+    ld.param.f32 dx,[Dx];
+    ld.param.f32 dy,[Dy];
+    ld.param.f32 ox,[X0];
+    ld.param.f32 oy,[Y0];
+    fma.rn.f32 gx,gx,dx,ox;
+    fma.rn.f32 gy,gy,dy,oy;
+QUERY:
+    mov.f32 shift1,0.0;
+    mov.f32 shift2,0.0;
+    mov.f32 min1,0f7f800000;
+    mov.f32 min2,0f7f800000;
+    setp.eq.u32 retry,stage,1;
+START:
+    mov.u64 rec,obs;
+    mov.u64 err,res;
+    mov.u32 left,n;
+    mov.f32 ws1,0.0;
+    mov.f32 sum1,0.0;
+    mov.f32 wc1,0.0;
+    mov.f32 vc1,0.0;
+    mov.f32 ws2,0.0;
+    mov.f32 sum2,0.0;
+    mov.f32 wc2,0.0;
+    mov.f32 vc2,0.0;
+OBS_LOOP:
+    ld.global.v2.f32 {ox,oy},[rec];
+    ld.global.v2.f32 {oz,value},[rec+8];
+    ld.global.v2.f32 {ax,ay},[rec+16];
+    @!site ld.global.f32 innovation,[err];
+    sub.f32 dx,gx,ox;
+    sub.f32 dy,gy,oy;
+    mul.rn.f32 d,dx,dx;
+    mul.rn.f32 h,dy,dy;
+    add.f32 d,d,h;
+    setp.gt.f32 testp,d,r2;
+    @testp bra NEXT_OBS;
+
+    // ax,ay = unit flow * sqrt(1 - 1/stretch^2), zero for calm.
+    mul.f32 along,ay,dy;
+    fma.rn.f32 along,ax,dx,along;
+    mul.f32 along,along,along;
+    sub.f32 h,d,along;
+    max.f32 h,h,0.0;
+    mul.f32 h,h,ik;
+    sub.f32 dz,gz,oz;
+    mul.f32 dz,dz,ih;
+    mul.f32 dz,dz,dz;
+    add.f32 c1,h,dz;
+    min.f32 min1,min1,c1;
+    sub.f32 d,shift1,c1;
+    mul.f32 d,d,1.4426950408889634;
+    ex2.approx.f32 w1,d;
+    @site sub.f32 value,gv,value;
+
+    // Compensated accumulation of both weights and weighted values.
+    sub.rn.f32 term,w1,wc1;
+    add.rn.f32 tmp,ws1,term;
+    sub.rn.f32 wc1,tmp,ws1;
+    sub.rn.f32 wc1,wc1,term;
+    mov.f32 ws1,tmp;
+    fma.rn.f32 term,value,w1,vc1;
+    add.rn.f32 tmp,sum1,term;
+    sub.rn.f32 vc1,sum1,tmp;
+    add.rn.f32 vc1,vc1,term;
+    mov.f32 sum1,tmp;
+    @site bra NEXT_OBS;
+    fma.rn.f32 c2,h,ig,dz;
+    min.f32 min2,min2,c2;
+    sub.f32 d,shift2,c2;
+    mul.f32 d,d,1.4426950408889634;
+    ex2.approx.f32 w2,d;
+    sub.rn.f32 term,w2,wc2;
+    add.rn.f32 tmp,ws2,term;
+    sub.rn.f32 wc2,tmp,ws2;
+    sub.rn.f32 wc2,wc2,term;
+    mov.f32 ws2,tmp;
+    fma.rn.f32 term,innovation,w2,vc2;
+    add.rn.f32 tmp,sum2,term;
+    sub.rn.f32 vc2,sum2,tmp;
+    add.rn.f32 vc2,vc2,term;
+    mov.f32 sum2,tmp;
+NEXT_OBS:
+    add.u64 rec,rec,24;
+    add.u64 err,err,4;
+    sub.u32 left,left,1;
+    setp.ne.u32 testp,left,0;
+    @testp bra OBS_LOOP;
+
+    // Recenter each exponent on its own minimum for distant sites.
+    // With no site inside the cutoff the desired result is NaN (0/0).
+    setp.lt.and.f32 testp,ws2,1.0e-20,retry;
+    setp.lt.and.f32 testp,min2,0f7f800000,testp;
+    @testp mov.f32 shift1,min1;
+    @testp mov.f32 shift2,min2;
+    setp.ne.u32 retry,left,0;
+    @testp bra START;
+    div.rn.f32 sum1,sum1,ws1;
+    @!site div.rn.f32 sum2,sum2,ws2;
+    @!site add.f32 sum1,sum1,sum2;
+    st.global.f32 [out],sum1;
+    ret;
+}
